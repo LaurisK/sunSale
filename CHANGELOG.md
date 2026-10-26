@@ -10,6 +10,8 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-10-27
+
 ### Added
 - **Precharge Forecast Haircut number** (`number.sunsale_precharge_forecast_haircut`,
   0–50 %, default 0 = trust the forecast; a row in the panel's schedule drawer).
@@ -1187,7 +1189,8 @@ against real hardware — see the status note in [`README.md`](README.md).
   in the chart, and left out of the series-level statistics and every EMA quality
   bucket.
 
-[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/LaurisK/sunSale/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/LaurisK/sunSale/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/LaurisK/sunSale/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/LaurisK/sunSale/compare/v0.8.1...v0.9.0
