@@ -78,6 +78,7 @@ from ..contract.const import (
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
     DEFAULT_SCHEDULE_PRECHARGE,
     DEFAULT_SCHEDULE_PRECHARGE_DAYS,
+    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
     DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
     DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
     DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
@@ -451,6 +452,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self.precharge_enabled: bool = DEFAULT_SCHEDULE_PRECHARGE
         self.precharge_days: float = DEFAULT_SCHEDULE_PRECHARGE_DAYS
         self.precharge_target_soc_pct: float = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT
+        self.precharge_haircut_pct: float = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT
         self.mode_change_penalty_eur_per_kwh: float = (
             DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH
         )
@@ -1319,6 +1321,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             precharge_enabled=self.precharge_enabled,
             precharge_days=self.precharge_days,
             precharge_target_soc_pct=self.precharge_target_soc_pct,
+            precharge_haircut_pct=self.precharge_haircut_pct,
             mode_change_penalty_eur_per_kwh=self.mode_change_penalty_eur_per_kwh,
             profitability_tilt_alpha=self.profitability_tilt_alpha,
             terminal_value_discount=self.terminal_value_discount,

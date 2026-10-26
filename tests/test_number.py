@@ -12,6 +12,7 @@ from custom_components.sun_sale.number import (
     ModeChangePenaltyNumber,
     OverfillBoostNumber,
     PrechargeDaysNumber,
+    PrechargeHaircutNumber,
     PrechargeTargetSocNumber,
     ProfitabilityTiltAlphaNumber,
     TerminalValueDiscountNumber,
@@ -38,6 +39,7 @@ def _make_number(cls, attr: str, initial: float):
         (OverfillBoostNumber, "overfill_boost_pct", "overfill_boost_pct", 20.0),
         (PrechargeDaysNumber, "precharge_days", "precharge_days", 3),
         (PrechargeTargetSocNumber, "precharge_target_soc_pct", "precharge_target_soc_pct", 80.0),
+        (PrechargeHaircutNumber, "precharge_haircut_pct", "precharge_haircut_pct", 10.0),
     ],
 )
 def test_native_value_mirrors_coordinator(cls, attr, suffix, initial):
@@ -57,6 +59,7 @@ def test_native_value_mirrors_coordinator(cls, attr, suffix, initial):
         (OverfillBoostNumber, "overfill_boost_pct"),
         (PrechargeDaysNumber, "precharge_days"),
         (PrechargeTargetSocNumber, "precharge_target_soc_pct"),
+        (PrechargeHaircutNumber, "precharge_haircut_pct"),
     ],
 )
 async def test_set_native_value_writes_to_coordinator(cls, attr):
@@ -156,3 +159,13 @@ def test_precharge_knobs_span_a_week_and_a_percent_scale():
     ) == (10.0, 100.0, 5)
     assert target._attr_native_unit_of_measurement == "%"
     assert target._default_value == 80.0
+
+
+def test_precharge_haircut_is_a_percent_that_defaults_to_trusting_the_forecast():
+    """0–50 % in steps of 5, defaulting to 0 so the precharge plans on the forecast as given."""
+    haircut, _ = _make_number(PrechargeHaircutNumber, "precharge_haircut_pct", 0.0)
+    assert (
+        haircut._attr_native_min_value, haircut._attr_native_max_value, haircut._attr_native_step,
+    ) == (0.0, 50.0, 5)
+    assert haircut._attr_native_unit_of_measurement == "%"
+    assert haircut._default_value == 0.0

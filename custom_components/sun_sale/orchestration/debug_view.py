@@ -564,6 +564,7 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 "precharge_enabled":       bool(coordinator.precharge_enabled),
                 "precharge_days":          int(coordinator.precharge_days),
                 "precharge_target_soc_pct": round(float(coordinator.precharge_target_soc_pct), 2),
+                "precharge_haircut_pct":   round(float(coordinator.precharge_haircut_pct), 2),
                 "mode_change_penalty_eur_per_kwh": round(
                     float(coordinator.mode_change_penalty_eur_per_kwh), 6,
                 ),
@@ -618,6 +619,8 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                         schedule.gate.average.day.isoformat()
                         if schedule.gate.average is not None else None
                     ),
+                    "round_trip_gain_eur": round(schedule.gate.round_trip_gain_eur, 4),
+                    "overfill_gain_eur": round(schedule.gate.overfill_gain_eur, 4),
                 } if schedule.gate is not None else None,
                 "precharge": {
                     "active": schedule.precharge.active,

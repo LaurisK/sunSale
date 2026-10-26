@@ -173,11 +173,11 @@ def test_the_seed_is_ignored_once_there_is_history():
 
 
 def _peak(gen: GenerationSeries, *, load_kw: float = 0.0, soc: float = 0.30, days: int = 3,
-          now: datetime = NOW) -> float | None:
+          now: datetime = NOW, haircut: float = 0.0) -> float | None:
     """Run the sun-only walk on the default battery."""
     return sun_only_peak_soc(
         gen, _flat_load(load_kw), default_battery_config(), default_battery_state(soc),
-        now, UTC, days,
+        now, UTC, days, haircut,
     )
 
 
@@ -198,6 +198,12 @@ def test_a_small_surplus_lifts_it_by_the_stored_share_of_the_surplus():
     # 8 h of 0.5 kWh sun, no load: 4 kWh surplus x sqrt(0.9) over 10 kWh.
     got = _peak(_sun(today=4.0))
     assert got == pytest.approx(0.30 + 4.0 * 0.9 ** 0.5 / 10.0)
+
+
+def test_a_haircut_leaves_that_share_of_the_forecast_out_of_the_walk():
+    # 4 kWh of sun, half of it counted: 2 kWh surplus x sqrt(0.9) over 10 kWh.
+    assert _peak(_sun(today=4.0), haircut=0.5) == pytest.approx(0.30 + 2.0 * 0.9 ** 0.5 / 10.0)
+    assert _peak(_sun(today=4.0), haircut=1.0) == pytest.approx(0.30)
 
 
 def test_the_walk_stops_at_the_first_day_without_a_total():
@@ -299,6 +305,34 @@ def test_a_fixed_price_never_triggers_itself():
     # Every slot buys at the average to within float noise: nothing is "below".
     series = _two_days(set(), dear=0.15)
     assert not _decide(series, avg=0.15 + 1e-12).active
+
+
+def test_a_haircut_arms_a_precharge_the_forecast_alone_would_not():
+    # No load, 8 kWh of sun over two days: the walk lifts 0.30 to the ceiling, past
+    # an 80 % target, but a forecast that runs 50 % high only gets it to ~0.68, so
+    # a cheap slot now triggers.
+    def decide(haircut: float) -> Precharge:
+        return pc.plan_precharge(
+            _avg(0.15), _two_days({2, 3}), _sun(today=4.0, tomorrow=4.0), _flat_load(0.0),
+            default_battery_config(), default_battery_state(0.30), NOW, UTC, 3, 0.80,
+            haircut=haircut,
+        )
+
+    trusted = decide(0.0)
+    assert not trusted.active and trusted.haircut == 0.0
+    assert trusted.peak_soc >= 0.80
+    got = decide(0.5)
+    assert got.active and got.haircut == pytest.approx(0.5)
+    assert got.peak_soc < 0.80
+
+
+def test_the_haircut_is_clamped_to_a_share():
+    got = pc.plan_precharge(
+        _avg(0.15), _two_days({2, 3}), _sun(today=4.0), _flat_load(0.4),
+        default_battery_config(), default_battery_state(0.30), NOW, UTC, 3, 0.8,
+        haircut=7.0,
+    )
+    assert got.haircut == 1.0
 
 
 def test_the_target_is_capped_at_the_batterys_ceiling():
@@ -428,10 +462,11 @@ def _plan_peak(schedule: Schedule) -> float:
     return max(s.expected_soc_after for s in schedule.slots)
 
 
-def test_leftover_cheap_slots_are_filled_towards_the_target():
+def test_the_target_is_bought_in_the_cheap_slots_before_the_profit_pass():
     # An evening load of 2 kWh from the floor: the plain plan charges just over
-    # 50 % at the first cheap slot and never again. With a 90 % target there are
-    # cheap slots left over, so the plan goes on charging in them.
+    # 50 % at the first cheap slot and never again. The precharge pass runs before
+    # the profit pass, so it measures what is missing against the plan so far - no
+    # grid trades yet - and buys the whole gap in the cheap slots.
     prices = _prices()
     buy = _buy_by_start(prices)
     plain = plan(prices, precharge=None, soc=0.10, load=_evening_load(0.4))
@@ -441,21 +476,63 @@ def test_leftover_cheap_slots_are_filled_towards_the_target():
     assert held.slots[-1].expected_soc_after > plain.slots[-1].expected_soc_after + 0.2
     assert all(buy[s.start] < 0.15 for s in held.slots if s.mode is GRID_CHARGE)
     assert held.precharge.active
-    assert held.precharge.peak_soc == pytest.approx(_plan_peak(plain))
-    assert held.precharge.shortfall_kwh == pytest.approx((0.9 - _plan_peak(plain)) * 10.0)
+    # The highest the plan so far reached is the decision's own walk peak (0.30).
+    assert held.precharge.peak_soc == pytest.approx(0.30)
+    assert held.precharge.shortfall_kwh == pytest.approx((0.9 - 0.30) * 10.0)
 
 
 def test_a_plan_that_already_peaks_above_the_target_is_left_alone():
-    # Cheap nights and a 0.4 kW house: the plain plan already fills to the
-    # ceiling, so the sun-only trigger is armed but nothing is missing.
+    # The battery starts above the 80 % target, so the plan so far already peaks
+    # there: the sun-only trigger is armed but nothing is missing.
     prices = _prices()
-    plain = plan(prices, precharge=None, load=_flat_load(0.4))
-    held = plan(prices, precharge=_active(), load=_flat_load(0.4))
+    plain = plan(prices, precharge=None, soc=0.85, load=_flat_load(0.4))
+    held = plan(prices, precharge=_active(), soc=0.85, load=_flat_load(0.4))
     assert _plan_peak(plain) >= 0.8
     assert [s.mode for s in held.slots] == [s.mode for s in plain.slots]
     assert not held.precharge.active
     assert held.precharge.shortfall_kwh == 0.0
     assert held.terminal.precharge_kwh == 0.0
+
+
+def test_profit_buys_do_not_count_toward_the_target():
+    # Cheap nights and a 0.4 kW house: the plain plan fills to the ceiling for
+    # profit, but the profit pass comes after the precharge, so the target is
+    # still bought first and the plan ends up holding it.
+    prices = _prices()
+    plain = plan(prices, precharge=None, load=_flat_load(0.4))
+    held = plan(prices, precharge=_active(), load=_flat_load(0.4))
+    assert _plan_peak(plain) >= 0.8
+    assert held.precharge.active
+    assert held.slots[-1].expected_soc_after > plain.slots[-1].expected_soc_after + 0.2
+
+
+def test_the_precharge_pass_judges_the_plan_on_the_haircut_sun():
+    # Zero spot until 16:00 and 4 kWh of sun on each day: the plan stores the sun
+    # and tops the battery out on its own, so on the forecast as given nothing is
+    # missing. Judged on half that sun the same plan peaks far short of the target.
+    prices = _prices(frozenset(range(0, 16)), cheap=0.0, dear=0.15)
+    gen = _sun(today=4.0, tomorrow=4.0)
+    bc = default_battery_config()
+    state = default_battery_state(0.20)
+    series = build_price_series(prices, default_tariff_config(), now=NOW)
+    calc = calculate(series, gen, state, NOW)
+
+    def run(haircut: float) -> Schedule:
+        pre = Precharge(
+            average=_avg(0.15), active=True, haircut=haircut, target_soc=0.95,
+            peak_soc=None, shortfall_kwh=5.0,
+        )
+        return optimize_schedule(
+            series, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+            local_tz=UTC, precharge=pre, base_load_profile=_flat_load(0.0),
+        )
+
+    trusted, trimmed = run(0.0), run(0.5)
+    assert not trusted.precharge.active
+    assert trusted.precharge.peak_soc >= 0.94
+    assert trimmed.precharge.active
+    assert trimmed.precharge.peak_soc < 0.80
+    assert trimmed.precharge.shortfall_kwh > 1.0
 
 
 def test_no_slot_left_under_the_average_changes_nothing():

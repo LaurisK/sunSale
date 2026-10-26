@@ -66,6 +66,9 @@ class GateCheck:
     active: bool = False
     average_eur_kwh: float | None = None
     below_average_discharges: int = 0
+    round_trip_gain_eur: float = 0.0
+    overfill_gain_eur: float = 0.0
+    below_cost_discharges: int = 0
     problems: list[str] = field(default_factory=list)
     skip_reason: str = ""
     ok: bool = True
@@ -368,7 +371,13 @@ def _check_gate(
     """Cross-check the discharge gate's declared state against the plan.
 
     The invariant is what the gate promises: with it active, every Discharge slot
-    sells at or above the running average. The average's own daily update is not
+    sells at or above the running average — except the slots of the two passes
+    that sell below it only for energy the plan gets back: the overfill pass
+    (``overfill_gain_eur`` > 0, refilled by the sun) and the profit pass
+    (``round_trip_gain_eur`` > 0, bought back cheaper). A plan neither pass
+    changed therefore admits no below-average Discharge slot, and one they did
+    change admits them only above the battery cycle cost (``2 × wear /
+    efficiency``), the floor the planner never offers Discharge under. The average's own daily update is not
     recomputable from a snapshot — its history is the persisted figure — so only
     its date is checked (it must be today's).
 
@@ -386,11 +395,15 @@ def _check_gate(
         and bool(policy.get("allow_discharge_to_grid", True)),
         active=bool(gate.get("active")),
         average_eur_kwh=gate.get("average_eur_kwh"),
+        round_trip_gain_eur=gate.get("round_trip_gain_eur") or 0.0,
+        overfill_gain_eur=gate.get("overfill_gain_eur") or 0.0,
     )
 
     if not gc.enabled:
         if gc.active:
             gc.problems.append("gate shaped the plan while switched off")
+        if gc.round_trip_gain_eur or gc.overfill_gain_eur:
+            gc.problems.append("a pass gain reported while the gate is off")
         gc.ok = not gc.problems
         return gc
     if gc.average_eur_kwh is None:
@@ -415,6 +428,14 @@ def _check_gate(
         for r in pricing.get("slots") or []
         if r.get("start") is not None and r.get("sell") is not None
     }
+    for label, gain in (
+        ("round-trip", gc.round_trip_gain_eur), ("overfill", gc.overfill_gain_eur),
+    ):
+        if gain < 0:
+            gc.problems.append(f"negative {label} gain {gain:.4f}")
+    eff = snap.config.get("round_trip_efficiency")
+    wear = snap.pipeline.get("degradation_cost_per_kwh")
+    cycle_cost = 2.0 * wear / eff if eff and wear is not None else None
     for row in slots:
         if row.get("mode") != "discharge":
             continue
@@ -424,9 +445,18 @@ def _check_gate(
             continue
         if sell < gc.average_eur_kwh - _EUR_TOL:
             gc.below_average_discharges += 1
-    if gc.below_average_discharges:
+        if cycle_cost is not None and sell < cycle_cost - _EUR_TOL:
+            gc.below_cost_discharges += 1
+    if gc.below_average_discharges and not (
+        gc.round_trip_gain_eur > 0 or gc.overfill_gain_eur > 0
+    ):
         gc.problems.append(
             f"{gc.below_average_discharges} Discharge slot(s) below the average",
+        )
+    if gc.below_cost_discharges:
+        gc.problems.append(
+            f"{gc.below_cost_discharges} Discharge slot(s) below the cycle cost "
+            f"{cycle_cost:.4f}",
         )
     gc.ok = not gc.problems
     return gc
@@ -723,6 +753,10 @@ class ScheduleCheckWidget(Static):
                     f"avg {gate.average_eur_kwh:.4f}€"
                     if gate.active else "off"
                 )
+                if gate.overfill_gain_eur > 0:
+                    state += f", overfill +{gate.overfill_gain_eur:.2f}€"
+                if gate.round_trip_gain_eur > 0:
+                    state += f", round trips +{gate.round_trip_gain_eur:.2f}€"
                 yield Static(
                     f"  discharge gate: [{g_style}]{state}[/{g_style}]"
                     + (f"  ({'; '.join(gate.problems)})" if gate.problems else "")

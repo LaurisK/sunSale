@@ -14,19 +14,32 @@ Scope:
     penalty scaled by battery throughput; state augmented to (t, soc, prev_mode).
   - phase 4 (deferred): ε-improvement gate against the persisted last schedule —
     requires coordinator-side wiring beyond this module.
-  - discharge gate (opt-in): the same DP, with Discharge offered only at or above
-    the running sell average and every future slot's solar raised by the overfill
-    boost, so the plan leaves room for a stronger sun than forecast (see
-    ``pipeline.discharge_gate``).
-  - precharge (opt-in): when the plain plan's peak SoC (and the sun beyond it)
-    falls short of a target, the DP is run once more with the missing energy
-    valued at the horizon end, so the leftover cheap slots fill up to the target
-    (see ``pipeline.precharge``).
+  - passes (opt-in): the features below are *passes* — each one solves the DP
+    again and appends to the plan before it. A pass pins the grid-trading slots
+    (GridCharge, Discharge) the earlier passes chose and may only fill the free
+    ones; the solar-routing modes (SelfUse, FeedIn, ...) are re-picked around the
+    pins every time. In order:
+      1. overfill (discharge gate): the policy is built on every future slot's
+         solar × (1 + the overfill boost) and stored energy is sold in the
+         best-priced slots — under the running sell average too — as long as the
+         sun brings it back by the horizon end. Nothing the sun would not refill
+         is sold, so with no overfill this pass changes nothing.
+      2. precharge (see ``pipeline.precharge``): when the plan so far (and the sun
+         beyond it, less the forecast haircut) falls short of a target, the
+         missing energy is valued at the horizon end, so the cheapest slots
+         under the running buy average fill up to the target.
+      3. sell bar (discharge gate): Discharge is offered in the slots selling at
+         or above the running sell average, down to what the DP and the
+         reserves keep.
+      4. profit: buy→sell and sell→buy pairs inside the known prices — Discharge
+         opens down to the cycle cost and the plan's end SoC is held at a price
+         above any sell, so the pairs may trade it but not leave it short. With
+         the gate off this is the whole plan, solved plain.
   - feed-in floor (opt-in): FeedIn is offered only in slots selling at or above
     what a stored kWh would fetch at the running sell average (after round-trip
     loss and wear); SelfUse then stores the surplus first and exports only what
-    does not fit. When the plan with the floor would fill the battery anyway, the
-    plain plan is kept (see ``_feed_in_floor_per_kwh``).
+    does not fit. When the passes' final plan would fill the battery anyway, they
+    run again without the floor (see ``_feed_in_floor_per_kwh``).
 
 The DP recurrence:
 
@@ -41,9 +54,10 @@ at the exact SoC to keep rewards and projected SoC continuous.
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 from statistics import median
+from typing import NamedTuple
 
 from ..contract.const import DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
 from ..contract.models import (
@@ -118,6 +132,18 @@ _EXPORT_MODES: frozenset[StorageMode] = frozenset({
 # floor from being treated as over-discharged by float noise.
 _SOC_EPS = 1e-9
 
+# The overfill and profit passes replace the plan before them only when they are
+# worth more than this, so a gain inside the SoC bucketing noise cannot flip the
+# plan between cycles.
+_PASS_MIN_GAIN_EUR = 0.01
+
+# The two modes in which the battery trades with the grid. A pass pins the slots
+# an earlier pass gave them; every other mode is solar routing, which the DP
+# re-picks around the pins.
+_GRID_MODES: frozenset[StorageMode] = frozenset({
+    StorageMode.GridCharge, StorageMode.Discharge,
+})
+
 # A plan whose peak SoC is within this of max_soc counts as filling the battery.
 # The DP's SoC buckets are ~2 % apart, so the forward roll can stop just short of
 # the cap even when the surplus had nowhere left to go.
@@ -179,6 +205,36 @@ def _refill_mode(price: PriceSlot, actions: tuple[StorageMode, ...]) -> StorageM
     if price.sell_eur_kwh < 0 and StorageMode.NoExport in actions:
         return StorageMode.NoExport
     return StorageMode.SelfUse
+
+
+class _Plan(NamedTuple):
+    """One pass's DP policy and that policy rolled forward on the real forecast."""
+
+    choice: list[list[list[StorageMode]]]
+    schedule: Schedule
+
+
+@dataclass(frozen=True)
+class _Passes:
+    """What running the passes produced, before the feed-in floor's overfill check."""
+
+    schedule: Schedule
+    terminal: TerminalValuation
+    precharge: Precharge | None
+    overfill_gain: float
+    round_trip_gain: float
+
+
+def _pins_of(schedule: Schedule) -> list[StorageMode | None]:
+    """Return, per slot, the grid-trading mode the plan gave it (else ``None``).
+
+    Args:
+        schedule: The plan so far, one slot per future price slot.
+
+    Returns:
+        The pins the next pass's DP must keep.
+    """
+    return [slot.mode if slot.mode in _GRID_MODES else None for slot in schedule.slots]
 
 
 def optimize_schedule(
@@ -263,26 +319,28 @@ def optimize_schedule(
             :mod:`pipeline.discharge_gate`). Carried into ``Schedule.gate``
             whether or not the gate is on, so the caller can persist it.
         discharge_gate_enabled: When True (and an average and the Discharge mode
-            are available) Discharge is offered only in slots selling at or above
-            the average, and the DP plans against solar raised by
-            ``overfill_boost`` so it leaves room for the surplus. When False the
-            plan is the plain DP.
+            are available) the overfill, sell-bar and profit passes run: stored
+            energy is sold to the grid in the slots at or above the average, in
+            any slot where the sun refills it (overfill) and in any slot where it
+            is bought back cheaper (profit). When False Discharge is limited
+            only by the cycle cost.
         overfill_boost: Fraction added to every future slot's solar for the
-            DP's policy (0.2 = +20 %). The reported SoC trajectory and rewards
-            still use the real forecast. Read only with the gate on.
+            overfill pass's DP (0.2 = +20 %). The reported SoC trajectory and
+            rewards still use the real forecast. Read only with the gate on.
         precharge: The precharge trigger from :func:`pipeline.precharge.plan_precharge`.
             When ``active`` (the sun will not reach the target and a confirmed
-            cheap slot is ahead) and grid charging is allowed, the plain plan is
-            checked: if its peak SoC is under ``target_soc`` the DP runs again
-            with the shortfall valued at the buy-price average at the horizon end.
-            Carried into ``Schedule.precharge`` whether or not it fires, so the
-            caller can persist the average.
+            cheap slot is ahead) and grid charging is allowed, the plan so far is
+            checked on ``solar × (1 − haircut)``: if its peak SoC is under
+            ``target_soc`` the precharge pass runs with the shortfall valued at
+            the buy-price average at the horizon end. Carried into
+            ``Schedule.precharge`` whether or not it fires, so the caller can
+            persist the average.
         feed_in_floor_enabled: When True (and a running average and the FeedIn
             mode are available) FeedIn is offered only in slots selling at or
             above :func:`_feed_in_floor_per_kwh`, so surplus solar is stored
-            instead of exported cheaply. If the resulting plan would fill the
-            battery, the surplus has to be exported anyway and the plain plan is
-            kept. Reported on ``Schedule.feed_in_floor``.
+            instead of exported cheaply. If the passes' final plan would fill the
+            battery, the surplus has to be exported anyway and they run again
+            without the floor. Reported on ``Schedule.feed_in_floor``.
 
     Two export guards apply regardless of policy: Discharge is never scheduled
     in a slot selling below the battery cycle cost (``2 × deg / eff``), and
@@ -397,16 +455,15 @@ def optimize_schedule(
             for blocked, p in zip(cost_blocked, future_slots, strict=True)
         ]
 
-    # With the gate on, the policy is built for a stronger sun than forecast, so
-    # the DP itself makes the room: it charges less from the grid and sells the
-    # stored energy in the best-priced slots, weighing both against what the
-    # surplus would fetch if exported at midday. Forcing Discharge into chosen
-    # slots instead ignored the grid recharge that followed and could sell below
-    # the price paid to buy the energy back. Only the policy sees the raised
-    # figures; the forward roll below reports the real forecast.
-    plan_solar_kwh = (
-        [kwh * (1.0 + max(0.0, overfill_boost)) for kwh in solar_kwh]
-        if gate_active else solar_kwh
+    # Two bets on the forecast besides the real one, each owned by one pass: the
+    # overfill pass plans for a stronger sun (so it makes room for the surplus),
+    # the precharge pass for a weaker one (so it buys against a forecast that
+    # runs high). Only the DP's policy sees them; every plan is rolled forward on
+    # the real forecast for what is reported.
+    boosted_solar_kwh = [kwh * (1.0 + max(0.0, overfill_boost)) for kwh in solar_kwh]
+    haircut = min(max(precharge.haircut, 0.0), 1.0) if precharge is not None else 0.0
+    haircut_solar_kwh = (
+        [kwh * (1.0 - haircut) for kwh in solar_kwh] if haircut > 0 else solar_kwh
     )
 
     # Feed-in floor: FeedIn is offered only where it pays at least what the same
@@ -427,77 +484,206 @@ def optimize_schedule(
         ]
     )
 
-    def solve(
-        valuation: TerminalValuation, feed_in_mask: list[bool] | None,
-    ) -> Schedule:
-        """Run the DP under ``valuation`` and roll it forward on the real forecast."""
-        choice = _run_dp(
-            future_slots, baseload_kwh, plan_solar_kwh, slot_hours,
-            planning_config, cap_kwh, degradation_cost, export_limit_kw,
-            bucketer, valuation, mode_change_penalty, actions,
-            max_discharge_to_grid_kw, floor_soc, discharge_blocked,
-            feed_in_mask,
-        )
+    def roll(choice: list[list[list[StorageMode]]], solar: list[float]) -> Schedule:
+        """Walk ``choice`` forward from the real SoC on the given solar figures."""
         return _forward_roll(
-            future_slots, baseload_kwh, solar_kwh, slot_hours,
+            future_slots, baseload_kwh, solar, slot_hours,
             planning_config, battery_state, cap_kwh, degradation_cost,
             export_limit_kw, bucketer, choice, now,
             current_mode, mode_change_penalty, actions,
             max_discharge_to_grid_kw,
         )
 
-    schedule = solve(terminal, feed_in_blocked)
+    def plan(
+        valuation: TerminalValuation, solar: list[float], pins: list[StorageMode | None] | None,
+        closed: frozenset[StorageMode], discharge_mask: list[bool],
+        feed_in_mask: list[bool] | None,
+    ) -> _Plan:
+        """Run one pass's DP and roll its policy forward on the real forecast."""
+        choice = _run_dp(
+            future_slots, baseload_kwh, solar, slot_hours,
+            planning_config, cap_kwh, degradation_cost, export_limit_kw,
+            bucketer, valuation, mode_change_penalty, actions,
+            max_discharge_to_grid_kw, floor_soc, discharge_mask,
+            feed_in_mask, pins, closed,
+        )
+        return _Plan(choice, roll(choice, solar_kwh))
+
+    def holding(valuation: TerminalValuation, end_soc: float) -> TerminalValuation:
+        """Hold ``end_soc`` at a price above any sell: tradable mid-horizon, not at the end."""
+        return replace(
+            valuation,
+            hold_kwh=max(0.0, end_soc - floor_soc) * cap_kwh,
+            hold_eur_kwh=max(
+                flat_per_kwh, max(p.sell_eur_kwh for p in future_slots),
+            ),
+        )
+
+    def run_passes(feed_in_mask: list[bool] | None) -> _Passes:
+        """Run the passes in order, each one appending to the plan before it.
+
+        1. Overfill: sell stored energy in the best-priced slots to make room for
+           the surplus the sun will bring (gate on).
+        2. Precharge: buy the cheapest slots under the buy average up to the
+           target SoC (precharge armed).
+        3. Sell bar: sell in the slots at or above the running sell average down
+           to what the DP and the reserves keep (gate on).
+        4. Profit: add the buy→sell and sell→buy pairs inside the known prices
+           (gate on; with the gate off this is the whole plan, solved plain).
+
+        A pass never takes back what an earlier one chose: its GridCharge and
+        Discharge slots are pinned in the next pass's DP, which only fills the
+        slots left free (and re-picks the solar-routing modes around them).
+        """
+        terminal_out = terminal
+        precharge_out = idle_precharge
+        overfill_gain = 0.0
+        round_trip_gain = 0.0
+        armed = (
+            precharge is not None and precharge.active
+            and StorageMode.GridCharge in actions
+        )
+        current: _Plan | None = None
+        if gate_active or armed:
+            current = plan(
+                terminal, solar_kwh, None, _GRID_MODES, cost_blocked, feed_in_mask,
+            )
+
+        if gate_active and current is not None:
+            # No test for "the plan fills the battery" first: a plan that exports
+            # the surplus instead of storing it never peaks at max_soc, yet the
+            # room is just as worth making. The hold keeps the DP from selling
+            # anything the boosted sun does not bring back, so with no overfill
+            # nothing is sold and the gain is 0.
+            planned = roll(current.choice, boosted_solar_kwh)
+            hold = holding(terminal, planned.slots[-1].expected_soc_after)
+            room = plan(
+                hold, boosted_solar_kwh, None, frozenset({StorageMode.GridCharge}),
+                cost_blocked, feed_in_mask,
+            )
+            gain = (
+                _plan_value(roll(room.choice, boosted_solar_kwh), floor_soc, cap_kwh, hold)
+                - _plan_value(planned, floor_soc, cap_kwh, hold)
+            )
+            if gain > _PASS_MIN_GAIN_EUR:
+                current = room
+                overfill_gain = gain
+
+        if armed and precharge is not None and current is not None:
+            walked = current.schedule if haircut <= 0 else roll(
+                current.choice, haircut_solar_kwh,
+            )
+            peak = max(
+                precharge.peak_soc or 0.0, battery_state.soc,
+                *(slot.expected_soc_after for slot in walked.slots),
+            )
+            if peak < precharge.target_soc:
+                # The tier is measured from the floor, so it covers what the plan
+                # so far ends with plus the energy still missing to the target.
+                end_soc = walked.slots[-1].expected_soc_after
+                tiered = replace(
+                    terminal,
+                    precharge_kwh=(
+                        max(0.0, end_soc - floor_soc) + precharge.target_soc - peak
+                    ) * cap_kwh,
+                    precharge_eur_kwh=_precharge_value_per_kwh(
+                        precharge, degradation_cost, flat_per_kwh,
+                    ),
+                )
+                current = plan(
+                    tiered, haircut_solar_kwh, _pins_of(current.schedule),
+                    frozenset({StorageMode.Discharge}), cost_blocked, feed_in_mask,
+                )
+                terminal_out = tiered
+                precharge_out = replace(
+                    precharge, active=True, peak_soc=peak,
+                    shortfall_kwh=(precharge.target_soc - peak) * cap_kwh,
+                )
+            else:
+                precharge_out = replace(
+                    precharge, active=False, peak_soc=peak, shortfall_kwh=0.0,
+                )
+
+        if gate_active and current is not None:
+            current = plan(
+                terminal_out, solar_kwh, _pins_of(current.schedule),
+                frozenset({StorageMode.GridCharge}), discharge_blocked, feed_in_mask,
+            )
+            if StorageMode.GridCharge in actions:
+                # The bar keeps stored energy out of cheap slots, but a pair of
+                # legs inside the known prices returns what it sells, so there is
+                # nothing to protect: Discharge opens down to the cycle cost, and
+                # the energy the plan ends with is held above any sell so the
+                # pairs may trade it but not leave it short. Both plans are
+                # priced under that hold, so a sale of stock cannot pass as a
+                # round trip.
+                hold = holding(terminal_out, current.schedule.slots[-1].expected_soc_after)
+                profit = plan(
+                    hold, solar_kwh, _pins_of(current.schedule), frozenset(),
+                    cost_blocked, feed_in_mask,
+                )
+                gain = (
+                    _plan_value(profit.schedule, floor_soc, cap_kwh, hold)
+                    - _plan_value(current.schedule, floor_soc, cap_kwh, hold)
+                )
+                if gain > _PASS_MIN_GAIN_EUR:
+                    current = profit
+                    round_trip_gain = gain
+        elif not gate_active:
+            current = plan(
+                terminal_out, solar_kwh,
+                None if current is None else _pins_of(current.schedule),
+                frozenset(), cost_blocked, feed_in_mask,
+            )
+        assert current is not None
+        return _Passes(
+            current.schedule, terminal_out, precharge_out, overfill_gain, round_trip_gain,
+        )
+
+    passes = run_passes(feed_in_blocked)
     overfill = False
     if feed_in_blocked is not None:
         overfill = max(
-            slot.expected_soc_after for slot in schedule.slots
+            slot.expected_soc_after for slot in passes.schedule.slots
         ) >= battery_config.max_soc - _FULL_SOC_EPS
         if overfill:
             feed_in_blocked = None
-            schedule = solve(terminal, None)
+            passes = run_passes(None)
     floor_out = FeedInFloor(
         floor_eur_kwh=floor_per_kwh, active=feed_in_blocked is not None,
         overfill=overfill,
     ) if feed_in_floor_enabled else None
 
-    # Precharge: the plain plan above is the baseline. If neither its own peak
-    # SoC nor the forecast sun reaches the target, the deficit is bought in the
-    # cheapest unused slots that are under the buy average. No slot is forced:
-    # the deficit is a second terminal tier, so the DP itself picks the slots.
-    precharge_out = idle_precharge
-    if (
-        precharge is not None and precharge.active
-        and StorageMode.GridCharge in actions
-    ):
-        peak = max(
-            precharge.peak_soc or 0.0, battery_state.soc,
-            *(slot.expected_soc_after for slot in schedule.slots),
-        )
-        if peak < precharge.target_soc:
-            # The tier is measured from the floor, so it covers what the plain
-            # plan already ends with plus the energy still missing to the target.
-            end_soc = schedule.slots[-1].expected_soc_after
-            terminal = replace(
-                terminal,
-                precharge_kwh=(
-                    max(0.0, end_soc - floor_soc) + precharge.target_soc - peak
-                ) * cap_kwh,
-                precharge_eur_kwh=_precharge_value_per_kwh(
-                    precharge, degradation_cost, flat_per_kwh,
-                ),
-            )
-            schedule = solve(terminal, feed_in_blocked)
-            precharge_out = replace(
-                precharge, active=True, peak_soc=peak,
-                shortfall_kwh=(precharge.target_soc - peak) * cap_kwh,
-            )
-        else:
-            precharge_out = replace(
-                precharge, active=False, peak_soc=peak, shortfall_kwh=0.0,
-            )
     return replace(
-        schedule, terminal=terminal, gate=replace(idle_gate, active=gate_active),
-        precharge=precharge_out, feed_in_floor=floor_out,
+        passes.schedule, terminal=passes.terminal,
+        gate=replace(
+            idle_gate, active=gate_active,
+            overfill_gain_eur=passes.overfill_gain,
+            round_trip_gain_eur=passes.round_trip_gain,
+        ),
+        precharge=passes.precharge, feed_in_floor=floor_out,
+    )
+
+
+def _plan_value(
+    schedule: Schedule, floor_soc: float, cap_kwh: float, terminal: TerminalValuation,
+) -> float:
+    """Return a plan's profit plus the worth of the charge it ends with.
+
+    Plans that end at different SoC are only comparable once the leftover energy
+    is priced, and both must be priced by the same valuation.
+
+    Args:
+        schedule: A rolled-forward plan.
+        floor_soc: Planning floor the energy is measured from.
+        cap_kwh: Estimated usable capacity.
+        terminal: The valuation to price the end SoC with.
+
+    Returns:
+        Expected profit in EUR plus the terminal value of the final SoC.
+    """
+    return schedule.total_expected_profit_eur + _terminal_value(
+        schedule.slots[-1].expected_soc_after, floor_soc, cap_kwh, terminal,
     )
 
 
@@ -659,7 +845,8 @@ def _terminal_value(soc: float, floor_soc: float, cap_kwh: float,
 
     Each storage kWh above the floor is worth the highest price among the
     reserves that still cover it (the load reserve up to ``reserve_kwh``, the
-    precharge up to ``precharge_kwh``), else the flat price. Every reserve price
+    precharge up to ``precharge_kwh``, a pass's hold up to ``hold_kwh``), else
+    the flat price. Every reserve price
     is never below the flat one, and the covering set only shrinks with height,
     so the function is concave in ``soc``.
 
@@ -676,6 +863,7 @@ def _terminal_value(soc: float, floor_soc: float, cap_kwh: float,
     tiers = (
         (terminal.reserve_kwh, terminal.reserve_eur_kwh),
         (terminal.precharge_kwh, terminal.precharge_eur_kwh),
+        (terminal.hold_kwh, terminal.hold_eur_kwh),
     )
     value = 0.0
     done = 0.0
@@ -759,6 +947,7 @@ def sun_only_peak_soc(
     now: datetime,
     local_tz: tzinfo,
     days: int,
+    haircut: float = 0.0,
 ) -> float | None:
     """Return the highest SoC the forecast sun alone would lift the battery to.
 
@@ -778,6 +967,8 @@ def sun_only_peak_soc(
         now: Cycle timestamp — the walk starts at the hour containing it.
         local_tz: HA local timezone.
         days: Days to look ahead.
+        haircut: Fraction of every day's forecast total to leave out, for a
+            forecast that runs high (0.1 walks on 90 % of it).
 
     Returns:
         The peak SoC fraction (never below the current one), or ``None`` when the
@@ -800,7 +991,7 @@ def sun_only_peak_soc(
         total = totals.get(local.date(), 0.0)
         if total <= 0:
             break
-        net_ac = shape[local.hour] * total - base_load_profile.at(t, local_tz)
+        net_ac = shape[local.hour] * total * (1.0 - haircut) - base_load_profile.at(t, local_tz)
         stored = net_ac * leg if net_ac >= 0 else net_ac / leg
         soc = min(
             max(soc + stored / cap_kwh, battery_config.min_soc), battery_config.max_soc,
@@ -997,6 +1188,8 @@ def _run_dp(
     floor_soc: float | None = None,
     discharge_blocked: list[bool] | None = None,
     feed_in_blocked: list[bool] | None = None,
+    pinned: list[StorageMode | None] | None = None,
+    closed: frozenset[StorageMode] = frozenset(),
 ) -> list[list[list[StorageMode]]]:
     """Backward DP — compute the optimal mode for every (slot, soc_bucket, prev_mode) cell.
 
@@ -1032,6 +1225,11 @@ def _run_dp(
         feed_in_blocked: Per-slot flags; ``True`` removes FeedIn from that slot's
             choices (its sell price is below the feed-in floor). ``None`` blocks
             nothing.
+        pinned: Per-slot fixed modes; a slot with one has that mode as its only
+            choice, whatever the masks and ``closed`` say (a pass keeps what an
+            earlier pass gave the slot). ``None`` pins nothing.
+        closed: Modes removed from the choices of every slot that is not pinned
+            (e.g. GridCharge while a pass may only sell).
 
     Returns:
         ``choice[t][b][m]`` — the optimal StorageMode for slot ``t`` when the
@@ -1072,12 +1270,17 @@ def _run_dp(
     for t in range(n_slots - 1, -1, -1):
         price = future_slots[t]
         next_layer = value[t + 1]
-        barred = frozenset(
+        barred = closed | frozenset(
             mode for mode, mask in (
                 (StorageMode.Discharge, discharge_blocked),
                 (StorageMode.FeedIn, feed_in_blocked),
             ) if mask is not None and mask[t]
         )
+        pin = None if pinned is None or pinned[t] not in actions else pinned[t]
+        allowed = [
+            action == pin if pin is not None else action not in barred
+            for action in actions
+        ]
         for b in range(n_buckets):
             soc_in = bucketer.to_soc(b)
             # Per-action outcome is independent of prev_mode (only the penalty
@@ -1088,8 +1291,11 @@ def _run_dp(
             # (e.g. storing a small solar surplus every slot), which makes
             # the DP miss long arbitrage chains built out of tiny per-slot
             # SoC moves.
-            per_action: list[tuple[SlotOutcome, int, int, float, float]] = []
-            for action in actions:
+            per_action: list[tuple[SlotOutcome, int, int, float, float] | None] = []
+            for action_idx, action in enumerate(actions):
+                if not allowed[action_idx]:
+                    per_action.append(None)
+                    continue
                 outcome = simulate_slot(
                     soc_in=soc_in,
                     mode=action,
@@ -1112,9 +1318,10 @@ def _run_dp(
                 best_total = float("-inf")
                 best_mode = fallback_mode
                 for action_idx, action in enumerate(actions):
-                    if action in barred:
+                    entry = per_action[action_idx]
+                    if entry is None:
                         continue
-                    outcome, lo, hi, frac, throughput = per_action[action_idx]
+                    outcome, lo, hi, frac, throughput = entry
                     # Penalty applies only when the chosen action differs from
                     # the previous mode and the battery actually moves energy.
                     if prev_m == sentinel_prev or prev_m == action_idx:

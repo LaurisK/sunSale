@@ -542,6 +542,7 @@ def test_schedule_policy_passes_precharge_and_clamps_its_knobs():
     pol = primary[SchedulePolicy]
     assert pol.precharge_enabled is False
     assert (pol.precharge_days, pol.precharge_target_soc) == (3, pytest.approx(0.8))
+    assert pol.precharge_haircut == 0.0
     for days, pct, want_days, want_soc in (
         (5.0, 65.0, 5, 0.65), (0.0, 0.0, 1, 0.10), (30.0, 250.0, 7, 1.0), (2.6, 80.0, 3, 0.8),
     ):
@@ -552,3 +553,8 @@ def test_schedule_policy_passes_precharge_and_clamps_its_knobs():
         assert pol.precharge_enabled is True
         assert isinstance(pol.precharge_days, int) and pol.precharge_days == want_days
         assert pol.precharge_target_soc == pytest.approx(want_soc)
+    for pct, want in ((10.0, 0.10), (-5.0, 0.0), (90.0, 0.5)):
+        SchedulePolicyStep(lambda p=pct: ScheduleKnobs(
+            **base, precharge_haircut_pct=p,
+        )).seed(primary, _NOW)
+        assert primary[SchedulePolicy].precharge_haircut == pytest.approx(want)

@@ -1,4 +1,4 @@
-"""Tests for the discharge gate: running sell average and the single boosted-sun DP.
+"""Tests for the discharge gate: running sell average and the passes it switches on.
 
 Pure Python, no HA required. The unit tests pin ``fold_running_average``; the
 scenario tests drive ``optimize_schedule`` over a two-day hourly horizon (today
@@ -23,7 +23,9 @@ from custom_components.sun_sale.contract.models import (
     DerivedPowerHistory,
     GenerationSeries,
     GenerationSlot,
+    Precharge,
     PriceSeries,
+    RunningBuyAverage,
     RunningSellAverage,
     Schedule,
     SchedulePolicy,
@@ -31,6 +33,7 @@ from custom_components.sun_sale.contract.models import (
 )
 from custom_components.sun_sale.inbound.pricing import build_price_series
 from custom_components.sun_sale.pipeline import discharge_gate
+from custom_components.sun_sale.pipeline import schedule as schedule_module
 from custom_components.sun_sale.pipeline.battery import degradation_cost_per_kwh
 from custom_components.sun_sale.pipeline.calculation import calculate
 from custom_components.sun_sale.pipeline.dag_engine import NodeContext
@@ -181,20 +184,101 @@ def test_plain_dp_sells_below_the_average_so_the_gate_has_something_to_do():
     assert any(s.mode is D and sells[s.start] < _BAR for s in plain.slots)
 
 
-def test_gate_discharges_only_at_or_above_the_running_average():
+def test_gate_still_sells_the_dear_peak_above_the_average():
     prices = _prices(_TWO_PEAKS)
     gated = plan(prices, avg=_BAR)
     sells = _sell_by_start(gated, prices)
-    discharge = [s for s in gated.slots if s.mode is D]
     assert gated.gate.active is True
-    assert discharge, "the evening peak must still be sold"
-    assert all(sells[s.start] >= _BAR - 1e-9 for s in discharge)
+    assert any(s.mode is D and sells[s.start] >= _BAR for s in gated.slots)
 
 
-def test_average_above_every_price_stops_all_grid_discharge():
+def test_below_the_average_a_sale_is_planned_only_with_its_refill():
+    # The 0.275 morning peak is under the 0.50 bar, but the 0.073 afternoon
+    # valley refills what it sells: every sale under the bar has a charge after
+    # it that costs less than the sale pays, and the plan ends no emptier than
+    # the gated plan would have left it.
+    prices = _prices(_TWO_PEAKS)
+    gated = plan(prices, avg=_BAR)
+    sells = _sell_by_start(gated, prices)
+    below = [s for s in gated.slots if s.mode is D and sells[s.start] < _BAR]
+    assert below, "the morning peak pays more than the valley refill costs"
+    refills = [s for s in gated.slots if s.mode is StorageMode.GridCharge]
+    assert refills and min(r.start for r in refills) > min(b.start for b in below)
+    assert gated.gate.round_trip_gain_eur > 0.01
+
+
+def test_average_above_every_price_still_sells_only_what_it_buys_back():
     prices = _prices(_TWO_PEAKS)
     gated = plan(prices, avg=5.0)
-    assert not any(s.mode is D for s in gated.slots)
+    sold = [s for s in gated.slots if s.mode is D]
+    assert sold and any(s.mode is StorageMode.GridCharge for s in gated.slots)
+    # The stored energy is back by the end of the horizon: nothing was liquidated.
+    assert gated.slots[-1].expected_soc_after >= 0.90 - 0.02
+
+
+# ---------------------------------------------------------------------------
+# optimize_schedule: the profit pass (buy -> sell and sell -> buy)
+# ---------------------------------------------------------------------------
+
+_VALLEY_THEN_PEAK = {**{h: 0.02 for h in range(2, 6)}, **{h: 0.30 for h in range(8, 11)}}
+_PEAK_THEN_VALLEY = {**{h: 0.30 for h in range(8, 11)}, **{h: 0.02 for h in range(12, 16)}}
+_PEAK_ONLY = {h: 0.30 for h in range(8, 11)}
+
+
+def test_profit_pass_buys_in_the_valley_and_sells_the_peak_under_the_bar():
+    prices = _prices(_VALLEY_THEN_PEAK)
+    got = plan(prices, avg=_BAR, soc=0.12)
+    sells = _sell_by_start(got, prices)
+    charge = [s for s in got.slots if s.mode is StorageMode.GridCharge]
+    sale = [s for s in got.slots if s.mode is D]
+    assert charge and sale
+    assert max(c.start for c in charge) < min(d.start for d in sale)
+    assert all(sells[d.start] < _BAR for d in sale)
+    assert got.gate.round_trip_gain_eur > 0.01
+
+
+def test_profit_pass_sells_the_peak_and_buys_it_back_in_the_valley():
+    prices = _prices(_PEAK_THEN_VALLEY)
+    got = plan(prices, avg=_BAR, soc=0.90)
+    charge = [s for s in got.slots if s.mode is StorageMode.GridCharge]
+    sale = [s for s in got.slots if s.mode is D]
+    assert charge and sale
+    assert max(d.start for d in sale) < min(c.start for c in charge)
+    # What was sold is back: the plan finishes no emptier than it started.
+    assert got.slots[-1].expected_soc_after >= 0.90 - 0.02
+    assert got.gate.round_trip_gain_eur > 0.01
+
+
+def test_profit_pass_leaves_a_sale_it_cannot_buy_back_to_the_bar():
+    # A morning peak under the bar and nothing cheaper afterwards: selling would
+    # be liquidating stored energy, which is what the bar withholds.
+    prices = _prices(_PEAK_ONLY)
+    got = plan(prices, avg=_BAR, soc=0.90)
+    assert not any(s.mode is D for s in got.slots)
+    assert got.gate.round_trip_gain_eur == 0.0
+
+
+def test_profit_pass_reports_no_gain_when_the_prices_hold_no_pair():
+    prices = _prices({}, base1=0.20, base2=0.20)
+    got = plan(prices, avg=5.0, soc=0.90)
+    assert not any(s.mode in (D, StorageMode.GridCharge) for s in got.slots)
+    assert got.gate.round_trip_gain_eur == 0.0
+
+
+def test_profit_pass_does_not_report_a_gain_with_the_gate_off():
+    prices = _prices(_PEAK_THEN_VALLEY)
+    got = plan(prices, avg=_BAR, soc=0.90, enabled=False)
+    assert got.gate.active is False
+    assert got.gate.round_trip_gain_eur == 0.0
+
+
+def test_profit_pass_stays_under_the_unrestricted_plan():
+    prices = _prices(_TWO_PEAKS)
+    swept = plan(prices, avg=_BAR)
+    plain = plan(prices, avg=None, enabled=False)
+    # Whatever the profit pass adds, the unrestricted plan - which may also liquidate
+    # stored energy - is the ceiling on the cash it can reach.
+    assert swept.total_expected_profit_eur <= plain.total_expected_profit_eur + 1e-6
 
 
 def test_fixed_sell_price_is_never_gated_out():
@@ -404,3 +488,77 @@ async def test_node_moves_only_the_day_when_nothing_was_sold():
     stored = RunningSellAverage(value_eur_kwh=0.30, day=date(2024, 1, 14))
     schedule = await ScheduleNode()._compute(_ctx(stored, enabled=True))
     assert schedule.gate.average == RunningSellAverage(value_eur_kwh=0.30, day=TODAY)
+
+
+# ---------------------------------------------------------------------------
+# optimize_schedule: the passes append to one another
+# ---------------------------------------------------------------------------
+
+# Tomorrow's sun (8 kWh) fills a battery that starts nearly full, but its midday
+# sells for next to nothing - so the dear morning (0.19-0.22) is the place to make
+# room, and the 0.30 bar is above it. Only the evening (0.45) clears the bar.
+_CHEAP_MIDDAY = {
+    **{h: 0.04 for h in range(0, 6)}, 7: 0.16, 8: 0.19, 9: 0.22,
+    **{h: 0.03 for h in range(10, 16)}, 19: 0.45, 20: 0.45,
+}
+
+
+def test_overfill_pass_makes_room_in_a_slot_under_the_bar():
+    prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
+    got = plan(prices, avg=0.30, soc=0.90, solar=_sun(1.2), now=_LATE)
+    sells = _sell_by_start(got, prices)
+    morning = [s for s in got.slots
+               if s.mode is D and DAY2.replace(hour=6) <= s.start < DAY2.replace(hour=12)]
+    assert morning and all(sells[s.start] < 0.30 for s in morning)
+    assert got.gate.overfill_gain_eur > 0.01
+
+
+def test_overfill_pass_sells_nothing_the_sun_would_not_bring_back():
+    # The same prices with no sun: a sale under the bar would be liquidation.
+    prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
+    got = plan(prices, avg=0.30, soc=0.90, now=_LATE)
+    sells = _sell_by_start(got, prices)
+    assert not any(s.mode is D and sells[s.start] < 0.30 for s in got.slots)
+    assert got.gate.overfill_gain_eur == 0.0
+
+
+def test_overfill_pass_waits_for_the_gate():
+    prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
+    got = plan(prices, avg=0.30, soc=0.90, solar=_sun(1.2), now=_LATE, enabled=False)
+    assert got.gate.overfill_gain_eur == 0.0
+
+
+def test_a_later_pass_never_takes_back_an_earlier_passes_slot(monkeypatch):
+    # With the profit pass refused (and the overfill pass with it) the plan is what
+    # the precharge pass chose; allowing the pass adds pairs around those slots.
+    prices = _prices(_VALLEY_THEN_PEAK)
+    pre = Precharge(
+        average=RunningBuyAverage(0.10, TODAY), active=True, target_soc=0.6,
+        peak_soc=0.12, shortfall_kwh=4.0,
+    )
+    grid = (D, StorageMode.GridCharge)
+    with monkeypatch.context() as refused:
+        refused.setattr(schedule_module, "_PASS_MIN_GAIN_EUR", 1e9)
+        before = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
+    after = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
+    kept = {s.start for s in before.slots if s.mode in grid}
+    assert kept, "the precharge pass buys something to keep"
+    assert kept <= {s.start for s in after.slots if s.mode in grid}
+    assert after.gate.round_trip_gain_eur > 0.01
+    assert len({s.start for s in after.slots if s.mode in grid}) > len(kept)
+
+
+def test_precharge_buys_first_and_the_profit_pass_adds_the_pair_around_it():
+    prices = _prices(_VALLEY_THEN_PEAK)
+    pre = Precharge(
+        average=RunningBuyAverage(0.10, TODAY), active=True, target_soc=0.6,
+        peak_soc=0.12, shortfall_kwh=4.0,
+    )
+    got = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
+    sells = _sell_by_start(got, prices)
+    assert got.precharge.active and got.gate.active
+    charge = [s for s in got.slots if s.mode is StorageMode.GridCharge]
+    sale = [s for s in got.slots if s.mode is D]
+    assert charge and sale
+    assert all(sells[d.start] < _BAR for d in sale)
+    assert got.slots[-1].expected_soc_after >= 0.60 - 0.05

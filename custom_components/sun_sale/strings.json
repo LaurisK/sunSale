@@ -1177,6 +1177,9 @@
       },
       "precharge_target_soc_pct": {
         "name": "Precharge Target SoC"
+      },
+      "precharge_haircut_pct": {
+        "name": "Precharge Forecast Haircut"
       }
     },
     "select": {

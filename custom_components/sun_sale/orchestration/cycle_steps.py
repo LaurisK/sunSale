@@ -46,6 +46,8 @@ from ..contract.const import (
     SCHEDULE_OVERFILL_BOOST_PCT_MIN,
     SCHEDULE_PRECHARGE_DAYS_MAX,
     SCHEDULE_PRECHARGE_DAYS_MIN,
+    SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX,
+    SCHEDULE_PRECHARGE_HAIRCUT_PCT_MIN,
     SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MAX,
     SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MIN,
     SCHEDULE_PROFITABILITY_TILT_ALPHA_MAX,
@@ -167,6 +169,7 @@ class ScheduleKnobs:
     precharge_enabled: bool = False
     precharge_days: float = 3
     precharge_target_soc_pct: float = 80.0
+    precharge_haircut_pct: float = 0.0
 
 
 class CycleStep:
@@ -688,6 +691,11 @@ class SchedulePolicyStep(CycleStep):
                 k.precharge_target_soc_pct,
                 SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MIN,
                 SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MAX,
+            ) / 100.0,
+            precharge_haircut=_clamp(
+                k.precharge_haircut_pct,
+                SCHEDULE_PRECHARGE_HAIRCUT_PCT_MIN,
+                SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX,
             ) / 100.0,
             mode_change_penalty_eur_per_kwh=_clamp(
                 k.mode_change_penalty_eur_per_kwh,

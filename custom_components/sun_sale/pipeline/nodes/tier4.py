@@ -152,6 +152,7 @@ class ScheduleNode(DagNode):
                 running_buy, price_series, generation, base_load_profile,
                 battery, battery_state, ctx.now, ctx.config.local_tz,
                 days=policy.precharge_days, target_soc=policy.precharge_target_soc,
+                haircut=policy.precharge_haircut,
             )
 
         # Resolved here rather than in the policy seed step: sizing the reserve

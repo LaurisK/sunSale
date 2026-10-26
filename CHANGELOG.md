@@ -10,6 +10,54 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Added
+- **Precharge Forecast Haircut number** (`number.sunsale_precharge_forecast_haircut`,
+  0–50 %, default 0 = trust the forecast; a row in the panel's schedule drawer).
+  The percentage the forecast sun is assumed to run high by when the precharge
+  decides and buys: the sun-only walk counts `1 − haircut` of it, and the precharge
+  pass plans on the same figure — the opposite bet of the overfill boost.
+  `outputs.pipeline.schedule_policy.precharge_haircut_pct`.
+
+### Changed
+- **The planner's opt-in features are now four passes that append to one another**
+  instead of masks on one DP plus re-solves from scratch. Each pass solves the DP
+  again with the GridCharge / Discharge slots earlier passes chose *pinned*
+  (`_run_dp(pinned=…)`), so it fills only the free slots and never takes one back,
+  while the solar-routing modes are re-picked around them. Order: **1 overfill**,
+  **2 precharge**, **3 sell bar**, **4 profit**. The DP still sizes every group of
+  slots — nothing is forced by a rule, which is what broke the first gate on
+  2026-10-11/12. With every switch off the plan is bit-identical to before.
+  - **Overfill (discharge gate).** Stored energy is sold in the best-priced slots —
+    under the running sell average too — as long as the boosted sun brings it back
+    by the horizon end, so the room for a surplus that would be exported cheaply is
+    made where it pays, and nothing the sun would not refill is sold. Reported as
+    `outputs.schedule.gate.overfill_gain_eur`.
+  - **Profit (discharge gate).** With the gate on, buy→sell and sell→buy pairs
+    inside the known prices get slots even when the day's best sell sits just
+    under the bar (live 2026-10-22, both installs: buy 0.151 at 22:45, sell 0.220
+    at 09:00 against a 0.241 bar, a flat all-`self_use` plan before). Discharge
+    opens down to the cycle cost and the plan so far's end SoC is held at the
+    dearest sell, so a sale of stored energy with no cheaper way back is still
+    withheld; a pass is kept only for a gain above €0.01. Replay of the live
+    snapshots: the 64 kWh install is unchanged (+€0.409, same slots), the 42 kWh
+    install ends one lump fuller (SoC 0.478 vs 0.400, ≈ €0.22 better under the hold)
+    — the spread is thin, this is not a large number. Reported as
+    `outputs.schedule.gate.round_trip_gain_eur`.
+  - **Precharge now runs before the profit pass**, against the plan with no grid
+    trades yet, so purchases the profit pass would make anyway no longer count
+    toward the target: it buys the whole gap first and holds more at the end (test
+    geometry: end SoC 0.73 vs 0.51, −€0.32 for the horizon). `precharge.peak_soc`
+    is the peak before the pass. Precharge also plans on `solar × (1 − haircut)`;
+    before, with the discharge gate on, its second DP planned on the *boosted* sun.
+  - **The feed-in floor's overfill guard judges the final plan.** The passes run
+    with the floor first and again without it when the final plan fills the
+    battery — so energy a precharge bought counts as filling it.
+  - `check_schedule` allows a below-average Discharge slot only when the overfill
+    or the profit gain is positive (never below the battery cycle cost), and flags
+    a negative gain or one reported with the gate off.
+  A solve costs ≈ 0.2 s on 288 slots; gate + floor + precharge run ≈ 0.6 s (was
+  ≈ 0.4 s). Contract in `CLAUDE.md` → *Discharge gate*, *Precharge*.
+
 ## [0.10.0] — 2026-10-16
 
 ### Added

@@ -1103,7 +1103,7 @@
       { key: 'load_reserve',           label: 'Load reserve',           match: ['load_reserve'],
         info: 'When on, charge the house will need over the next three days (load forecast solar will not cover) is valued at buy price at the end of the plan, so the planner stops selling it at an evening peak only to buy it back overnight.' },
       { key: 'discharge_gate',         label: 'Discharge above average', match: ['discharge_above_average'],
-        info: 'When on, stored energy is sold to the grid only in slots priced at or above the running sell-price average (0.9 × previous + 0.1 × yesterday\'s realized sale price, updated daily). The plan is also built for a stronger sun than forecast (the overfill boost), so the battery keeps room for it: less grid charging overnight and the stored energy sold in the best-priced slots.' },
+        info: 'When on, stored energy is sold to the grid only in slots priced at or above the running sell-price average (0.9 × previous + 0.1 × yesterday\'s realized sale price, updated daily). The plan is also built for a stronger sun than forecast (the overfill boost), so the battery keeps room for it: stored energy is sold in the best-priced slots, below the average too, when the sun refills it. Buy-then-sell and sell-then-buy pairs inside the known prices are planned below the average as well.' },
       { key: 'feed_in_floor',         label: 'Feed-in above average',  match: ['feed_in_above_average'],
         info: 'When on, surplus solar is fed in only in slots selling at or above what a stored kWh would fetch at the running sell-price average (average × round-trip efficiency − battery wear). Below that the surplus goes into the battery and only what does not fit is exported, so cheap midday feed-in makes way for better-priced slots later. When the plan would fill the battery anyway it is left as it is.' },
       { key: 'precharge',             label: 'Precharge below average', match: ['precharge_below_average'],
@@ -1129,6 +1129,8 @@
         info: 'How many days of forecast solar the precharge checks (1–7). If the sun alone reaches the target SoC within them, nothing is pre-bought. Days the forecast does not reach end the check. Only used while the Precharge below average switch is on.' },
       { key: 'precharge_target_soc',   label: 'Precharge target SoC',   match: ['precharge_target_soc'], unit: '%',
         info: 'Battery level the precharge holds at the end of the plan when the forecast sun will not reach it. Only used while the Precharge below average switch is on.' },
+      { key: 'precharge_haircut',      label: 'Precharge forecast haircut', match: ['precharge_forecast_haircut'], unit: '%',
+        info: 'Percent the forecast sun is assumed to run high by when the precharge decides and buys (the opposite bet of the overfill boost). Higher → more pre-bought on days the forecast is optimistic. 0 trusts the forecast. Only used while the Precharge below average switch is on.' },
     ];
 
     _SCHEDULE_SELECTS = [

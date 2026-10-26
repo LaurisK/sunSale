@@ -254,14 +254,21 @@ class TerminalValuation:
     to ``reserve_kwh`` (the load reserve — house load the next days' solar will
     not cover), ``precharge_eur_kwh`` each up to ``precharge_kwh`` (what the
     plain plan ends with plus the energy still missing to the precharge target)
-    and ``flat_eur_kwh`` each above both. Where the two reserves overlap the higher price applies.
+    and ``flat_eur_kwh`` each above both. Where the reserves overlap the higher price applies.
     Both sizes 0 is the single flat value the planner always used.
+
+    ``hold_kwh`` / ``hold_eur_kwh`` is a third tier used only by the overfill and
+    profit passes' own DPs (never reported): the energy the plan so far ends with,
+    priced above any sell so the pass may trade it in the middle of the horizon
+    but not leave it short at the end.
     """
     reserve_kwh: float       # storage-side kWh valued at reserve_eur_kwh
     reserve_eur_kwh: float   # EUR per storage kWh inside the reserve
     flat_eur_kwh: float      # EUR per storage kWh above the reserves
     precharge_kwh: float = 0.0       # storage-side kWh valued at precharge_eur_kwh
     precharge_eur_kwh: float = 0.0   # EUR per storage kWh inside the precharge
+    hold_kwh: float = 0.0            # storage-side kWh valued at hold_eur_kwh
+    hold_eur_kwh: float = 0.0        # EUR per storage kWh inside the hold
 
 
 @dataclass(frozen=True)
@@ -284,9 +291,17 @@ class DischargeGate:
 
     ``average`` is carried even while the gate is off, because it is the value
     the coordinator persists. ``active`` says the gate shaped this plan.
+    ``overfill_gain_eur`` is what the overfill pass added (0 when no overfill was
+    expected or no sale made room for it): stored energy sold in the best-priced
+    slots, even under the bar, because the sun refills it. ``round_trip_gain_eur``
+    is what the profit pass added on top of the plan before it (0 when it found
+    nothing): buy→sell and sell→buy pairs inside the known prices that the
+    Discharge bar alone had ruled out.
     """
     average: RunningSellAverage | None = None
     active: bool = False
+    round_trip_gain_eur: float = 0.0
+    overfill_gain_eur: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -328,10 +343,13 @@ class Precharge:
     plan's own peak is under the target too, and re-plans with the shortfall
     valued at the horizon end. ``peak_soc`` is the highest SoC reached without
     the precharge (walk and plain plan) and ``shortfall_kwh`` its gap to the
-    target, for display.
+    target, for display. ``haircut`` is the fraction the forecast sun is assumed
+    to run high by: the walk and the precharge pass's DP both plan on
+    ``solar × (1 − haircut)``.
     """
     average: RunningBuyAverage | None = None
     active: bool = False
+    haircut: float = 0.0                    # fraction taken off the forecast sun
     target_soc: float = 0.0                 # fraction
     peak_soc: float | None = None           # highest SoC of the sun-only walk
     shortfall_kwh: float = 0.0              # storage-side kWh the walk misses
@@ -420,7 +438,9 @@ class SchedulePolicy:
             falls short too, and a confirmed price slot buys below the running
             buy-price average, the planner buys the deficit (target minus that
             peak) in the cheapest unused slots, as long as they are under the
-            average. Can only make the planner hold more.
+            average. Can only make the planner hold more. ``precharge_haircut``
+            is the fraction the forecast sun is assumed to run high by (0.1 =
+            plan on 90 %) for the walk and that purchase.
         ``max_battery_charge_kw`` / ``max_battery_discharge_kw`` — the battery
             legs' live ceilings from ``InverterCapability``, already reduced
             against ``BatteryConfig``. ``ScheduleNode`` substitutes them into the
@@ -451,6 +471,7 @@ class SchedulePolicy:
     precharge_enabled: bool = False
     precharge_days: int = 3                 # days of forecast solar looked at
     precharge_target_soc: float = 0.8       # fraction held at the horizon end
+    precharge_haircut: float = 0.0          # fraction taken off the forecast sun
 
 
 @dataclass(frozen=True)

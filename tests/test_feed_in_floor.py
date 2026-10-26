@@ -162,13 +162,24 @@ def test_a_battery_already_full_with_the_sun_to_come_is_left_to_the_plain_plan()
     assert held.feed_in_floor.active is False
 
 
-def test_floor_survives_a_precharge_replan():
-    """The mask is carried into the second DP the precharge runs."""
+def test_floor_survives_a_precharge_pass():
+    """The mask is carried into the DP the precharge pass runs."""
     pre = Precharge(
-        average=RunningBuyAverage(1.0, TODAY), active=True, target_soc=0.9,
+        average=RunningBuyAverage(1.0, TODAY), active=True, target_soc=0.8,
         peak_soc=0.3, shortfall_kwh=6.0,
     )
     held = plan(_FLAT, _SUN, precharge=pre)
     assert held.feed_in_floor.active is True
     assert all(s >= _floor() - 1e-9 for s in _feed_in_sells(held, _FLAT))
+
+
+def test_a_precharge_that_fills_the_battery_counts_as_overfill():
+    """The guard judges the final plan: bought energy plus the sun leaves no room."""
+    pre = Precharge(
+        average=RunningBuyAverage(1.0, TODAY), active=True, target_soc=0.9,
+        peak_soc=0.3, shortfall_kwh=6.0,
+    )
+    held = plan(_FLAT, _SUN, precharge=pre)
+    assert held.feed_in_floor.overfill is True
+    assert held.feed_in_floor.active is False
 

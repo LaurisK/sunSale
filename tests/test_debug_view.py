@@ -116,6 +116,7 @@ def make_coordinator(
     coord.precharge_enabled = False
     coord.precharge_days = 3
     coord.precharge_target_soc_pct = 80.0
+    coord.precharge_haircut_pct = 10.0
     coord.battery_config.round_trip_efficiency = 0.9
 
     tariff_cfg: TariffConfig = default_tariff_config()
@@ -358,6 +359,8 @@ def test_schedule_gate_serialised():
         gate=DischargeGate(
             average=RunningSellAverage(value_eur_kwh=0.1234567, day=date(2024, 1, 15)),
             active=True,
+            round_trip_gain_eur=0.123456,
+            overfill_gain_eur=0.0123456,
         ),
     )
     result = _coordinator_to_dict("e", coord)
@@ -365,6 +368,8 @@ def test_schedule_gate_serialised():
         "active": True,
         "average_eur_kwh": 0.123457,
         "average_day": "2024-01-15",
+        "round_trip_gain_eur": 0.1235,
+        "overfill_gain_eur": 0.0123,
     }
     policy = result["pipeline"]["schedule_policy"]
     assert policy["discharge_gate_enabled"] is True
@@ -425,6 +430,7 @@ def test_schedule_precharge_serialised():
     assert policy["precharge_enabled"] is False
     assert policy["precharge_days"] == 3
     assert policy["precharge_target_soc_pct"] == 80.0
+    assert policy["precharge_haircut_pct"] == 10.0
 
 
 def test_schedule_precharge_none_for_a_hand_built_schedule():

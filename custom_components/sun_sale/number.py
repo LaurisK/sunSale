@@ -24,6 +24,7 @@ from .contract.const import (
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
     DEFAULT_SCHEDULE_PRECHARGE_DAYS,
+    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
     DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
     DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
     DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
@@ -40,6 +41,8 @@ from .contract.const import (
     SCHEDULE_OVERFILL_BOOST_PCT_MIN,
     SCHEDULE_PRECHARGE_DAYS_MAX,
     SCHEDULE_PRECHARGE_DAYS_MIN,
+    SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX,
+    SCHEDULE_PRECHARGE_HAIRCUT_PCT_MIN,
     SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MAX,
     SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MIN,
     SCHEDULE_PROFITABILITY_TILT_ALPHA_MAX,
@@ -74,6 +77,7 @@ async def async_setup_entry(
         OverfillBoostNumber(coordinator, entry),
         PrechargeDaysNumber(coordinator, entry),
         PrechargeTargetSocNumber(coordinator, entry),
+        PrechargeHaircutNumber(coordinator, entry),
     ])
 
 
@@ -254,6 +258,20 @@ class PrechargeTargetSocNumber(_SunSalePolicyNumber):
     _unique_suffix = "precharge_target_soc_pct"
     _coord_attr = "precharge_target_soc_pct"
     _default_value = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT
+
+
+class PrechargeHaircutNumber(_SunSalePolicyNumber):
+    """Percent the forecast sun is assumed to run high by when the precharge buys."""
+
+    _attr_name = "sunSale Precharge Forecast Haircut"
+    _attr_icon = "mdi:weather-partly-cloudy"
+    _attr_native_unit_of_measurement = "%"
+    _attr_native_min_value = SCHEDULE_PRECHARGE_HAIRCUT_PCT_MIN
+    _attr_native_max_value = SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX
+    _attr_native_step = 5
+    _unique_suffix = "precharge_haircut_pct"
+    _coord_attr = "precharge_haircut_pct"
+    _default_value = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT
 
 
 class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity):

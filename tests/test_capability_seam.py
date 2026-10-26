@@ -394,6 +394,7 @@ class _KnobCoordinator:
     precharge_enabled = False
     precharge_days = 3
     precharge_target_soc_pct = 80.0
+    precharge_haircut_pct = 0.0
     mode_change_penalty_eur_per_kwh = 0.005
     profitability_tilt_alpha = 0.5
     terminal_value_discount = 0.5

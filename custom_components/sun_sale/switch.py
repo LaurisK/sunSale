@@ -207,10 +207,13 @@ class DischargeGateSwitch(_SunSaleSwitchBase):
 
     Discharge-to-grid is then offered only in slots selling at or above the
     running sell-price average (0.9 × previous + 0.1 × the price yesterday's
-    discharges to the grid really sold at, updated daily). The plan is also built for a stronger sun than forecast (the
-    overfill boost), so the battery is left room for the surplus: less grid
-    charging overnight, and stored energy sold in the best-priced slots.
-    Dispatch-affecting, hence OFF by default.
+    discharges to the grid really sold at, updated daily) — with two additions
+    that sell below it only for energy that comes back: the overfill pass plans
+    for a stronger sun than forecast (the overfill boost) and sells stored energy
+    in the best-priced slots to make room for the surplus, and the profit pass
+    plans a buy→sell or sell→buy pair inside the known prices that returns what
+    it sells. Each pass appends to the plan before it and never takes a slot
+    back. Dispatch-affecting, hence OFF by default.
     """
 
     _attr_name = "sunSale Discharge Above Average"
@@ -243,14 +246,14 @@ class PrechargeSwitch(_SunSaleSwitchBase):
     """When on the scheduler fills leftover cheap slots up toward a target SoC.
 
     If the next Precharge Days of forecast solar would not lift the battery to
-    the Precharge Target SoC, the plan's own charging stops short of it, and a
-    confirmed price slot buys below the running buy-price average (0.9 ×
-    previous + 0.1 × the price yesterday's grid charging really paid, updated
-    daily), the planner plans again with
-    the missing energy worth that average at the end of its horizon — so the
-    unused slots under the average fill up. Meant for the dark months, to have
-    charge in hand for prices beyond the plan's reach. Dispatch-affecting, hence
-    OFF by default.
+    the Precharge Target SoC (counting only 1 − the Precharge Forecast Haircut of
+    the forecast), the plan so far stops short of it, and a confirmed price slot
+    buys below the running buy-price average (0.9 × previous + 0.1 × the price
+    yesterday's grid charging really paid, updated daily), the planner plans
+    again with the missing energy worth that average at the end of its horizon —
+    so the unused slots under the average fill up. Meant for the dark months, to
+    have charge in hand for prices beyond the plan's reach. Dispatch-affecting,
+    hence OFF by default.
     """
 
     _attr_name = "sunSale Precharge Below Average"

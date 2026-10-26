@@ -228,6 +228,52 @@ def test_gate_check_flags_a_discharge_below_the_average() -> None:
     assert "gate" in result.mismatches and result.overall_ok is False
 
 
+def test_gate_check_allows_a_below_average_discharge_the_profit_pass_paid_for() -> None:
+    gate = {**_GOOD_GATE, "round_trip_gain_eur": 0.25}
+    result = check_schedule(_gate_snap(gate, sells={18: 0.10}))
+    assert result.gate.below_average_discharges == 1
+    assert result.gate.round_trip_gain_eur == 0.25
+    assert result.gate.ok and result.overall_ok is True
+
+
+def test_gate_check_allows_a_below_average_discharge_the_overfill_pass_paid_for() -> None:
+    gate = {**_GOOD_GATE, "overfill_gain_eur": 0.40}
+    result = check_schedule(_gate_snap(gate, sells={18: 0.10}))
+    assert result.gate.below_average_discharges == 1
+    assert result.gate.overfill_gain_eur == 0.40
+    assert result.gate.ok and result.overall_ok is True
+
+
+def test_gate_check_flags_a_below_average_discharge_without_a_pass_gain() -> None:
+    gate = {**_GOOD_GATE, "round_trip_gain_eur": 0.0, "overfill_gain_eur": 0.0}
+    result = check_schedule(_gate_snap(gate, sells={18: 0.10}))
+    assert not result.gate.ok
+
+
+def test_gate_check_flags_a_negative_pass_gain() -> None:
+    for key in ("round_trip_gain_eur", "overfill_gain_eur"):
+        result = check_schedule(_gate_snap({**_GOOD_GATE, key: -0.05}))
+        assert not result.gate.ok, key
+
+
+def test_gate_check_flags_a_pass_discharge_under_the_cycle_cost() -> None:
+    # wear 0.05, efficiency 0.9 -> the planner never offers Discharge under 0.111
+    gate = {**_GOOD_GATE, "round_trip_gain_eur": 0.25}
+    snap = _gate_snap(gate, sells={18: 0.05})
+    snap.debug["config"]["round_trip_efficiency"] = 0.9
+    snap.debug["pipeline"]["degradation_cost_per_kwh"] = 0.05
+    result = check_schedule(snap)
+    assert result.gate.below_cost_discharges == 1
+    assert not result.gate.ok
+
+
+def test_gate_check_flags_a_pass_gain_reported_while_the_gate_is_off() -> None:
+    for key in ("round_trip_gain_eur", "overfill_gain_eur"):
+        gate = {**_GOOD_GATE, "active": False, key: 0.25}
+        result = check_schedule(_gate_snap(gate, enabled=False))
+        assert not result.gate.ok, key
+
+
 def test_gate_check_flags_a_stale_average() -> None:
     gate = {**_GOOD_GATE, "average_day": "2024-01-13"}
     result = check_schedule(_gate_snap(gate))

@@ -86,6 +86,7 @@ def plan_precharge(
     local_tz: tzinfo,
     days: int,
     target_soc: float,
+    haircut: float = 0.0,
 ) -> Precharge:
     """Decide whether the planner should hold ``target_soc`` at the horizon end.
 
@@ -101,6 +102,9 @@ def plan_precharge(
         local_tz: HA local timezone.
         days: Days of forecast solar to look at.
         target_soc: Wanted SoC fraction.
+        haircut: Fraction the forecast sun is assumed to run high by; the walk
+            counts only ``1 − haircut`` of it, and the decision carries it so the
+            scheduler's precharge pass plans on the same figure.
 
     Returns:
         The decision. ``active`` is False whenever the sun reaches the target
@@ -108,18 +112,21 @@ def plan_precharge(
         average, or there is no average yet; ``average`` is always carried.
     """
     target = min(max(target_soc, 0.0), battery_config.max_soc)
+    haircut = min(max(haircut, 0.0), 1.0)
     peak = sun_only_peak_soc(
         generation, base_load_profile, battery_config, battery_state,
-        now, local_tz, days,
+        now, local_tz, days, haircut,
     )
     if peak is None or peak >= target:
-        return Precharge(average=average, target_soc=target, peak_soc=peak)
+        return Precharge(
+            average=average, haircut=haircut, target_soc=target, peak_soc=peak,
+        )
     shortfall = (target - peak) * battery_state.estimated_capacity_kwh
     cheap_confirmed = average is not None and any(
         s.end > now and s.buy_eur_kwh < average.value_eur_kwh - PRICE_EPS
         for s in price_series.priced_slots
     )
     return Precharge(
-        average=average, active=cheap_confirmed, target_soc=target,
-        peak_soc=peak, shortfall_kwh=shortfall,
+        average=average, active=cheap_confirmed, haircut=haircut,
+        target_soc=target, peak_soc=peak, shortfall_kwh=shortfall,
     )

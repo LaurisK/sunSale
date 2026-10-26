@@ -502,6 +502,9 @@ DEFAULT_SCHEDULE_FEED_IN_FLOOR = False
 DEFAULT_SCHEDULE_PRECHARGE = False
 DEFAULT_SCHEDULE_PRECHARGE_DAYS = 3
 DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT = 80.0
+# Percentage the forecast sun is assumed to run high by when the precharge decides
+# and buys (0 = trust the forecast, the opposite bet of the overfill boost).
+DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT = 0.0
 
 # Numeric schedule-policy knobs. Values mirror the in-module DEFAULT_* used by
 # pipeline/schedule.py so that the user-facing entities start at the same
@@ -549,3 +552,5 @@ SCHEDULE_PRECHARGE_DAYS_MIN = 1
 SCHEDULE_PRECHARGE_DAYS_MAX = 7
 SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MIN = 10.0
 SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MAX = 100.0
+SCHEDULE_PRECHARGE_HAIRCUT_PCT_MIN = 0.0
+SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX = 50.0
