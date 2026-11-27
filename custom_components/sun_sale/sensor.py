@@ -23,14 +23,12 @@ from .contract.const import (
 )
 from .contract.models import (
     PRICE_STAT_SOURCE_ACTUAL,
-    ArrayCalibration,
     BakedObservedHistory,
     BaseLoadProfile,
     BatteryRuntimeEstimate,
     CalculationResult,
     DerivedPowerHistory,
     ForecastErrorSeries,
-    ForecastQualityStore,
     GenerationSeries,
     InverterModeHistory,
     InverterModeReading,
@@ -45,9 +43,7 @@ from .contract.models import (
     PriceSeries,
     PriceSlot,
     Schedule,
-    SolarHealth,
     StorageMode,
-    SunTimes,
 )
 from .currency import currency_icon, per_kwh_unit, resolve_currency
 from .orchestration.coordinator import SunSaleCoordinator
@@ -882,49 +878,6 @@ class DashboardSensor(_PanelPayloadSensor):
 
         live_flows = self._build_live_flows(soc_pct)
 
-        quality: ForecastQualityStore | None = self.coordinator.data.get("forecast_quality")
-        sun_times: SunTimes | None = self.coordinator.data.get("sun_times")
-        forecast_quality_data = None
-        if quality is not None:
-            forecast_quality_data = {
-                "sunrise_utc": sun_times.today_sunrise.isoformat() if (sun_times and sun_times.today_sunrise) else None,
-                "sunset_utc": sun_times.today_sunset.isoformat() if (sun_times and sun_times.today_sunset) else None,
-                "csi_bins": {k: v.metrics() for k, v in quality.csi_bins.items()},
-                "elevation_bins": {k: v.metrics() for k, v in quality.elevation_bins.items()},
-                "azimuth_bins": {k: v.metrics() for k, v in quality.azimuth_bins.items()},
-                "horizon": {k: v.metrics() for k, v in quality.horizon.items()},
-                "horizon_pending_count": len(quality.horizon_pending),
-            }
-
-        calibration: ArrayCalibration | None = self.coordinator.data.get("array_calibration")
-        array_calibration_data = None
-        if calibration is not None:
-            array_calibration_data = {
-                "kwp_eff": round(calibration.kwp_eff, 3),
-                "tilt_deg": round(calibration.tilt_deg, 1),
-                "azimuth_deg": round(calibration.azimuth_deg, 1),
-                "implied_forecast_kwp": (
-                    round(calibration.implied_forecast_kwp, 3)
-                    if calibration.implied_forecast_kwp is not None else None
-                ),
-                "correction_factor": (
-                    round(calibration.correction_factor, 3)
-                    if calibration.correction_factor is not None else None
-                ),
-                "confidence": round(calibration.confidence, 3),
-                "n_days": calibration.n_days,
-            }
-
-        health: SolarHealth | None = self.coordinator.data.get("solar_health")
-        solar_health_data = None
-        if health is not None:
-            solar_health_data = {
-                "status": health.status,
-                "ratio": round(health.ratio, 3) if health.ratio is not None else None,
-                "recent_days": health.recent_days,
-                "baseline_days": health.baseline_days,
-            }
-
         gen: GenerationSeries | None = self.coordinator.data.get("forecast")
         observed: ObservedGenerationSeries | None = self.coordinator.data.get("observed_generation")
         forecast_daily_kwh: dict[str, float] | None = None
@@ -1008,9 +961,6 @@ class DashboardSensor(_PanelPayloadSensor):
             "battery_soc_entity_id": self.coordinator._inverter_entity_ids.get(  # noqa: SLF001
                 "battery_soc", "",
             ) or config.get(CONF_INVERTER_ENTITY_BATTERY_SOC, ""),
-            "forecast_quality": forecast_quality_data,
-            "array_calibration": array_calibration_data,
-            "solar_health": solar_health_data,
             "forecast_daily_kwh": forecast_daily_kwh,
             "forecast_daily_price": _serialize_price_estimates(
                 self.coordinator.data.get("price_forecast")

@@ -3,6 +3,11 @@
 Cutting a release is three edits + a tag. CI ([`ci.yml`](../.github/workflows/ci.yml))
 must be green first.
 
+The `/release` skill (`.claude/skills/release/SKILL.md`, runs on Haiku) does
+steps 1–2, runs `scripts/checks.sh` and — when the tree is clean apart from
+untracked files — commits `Release vX.Y.Z` and tags `vX.Y.Z`. The push stays
+manual.
+
 ## 1. Bump the version
 
 Edit `version` in [`custom_components/sun_sale/manifest.json`](../custom_components/sun_sale/manifest.json)
@@ -42,4 +47,6 @@ which zips `custom_components/sun_sale/` (files at archive root) and attaches
 - HACS notifies users of an update only when a **new GitHub release is
   published** (a new `v*` tag) — never on plain commits to `master`. The tag
   name is the "available version"; keep it equal to `manifest.json`'s `version`.
-- The user commits and tags manually — this is the convention, not automation.
+- The user commits and pushes manually — the convention, not automation. The one
+  exception is the `/release` skill's commit and tag from a clean tree; it never
+  pushes.

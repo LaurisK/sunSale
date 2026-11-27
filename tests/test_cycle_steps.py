@@ -20,7 +20,6 @@ from custom_components.sun_sale.contract.const import (
 )
 from custom_components.sun_sale.contract.models import (
     AcPortPowerReading,
-    ArrayCalibration,
     BackupPowerReading,
     BakedObservedHistory,
     BatteryReading,
@@ -30,7 +29,6 @@ from custom_components.sun_sale.contract.models import (
     DerivedPowerHistory,
     DerivedPowerSample,
     EstimatedCapacity,
-    ForecastQualityStore,
     GenerationHistory,
     GenerationReading,
     GridExportTodayReading,
@@ -48,7 +46,6 @@ from custom_components.sun_sale.contract.models import (
     SchedulePolicy,
     SolarData,
     SolarEntry,
-    SunTimes,
     YesterdayPrices,
 )
 from custom_components.sun_sale.orchestration.cycle_steps import (
@@ -292,22 +289,14 @@ def test_stored_primaries_seeds_all_keys_with_defaults():
         monthly_bill_store=FakeStore(value=None),
         price_history_store=FakeStore(value=None),
         price_curve_store=FakeStore(value=None),
-        forecast_quality_store=FakeStore(value=None),
-        array_calibration_store=FakeStore(value=None),
         mode_history_store=FakeStore(value=None),
-        read_sun_times=lambda now: SunTimes(today_sunrise=None, today_sunset=None),
         sell_average_store=FakeStore(value=None),
     ).seed(primary, _NOW)
     assert primary[BakedObservedHistory] == BakedObservedHistory(records=())
     assert primary[MonthlyBillState] is None      # None is meaningful, not defaulted
     assert primary[PriceHistory] == PriceHistory(peaks=())
     assert primary[PriceCurveHistory] == PriceCurveHistory()
-    assert primary[ForecastQualityStore] == ForecastQualityStore()
-    # None is meaningful: a zero-capacity calibration would make every
-    # clear-sky index infinite, so "not fitted yet" must stay distinguishable.
-    assert primary[ArrayCalibration] is None
     assert primary[InverterModeHistory] == InverterModeHistory(samples=())
-    assert isinstance(primary[SunTimes], SunTimes)
     # None = cold start; the schedule seeds the average from today's prices.
     assert primary[RunningSellAverage] is None
     assert primary[RunningBuyAverage] is None
@@ -322,10 +311,7 @@ def test_stored_primaries_injects_the_persisted_sell_average():
         monthly_bill_store=FakeStore(value=None),
         price_history_store=FakeStore(value=None),
         price_curve_store=FakeStore(value=None),
-        forecast_quality_store=FakeStore(value=None),
-        array_calibration_store=FakeStore(value=None),
         mode_history_store=FakeStore(value=None),
-        read_sun_times=lambda now: SunTimes(today_sunrise=None, today_sunset=None),
         sell_average_store=FakeStore(value=avg),
     ).seed(primary, _NOW)
     assert primary[RunningSellAverage] is avg
@@ -518,10 +504,7 @@ def test_stored_primaries_injects_the_persisted_buy_average():
         monthly_bill_store=FakeStore(value=None),
         price_history_store=FakeStore(value=None),
         price_curve_store=FakeStore(value=None),
-        forecast_quality_store=FakeStore(value=None),
-        array_calibration_store=FakeStore(value=None),
         mode_history_store=FakeStore(value=None),
-        read_sun_times=lambda now: SunTimes(today_sunrise=None, today_sunset=None),
         buy_average_store=FakeStore(value=avg),
     ).seed(primary, _NOW)
     assert primary[RunningBuyAverage] is avg

@@ -59,7 +59,6 @@ from ..contract.const import (
 )
 from ..contract.models import (
     AcPortPowerReading,
-    ArrayCalibration,
     BackupPowerReading,
     BakedObservedHistory,
     BatteryReading,
@@ -68,7 +67,6 @@ from ..contract.models import (
     CounterSnapshotHistory,
     DerivedPowerHistory,
     EstimatedCapacity,
-    ForecastQualityStore,
     GenerationReading,
     GridExportPowerHistory,
     GridExportTodayReading,
@@ -86,7 +84,6 @@ from ..contract.models import (
     SchedulePolicy,
     SolarData,
     SunSaleConfig,
-    SunTimes,
     WeatherForecastData,
     YesterdayPrices,
 )
@@ -479,27 +476,21 @@ class StoredPrimariesStep(CycleStep):
         monthly_bill_store: PersistentStore,
         price_history_store: PersistentStore,
         price_curve_store: PersistentStore,
-        forecast_quality_store: PersistentStore,
-        array_calibration_store: PersistentStore,
         mode_history_store: PersistentStore,
-        read_sun_times: Callable[[datetime], SunTimes],
         sell_average_store: PersistentStore | None = None,
         buy_average_store: PersistentStore | None = None,
     ) -> None:
-        """Bind the read-only stores and the sun-times reader."""
+        """Bind the read-only stores."""
         self._baked_store = baked_store
         self._monthly_bill_store = monthly_bill_store
         self._price_history_store = price_history_store
         self._price_curve_store = price_curve_store
-        self._forecast_quality_store = forecast_quality_store
-        self._array_calibration_store = array_calibration_store
         self._mode_history_store = mode_history_store
-        self._read_sun_times = read_sun_times
         self._sell_average_store = sell_average_store
         self._buy_average_store = buy_average_store
 
     def seed(self, primary: dict, now: datetime) -> None:
-        """Inject baked/bill/price/quality/calibration/mode histories, sun times."""
+        """Inject baked/bill/price/mode histories and the running averages."""
         primary[BakedObservedHistory] = (
             self._baked_store.value if self._baked_store else None
         ) or BakedObservedHistory(records=())
@@ -512,17 +503,6 @@ class StoredPrimariesStep(CycleStep):
         primary[PriceCurveHistory] = (
             self._price_curve_store.value if self._price_curve_store else None
         ) or PriceCurveHistory()
-        primary[ForecastQualityStore] = (
-            self._forecast_quality_store.value if self._forecast_quality_store else None
-        ) or ForecastQualityStore()
-        # Injected raw: ``None`` is meaningful and must stay distinguishable
-        # from a zero-capacity fit, which would make every clear-sky index
-        # infinite. It also lets ArrayCalibrationNode reuse yesterday's fit
-        # instead of re-running the grid search every cycle.
-        primary[ArrayCalibration] = (
-            self._array_calibration_store.value if self._array_calibration_store else None
-        )
-        primary[SunTimes] = self._read_sun_times(now)
         primary[InverterModeHistory] = (
             self._mode_history_store.value if self._mode_history_store else None
         ) or InverterModeHistory(samples=())

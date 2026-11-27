@@ -49,7 +49,6 @@ from ..contract.const import (
     CONF_BMS_BATTERY_POWER,
     CONF_BMS_BATTERY_SOC,
     CONF_CURRENCY,
-    CONF_FORECAST_RESERVE_ENABLED,
     CONF_INVERTER_EXPORT_LIMIT_KW,
     CONF_INVERTER_MAX_POWER_KW,
     CONF_NORDPOOL_ENTITY,
@@ -61,7 +60,6 @@ from ..contract.const import (
     DEFAULT_BATTERY_NOMINAL_VOLTAGE,
     DEFAULT_CURRENCY,
     DEFAULT_EXPORT_LIMIT_W,
-    DEFAULT_FORECAST_RESERVE_ENABLED,
     DEFAULT_INVERTER_EXPORT_LIMIT_KW,
     DEFAULT_INVERTER_MAX_POWER_KW,
     DEFAULT_PRICE_SOURCE,
@@ -90,14 +88,12 @@ from ..contract.const import (
     PRICE_HISTORY_RETENTION_DAYS,
     PRICE_SOURCE_FIXED,
     SCHEDULE_SLOT_MINUTES,
-    STORAGE_KEY_ARRAY_CALIBRATION,
     STORAGE_KEY_BAKED_OBSERVED,
     STORAGE_KEY_BUY_AVERAGE,
     STORAGE_KEY_CAPACITY,
     STORAGE_KEY_CONSUMPTION_DAILY,
     STORAGE_KEY_COUNTER_SNAPSHOT,
     STORAGE_KEY_DERIVED_POWER,
-    STORAGE_KEY_FORECAST_QUALITY,
     STORAGE_KEY_MODE_HISTORY,
     STORAGE_KEY_MONTHLY_BILL,
     STORAGE_KEY_PRICE_CURVE_HISTORY,
@@ -109,7 +105,6 @@ from ..contract.const import (
 )
 from ..contract.install_capabilities import CAP_PRICES, resolve_install_capabilities
 from ..contract.models import (
-    ArrayCalibration,
     BakedObservedHistory,
     BaseLoadProfile,
     BatteryConfig,
@@ -124,8 +119,7 @@ from ..contract.models import (
     DailyPeak,
     DegradationCost,
     DerivedPowerHistory,
-    ForecastAccuracyResult,
-    ForecastQualityStore,
+    ForecastErrorSeries,
     GenerationReading,
     GenerationSeries,
     GridExportPowerHistory,
@@ -153,10 +147,8 @@ from ..contract.models import (
     RunningBuyAverage,
     RunningSellAverage,
     Schedule,
-    SolarHealth,
     StorageMode,
     SunSaleConfig,
-    SunTimes,
     TariffConfig,
     WeatherForecastData,
 )
@@ -231,13 +223,12 @@ from ..pipeline import tariff as tariff_module
 from ..pipeline.battery import CapacityEstimator
 from ..pipeline.dag_engine import DagEngine, run_translators
 from ..pipeline.nodes import (
-    ArrayCalibrationNode,
     BaseLoadProfileNode,
     BatteryRuntimeNode,
     BatteryStateNode,
     BatteryStatusNode,
     DegradationNode,
-    ForecastAccuracyNode,
+    ForecastErrorNode,
     GenerationNode,
     LockoutNode,
     MonthlyBillNode,
@@ -425,8 +416,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._consumption_daily_store: PersistentStore[ConsumptionDailyBuckets] | None = None
         self._price_history_store: PersistentStore[list[DailyPeak]] | None = None
         self._price_curve_store: PersistentStore[PriceCurveHistory] | None = None
-        self._forecast_quality_store: PersistentStore[ForecastQualityStore] | None = None
-        self._array_calibration_store: PersistentStore[ArrayCalibration] | None = None
         self._grid_import_power_entity_id: str = ""
         self._grid_export_power_entity_id: str = ""
         self._monthly_bill_store: PersistentStore[MonthlyBillState] | None = None
@@ -980,9 +969,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             latitude=home_lat,
             longitude=home_lon,
             holiday_country=self._resolve_holiday_country(),
-            forecast_reserve_enabled=bool(
-                data.get(CONF_FORECAST_RESERVE_ENABLED, DEFAULT_FORECAST_RESERVE_ENABLED)
-            ),
             price_levels=price_level_config_from_entry(data),
         )
 
@@ -1111,8 +1097,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             DegradationNode(),
             MonthlyBillNode(),
             BatteryRuntimeNode(),
-            ArrayCalibrationNode(),
-            ForecastAccuracyNode(),
+            ForecastErrorNode(),
             ProfitabilityNode(),
             PriceForecastNode(),
             LockoutNode(),
@@ -1214,8 +1199,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._consumption_daily_store = self._stores[STORAGE_KEY_CONSUMPTION_DAILY]
         self._price_history_store = self._stores[STORAGE_KEY_PRICE_HISTORY]
         self._price_curve_store = self._stores[STORAGE_KEY_PRICE_CURVE_HISTORY]
-        self._forecast_quality_store = self._stores[STORAGE_KEY_FORECAST_QUALITY]
-        self._array_calibration_store = self._stores[STORAGE_KEY_ARRAY_CALIBRATION]
         self._monthly_bill_store = self._stores[STORAGE_KEY_MONTHLY_BILL]
         self._yesterday_store = self._stores[STORAGE_KEY_YESTERDAY]
         self._mode_history_store = self._stores[STORAGE_KEY_MODE_HISTORY]
@@ -1274,10 +1257,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 monthly_bill_store=self._monthly_bill_store,
                 price_history_store=self._price_history_store,
                 price_curve_store=self._price_curve_store,
-                forecast_quality_store=self._forecast_quality_store,
-                array_calibration_store=self._array_calibration_store,
                 mode_history_store=self._mode_history_store,
-                read_sun_times=self._read_sun_times,
                 sell_average_store=self._sell_average_store,
                 buy_average_store=self._buy_average_store,
             ),
@@ -1488,7 +1468,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
     async def _persist_secondary_outputs(
         self, primary: dict, secondary: dict, now: datetime,
     ) -> None:
-        """Persist DAG-derived bookkeeping: bake-ins and forecast/bill/price history.
+        """Persist DAG-derived bookkeeping: bake-ins, running averages and bill/price history.
 
         Best-effort and order-independent. Each block is guarded on its own so
         a single failure (a corrupt record, a ``try_bake_yesterday`` edge case)
@@ -1560,19 +1540,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
 
                 if baked_after is not baked_before:
                     await self._baked_observed_store.save(baked_after)
-
-        with self._guarded("array-calibration save"):
-            calibration: ArrayCalibration | None = secondary.get(ArrayCalibration)
-            if calibration is not None and self._array_calibration_store is not None:
-                # Only rewrite when the fit actually moved on; the node returns
-                # the cached object unchanged on same-day cycles.
-                if calibration is not self._array_calibration_store.value:
-                    await self._array_calibration_store.save(calibration)
-
-        with self._guarded("forecast-quality save"):
-            acc_result: ForecastAccuracyResult | None = secondary.get(ForecastAccuracyResult)
-            if acc_result is not None and self._forecast_quality_store is not None:
-                await self._forecast_quality_store.save(acc_result.quality)
 
         with self._guarded("sell-average save"):
             schedule: Schedule | None = secondary.get(Schedule)
@@ -2000,7 +1967,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         nordpool: NordpoolData | None = primary.get(NordpoolData)
         deg: DegradationCost | None = secondary.get(DegradationCost)
 
-        _acc: ForecastAccuracyResult | None = secondary.get(ForecastAccuracyResult)
         return {
             "pricing": secondary.get(PriceSeries),
             "forecast": secondary.get(GenerationSeries),
@@ -2008,7 +1974,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             "observed_grid": secondary.get(ObservedGridSeries),
             "observed_consumption": secondary.get(ObservedConsumptionSeries),
             "observed_losses": secondary.get(ObservedLossesSeries),
-            "forecast_error": _acc.error_series if _acc else None,
+            "forecast_error": secondary.get(ForecastErrorSeries),
             "calculation": secondary.get(CalculationResult),
             "schedule": secondary.get(Schedule),
             "battery_state": secondary.get(BatteryState),
@@ -2030,10 +1996,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             "profitability_score": secondary.get(ProfitabilityScore),
             "price_level": secondary.get(PriceLevelSeries),
             "price_forecast": secondary.get(PriceForecast),
-            "forecast_quality": _acc.quality if _acc else None,
-            "array_calibration": secondary.get(ArrayCalibration),
-            "solar_health": secondary.get(SolarHealth),
-            "sun_times": primary.get(SunTimes),
             "monthly_bill": secondary.get(MonthlyBillResult),
             "grid_import_power_history": primary.get(GridImportPowerHistory),
             "grid_export_power_history": primary.get(GridExportPowerHistory),
@@ -2057,55 +2019,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 if (_exp := primary.get(GridExportTodayReading)) is not None else None
             ),
         }
-
-    def _read_sun_times(self, now: datetime) -> SunTimes:
-        """Read today's sunrise and sunset from the sun.sun HA entity.
-
-        HA only exposes *next* rising/setting. If the next event is today
-        (sun hasn't risen yet) it is this cycle's sunrise; if it's tomorrow,
-        today's sunrise was approximately one sidereal day earlier.
-
-        Args:
-            now: Current cycle UTC timestamp for computing today's local date.
-
-        Returns:
-            SunTimes with today_sunrise and today_sunset in UTC, or None fields
-            when the sun.sun entity is unavailable.
-        """
-        assert self._sun_sale_config is not None
-        local_tz = self._sun_sale_config.local_tz
-        local_today = now.astimezone(local_tz).date()
-
-        def _parse(attr: str) -> datetime | None:
-            """Read a sun.sun datetime attribute as UTC-aware, or None when missing."""
-            state = self.hass.states.get("sun.sun")
-            if state is None:
-                return None
-            raw = state.attributes.get(attr)
-            if not raw:
-                return None
-            try:
-                dt = datetime.fromisoformat(raw)
-                return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-            except (ValueError, TypeError):
-                return None
-
-        def _today_event(next_event: datetime | None) -> datetime | None:
-            """Map a sun.sun "next_*" event to today's instance of that event."""
-            if next_event is None:
-                return None
-            local_date = next_event.astimezone(local_tz).date()
-            if local_date == local_today:
-                return next_event
-            # next_event is tomorrow → today's event was ~1 day ago
-            return next_event - timedelta(days=1)
-
-        next_rising  = _parse("next_rising")
-        next_setting = _parse("next_setting")
-        return SunTimes(
-            today_sunrise=_today_event(next_rising),
-            today_sunset=_today_event(next_setting),
-        )
 
     def _build_capacity_observation(
         self,

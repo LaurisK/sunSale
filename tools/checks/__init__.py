@@ -51,14 +51,10 @@ from .derived import (
 )
 from .export_guard import ExportGuardCheckResult, check_export_guard
 from .forecast import (
-    ArrayCalibrationCheckResult,
-    ForecastAccuracyCheckResult,
     ForecastCheckResult,
-    ForecastQualityCheckResult,
-    check_array_calibration,
+    ForecastErrorCheckResult,
     check_forecast,
-    check_forecast_accuracy,
-    check_forecast_quality,
+    check_forecast_error,
 )
 from .inverter import InverterModeCheckResult, check_inverter_mode
 from .observed import (
@@ -93,8 +89,7 @@ __all__ = [
     "validator",
     # results
     "ForecastCheckResult",
-    "ForecastAccuracyCheckResult",
-    "ForecastQualityCheckResult",
+    "ForecastErrorCheckResult",
     "PricingCheckResult",
     "CalculationCheckResult",
     "CapabilityCheckResult",
@@ -115,11 +110,8 @@ __all__ = [
     "ObservedConsumptionCheckResult",
     "ObservedLossesCheckResult",
     # checks
-    "ArrayCalibrationCheckResult",
     "check_forecast",
-    "check_forecast_accuracy",
-    "check_array_calibration",
-    "check_forecast_quality",
+    "check_forecast_error",
     "check_pricing",
     "check_calculation",
     "check_capability",

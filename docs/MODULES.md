@@ -101,7 +101,7 @@ flowchart TB
         subgraph NODES["nodes/  —  DAG node tiers"]
             P_t1["tier1.py<br/>Pricing / BatteryState /<br/>BatteryStatus / BaseLoadProfile"]:::pipe
             P_t2["tier2.py<br/>PriceLevel / Generation / Observed{Gen,<br/>Grid,Consumption,Losses} / Degradation /<br/>BatteryRuntime / Profitability"]:::pipe
-            P_t3["tier3.py<br/>Lockout / ForecastAccuracy / MonthlyBill /<br/>ArrayCalibration / SolarHealth / PriceForecast"]:::pipe
+            P_t3["tier3.py<br/>Lockout / ForecastError / MonthlyBill /<br/>PriceForecast"]:::pipe
             P_t4["tier4.py<br/>ScheduleNode"]:::pipe
         end
         P_tariff["tariff.py"]:::pipe
@@ -110,7 +110,7 @@ flowchart TB
         P_phys["slot_physics.py<br/>simulate_slot"]:::pipe
         P_bl["base_load.py"]:::pipe
         P_sched["schedule.py<br/>SoC-bucketed DP"]:::pipe
-        P_acc["forecast_accuracy.py"]:::pipe
+        P_acc["forecast_error.py"]:::pipe
         P_prof["profitability.py"]:::pipe
         P_mb["monthly_bill.py"]:::pipe
     end
@@ -209,7 +209,7 @@ Configuration key names, storage keys, defaults, retention windows. Pure constan
 
 ### `contract/models.py`
 Flat catalogue of every immutable dataclass — configs, primary types, secondary types. New node-level types are added here rather than per-feature submodules.
-- **Exposes (selected):** `SunSaleConfig`, `BatteryConfig`, `TariffConfig`, `SchedulePolicy`, `PriceEntry`, `PriceSlot`, `PriceSeries`, `PriceFeedData`/`NordpoolData` (alias), `YesterdayPrices`, `SolarData`, `GenerationSeries`, `ObservedGenerationSeries`, `ObservedGridSeries`, `ObservedConsumptionSeries`, `ObservedLossesSeries`, `DerivedPowerSample`, `BatteryReading`, `BatteryState`, `BatteryStatus`, `EstimatedCapacity`, `DegradationCost`, `CalculationResult`, `Schedule`, `ScheduleSlot`, `TerminalValuation`, `StorageMode`, `StorageModeSpec`, `InverterModeReading`, `InverterModeChange`, `InverterModeHistory`, grid/`*History` types, `MonthlyBillState`/`Result`, `BaseLoadProfile`, `BatteryRuntimeEstimate`, `ForecastAccuracyResult`, `DailyPeak`, `PriceHistory`, `ProfitabilityScore`, baked/consumption-daily types, … (single source of truth — see file).
+- **Exposes (selected):** `SunSaleConfig`, `BatteryConfig`, `TariffConfig`, `SchedulePolicy`, `PriceEntry`, `PriceSlot`, `PriceSeries`, `PriceFeedData`/`NordpoolData` (alias), `YesterdayPrices`, `SolarData`, `GenerationSeries`, `ObservedGenerationSeries`, `ObservedGridSeries`, `ObservedConsumptionSeries`, `ObservedLossesSeries`, `DerivedPowerSample`, `BatteryReading`, `BatteryState`, `BatteryStatus`, `EstimatedCapacity`, `DegradationCost`, `CalculationResult`, `Schedule`, `ScheduleSlot`, `TerminalValuation`, `StorageMode`, `StorageModeSpec`, `InverterModeReading`, `InverterModeChange`, `InverterModeHistory`, grid/`*History` types, `MonthlyBillState`/`Result`, `BaseLoadProfile`, `BatteryRuntimeEstimate`, `ForecastErrorSeries`, `DailyPeak`, `PriceHistory`, `ProfitabilityScore`, baked/consumption-daily types, … (single source of truth — see file).
 - **Depends on:** none.
 - **Tests:** `tests/test_models.py`.
 
@@ -328,13 +328,13 @@ The 16 registered `DagNode` subclasses, split by execution tier. Each declares `
 | 2 | `BatteryRuntimeNode` | `BatteryRuntimeEstimate` | `BatteryStatus`, `BaseLoadProfile` |
 | 2 | `ProfitabilityNode` | `ProfitabilityScore` | `PriceSeries`, `PriceHistory` |
 | 3 | `LockoutNode` | `CalculationResult` | `PriceSeries`, `GenerationSeries`, `BatteryState` |
-| 3 | `ForecastAccuracyNode` | `ForecastAccuracyResult` | `GenerationSeries`, `ObservedGenerationSeries` |
+| 3 | `ForecastErrorNode` | `ForecastErrorSeries` | `GenerationSeries`, `ObservedGenerationSeries` |
 | 3 | `MonthlyBillNode` | `MonthlyBillResult` | `PriceSeries`, `ObservedGridSeries` |
 | 4 | `ScheduleNode` | `Schedule` | `PriceSeries`, `CalculationResult`, `GenerationSeries`, `BatteryState`, `DegradationCost`, `BaseLoadProfile`, `SchedulePolicy` (+ optional `ProfitabilityScore`) |
 
 Dispatch happens post-DAG via `InverterControlModule.tick()`, not via events.
 
-- **Depends on:** `pipeline.{base_load, battery, calculation, slot_physics, schedule, forecast_accuracy, monthly_bill, profitability}`, `inbound.{battery, forecast, observer, pricing}`, `contract.models`.
+- **Depends on:** `pipeline.{base_load, battery, calculation, slot_physics, schedule, forecast_error, monthly_bill, profitability}`, `inbound.{battery, forecast, observer, pricing}`, `contract.models`.
 - **Tests:** each node's logic is tested in its helper module's test file.
 
 ### `pipeline/tariff.py`
@@ -403,10 +403,10 @@ Pure helpers for the precharge, the buy-side twin of the discharge gate. `fold_r
 ### `pipeline/base_load.py` 🟩
 24h baseload profile (P10 per local-hour bucket) + battery-runtime estimate. → **[pipeline_base_load.md](pipeline_base_load.md)**.
 
-### `pipeline/forecast_accuracy.py`
-Per-slot delta between `GenerationSeries` (forecast) and `ObservedGenerationSeries` (measured) → `ForecastErrorSeries` (sign `observed − forecast`), plus EMA quality buckets (intensity / position / time-of-day).
-- **Exposes:** `compute_forecast_errors`, `ForecastAccuracyResult`, EMA helpers.
-- **Tests:** `tests/test_forecast_accuracy.py`.
+### `pipeline/forecast_error.py`
+Per-slot delta between `GenerationSeries` (forecast) and `ObservedGenerationSeries` (measured) → `ForecastErrorSeries` (sign `observed − forecast`). Slots that ran under a no-export mode and under-generated are marked `censored` (kept for the chart, left out of the aggregates). The series feeds the panel's forecast-error overlay.
+- **Exposes:** `build_forecast_error_series`.
+- **Tests:** `tests/test_forecast_error.py`.
 
 ### `pipeline/profitability.py`
 Day-class-normalised rolling 30d percentile of daily peaks (weekday / weekend / holiday). Wired as `ProfitabilityNode` (Tier 2); `PriceHistory` is supplied by the coordinator from a persistent store of `DailyPeak`s. Holidays come from `inbound/holiday_calendar.py` (the `holidays` package for `hass.config.country`, carried as `SunSaleConfig.holiday_country`); stored WEEKDAY peaks the calendar marks as holidays are promoted on read (`promote_holidays`), so older history needs no migration.
@@ -484,7 +484,7 @@ Glue: schedule, persistent stores, type↔string bridge to sensors.
 ### `orchestration/coordinator.py`
 `SunSaleCoordinator(DataUpdateCoordinator)`. Builds translator + node lists, owns the persistent stores, injects coordinator-side primaries (`YesterdayPrices`, `EstimatedCapacity`, `SchedulePolicy`, history primaries), runs `DagEngine`, calls `InverterControlModule.tick()` (and `dispatch_mode_override` on a button press), and builds the string-keyed sensor dict.
 - **Exposes:** `SunSaleCoordinator`.
-- **Depends on:** all `inbound/` (incl. `battery_source`, `telemetry`, `inverter_discovery`), all `pipeline/nodes/`, `pipeline.{battery, dag_engine, forecast_accuracy, profitability, schedule}`, `outbound.{inverter, driver_factory, inverter_control_module}`, `orchestration.{persistent_store, history_stores}`, `contract.{const, models}`.
+- **Depends on:** all `inbound/` (incl. `battery_source`, `telemetry`, `inverter_discovery`), all `pipeline/nodes/`, `pipeline.{battery, dag_engine, forecast_error, profitability, schedule}`, `outbound.{inverter, driver_factory, inverter_control_module}`, `orchestration.{persistent_store, history_stores}`, `contract.{const, models}`.
 - **Tests:** `tests/test_coordinator.py`.
 
 ### `orchestration/persistent_store.py`

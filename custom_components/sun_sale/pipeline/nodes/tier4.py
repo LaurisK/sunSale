@@ -12,7 +12,6 @@ from ...contract.models import (
     CalculationResult,
     DegradationCost,
     DerivedPowerHistory,
-    ForecastQualityStore,
     GenerationSeries,
     InverterModeReading,
     Precharge,
@@ -24,7 +23,7 @@ from ...contract.models import (
     SchedulePolicy,
 )
 from ...inbound.observer.battery_trade import RealizedPrices, realized_trade_prices
-from .. import discharge_gate, forecast_accuracy, precharge
+from .. import discharge_gate, precharge
 from .. import schedule as schedule_module
 from ..dag_engine import DagNode, NodeContext
 
@@ -91,7 +90,7 @@ class ScheduleNode(DagNode):
     # whole schedule; consumes_optional raises the tier without gating
     # readiness. InverterModeReading is not listed — it is a primary
     # (translator) input with no producer node, so it carries no ordering
-    # concern (same pattern as ForecastAccuracyNode / MonthlyBillNode).
+    # concern (same pattern as ForecastErrorNode / MonthlyBillNode).
     # RunningSellAverage / RunningBuyAverage are likewise stored primaries read
     # via ctx.get.
     consumes_optional = [ProfitabilityScore]
@@ -155,16 +154,6 @@ class ScheduleNode(DagNode):
                 haircut=policy.precharge_haircut,
             )
 
-        # Resolved here rather than in the policy seed step: sizing the reserve
-        # needs the learned battery capacity, which only exists once the
-        # battery translator has run.
-        reserve_soc = 0.0
-        if ctx.config.forecast_reserve_enabled:
-            reserve_soc = forecast_accuracy.forecast_reserve_soc(
-                ctx.get(ForecastQualityStore),
-                battery_state.estimated_capacity_kwh,
-            ) or 0.0
-
         # Charge the house will need after the horizon, valued at buy price —
         # see docs/load_reserve_plan.md. The horizon ends where the DP's slots
         # do: the last slot the calculation priced.
@@ -200,7 +189,6 @@ class ScheduleNode(DagNode):
             terminal_value_discount=policy.terminal_value_discount,
             max_discharge_to_grid_kw=policy.max_discharge_to_grid_kw,
             export_limit_kw=policy.export_limit_kw,
-            forecast_reserve_soc=reserve_soc,
             load_reserve_kwh=load_reserve,
             running_average=running_average,
             discharge_gate_enabled=policy.discharge_gate_enabled,

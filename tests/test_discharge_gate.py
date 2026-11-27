@@ -439,7 +439,7 @@ def _ctx(
         RunningSellAverage: stored,
         DerivedPowerHistory: history,
     }
-    config = SimpleNamespace(local_tz=UTC, battery=bc, forecast_reserve_enabled=False)
+    config = SimpleNamespace(local_tz=UTC, battery=bc)
     return NodeContext(primary=primary, secondary={}, config=config, now=NOW)
 
 

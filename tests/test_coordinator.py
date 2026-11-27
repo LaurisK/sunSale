@@ -367,28 +367,28 @@ async def test_persist_secondary_outputs_isolates_block_failure():
     from unittest.mock import AsyncMock
 
     from custom_components.sun_sale.contract.models import (
-        ForecastAccuracyResult,
         MonthlyBillResult,
+        Schedule,
     )
 
     coord, _ = _make_coordinator()
-    # Forecast-quality save blows up (e.g. disk error); the monthly-bill save
+    # Sell-average save blows up (e.g. disk error); the monthly-bill save
     # that follows must still be attempted — each block is guarded on its own.
-    fq_store = MagicMock()
-    fq_store.save = AsyncMock(side_effect=RuntimeError("disk full"))
+    sell_store = MagicMock()
+    sell_store.save = AsyncMock(side_effect=RuntimeError("disk full"))
     bill_store = MagicMock()
     bill_store.save = AsyncMock()
-    coord._forecast_quality_store = fq_store
+    coord._sell_average_store = sell_store
     coord._monthly_bill_store = bill_store
 
-    acc = MagicMock()
+    schedule = MagicMock()
     bill = MagicMock()
-    secondary = {ForecastAccuracyResult: acc, MonthlyBillResult: bill}
+    secondary = {Schedule: schedule, MonthlyBillResult: bill}
 
-    # Must not raise despite the forecast-quality save failing.
+    # Must not raise despite the sell-average save failing.
     await coord._persist_secondary_outputs(primary={}, secondary=secondary, now=BASE)
 
-    fq_store.save.assert_awaited_once()
+    sell_store.save.assert_awaited_once()
     bill_store.save.assert_awaited_once()
 
 

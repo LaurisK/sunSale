@@ -28,12 +28,10 @@ from .tier2 import (
     ProfitabilityNode,
 )
 from .tier3 import (
-    ArrayCalibrationNode,
-    ForecastAccuracyNode,
+    ForecastErrorNode,
     LockoutNode,
     MonthlyBillNode,
     PriceForecastNode,
-    SolarHealthNode,
 )
 from .tier4 import ScheduleNode
 
@@ -43,12 +41,10 @@ __all__ = [
     "BatteryStateNode",
     "BatteryStatusNode",
     "DegradationNode",
-    "ArrayCalibrationNode",
-    "ForecastAccuracyNode",
+    "ForecastErrorNode",
     "GenerationNode",
     "LockoutNode",
     "MonthlyBillNode",
-    "SolarHealthNode",
     "ObservedConsumptionNode",
     "ObservedGenerationNode",
     "ObservedGridNode",

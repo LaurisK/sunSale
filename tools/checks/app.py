@@ -25,14 +25,10 @@ from .derived import (
 )
 from .export_guard import ExportGuardCheckResult, ExportGuardCheckWidget
 from .forecast import (
-    ArrayCalibrationCheckResult,
-    ArrayCalibrationCheckWidget,
-    ForecastAccuracyCheckResult,
-    ForecastAccuracyCheckWidget,
     ForecastCheckResult,
     ForecastCheckWidget,
-    ForecastQualityCheckResult,
-    ForecastQualityCheckWidget,
+    ForecastErrorCheckResult,
+    ForecastErrorCheckWidget,
 )
 from .inverter import InverterModeCheckResult, InverterModeCheckWidget
 from .observed import (
@@ -53,10 +49,9 @@ from .snapshot import Snapshot
 
 _DEEP_CATS: frozenset[str] = frozenset({
     "forecast", "pricing", "calculation", "schedule", "battery",
-    "observed_generation", "observed_grid", "forecast_accuracy",
+    "observed_generation", "observed_grid", "forecast_error",
     "base_load", "battery_runtime",
-    "profitability", "price_forecast", "forecast_quality",
-    "array_calibration",
+    "profitability", "price_forecast",
     "monthly_bill", "baked_observed",
     "observed_consumption", "observed_losses",
     "inverter_mode", "capability", "export_guard", "price_level",
@@ -91,16 +86,13 @@ class IntegrationCheckApp(App):
     ObservedGridSlotsTable DataTable { height: 22; }
     BakedObservedCheckWidget { height: auto; }
     BakedObservedRowsTable DataTable { height: 20; }
-    ForecastAccuracyCheckWidget { height: auto; }
-    ForecastAccuracySlotsTable DataTable { height: 18; }
+    ForecastErrorCheckWidget { height: auto; }
+    ForecastErrorSlotsTable DataTable { height: 18; }
     BaseLoadCheckWidget { height: auto; }
     BaseLoadSlotsTable DataTable { height: 15; }
     BatteryRuntimeCheckWidget { height: auto; }
     ProfitabilityCheckWidget { height: auto; }
     PriceForecastCheckWidget { height: auto; }
-    ForecastQualityCheckWidget { height: auto; }
-    ArrayCalibrationCheckWidget { height: auto; }
-    ForecastQualityBucketTable DataTable { height: 14; }
     MonthlyBillCheckWidget { height: auto; }
     InverterModeCheckWidget { height: auto; }
     InverterModeBandsTable DataTable { height: 22; }
@@ -117,13 +109,11 @@ class IntegrationCheckApp(App):
         observed_gen_results: dict[str, ObservedGenerationCheckResult],
         observed_grid_results: dict[str, ObservedGridCheckResult],
         baked_observed_results: dict[str, BakedObservedCheckResult],
-        forecast_acc_results: dict[str, ForecastAccuracyCheckResult],
+        forecast_error_results: dict[str, ForecastErrorCheckResult],
         base_load_results: dict[str, BaseLoadCheckResult],
         battery_runtime_results: dict[str, BatteryRuntimeCheckResult],
         profitability_results: dict[str, ProfitabilityCheckResult],
         price_forecast_results: dict[str, PriceForecastCheckResult],
-        forecast_quality_results: dict[str, ForecastQualityCheckResult],
-        array_calibration_results: dict[str, ArrayCalibrationCheckResult],
         monthly_bill_results: dict[str, MonthlyBillCheckResult],
         observed_consumption_results: dict[str, ObservedConsumptionCheckResult],
         observed_losses_results: dict[str, ObservedLossesCheckResult],
@@ -145,13 +135,11 @@ class IntegrationCheckApp(App):
             observed_gen_results: Per-entry observed generation deep-check results.
             observed_grid_results: Per-entry observed grid import/export deep-check results.
             baked_observed_results: Per-entry bake-in (counter vs baked) deep-check results.
-            forecast_acc_results: Per-entry forecast accuracy deep-check results.
+            forecast_error_results: Per-entry forecast error deep-check results.
             base_load_results: Per-entry base load profile deep-check results.
             battery_runtime_results: Per-entry battery runtime deep-check results.
             profitability_results: Per-entry profitability score deep-check results.
             price_forecast_results: Per-entry week-ahead price-forecast results.
-            forecast_quality_results: Per-entry forecast quality EMA bucket deep-check results.
-            array_calibration_results: Per-entry array calibration / solar health deep-check results.
             monthly_bill_results: Per-entry monthly electricity bill deep-check results.
             observed_consumption_results: Per-entry observed consumption deep-check results.
             observed_losses_results: Per-entry observed losses deep-check results.
@@ -170,13 +158,11 @@ class IntegrationCheckApp(App):
         self._observed_gen_results = observed_gen_results
         self._observed_grid_results = observed_grid_results
         self._baked_observed_results = baked_observed_results
-        self._forecast_acc_results = forecast_acc_results
+        self._forecast_error_results = forecast_error_results
         self._base_load_results = base_load_results
         self._battery_runtime_results = battery_runtime_results
         self._profitability_results = profitability_results
         self._price_forecast_results = price_forecast_results
-        self._forecast_quality_results = forecast_quality_results
-        self._array_calibration_results = array_calibration_results
         self._monthly_bill_results = monthly_bill_results
         self._observed_consumption_results = observed_consumption_results
         self._observed_losses_results = observed_losses_results
@@ -201,13 +187,11 @@ class IntegrationCheckApp(App):
             + list(self._observed_grid_results.values())
             + list(self._baked_observed_results.values())
             + list(self._capability_results.values())
-            + list(self._forecast_acc_results.values())
+            + list(self._forecast_error_results.values())
             + list(self._base_load_results.values())
             + list(self._battery_runtime_results.values())
             + list(self._profitability_results.values())
             + list(self._price_forecast_results.values())
-            + list(self._forecast_quality_results.values())
-            + list(self._array_calibration_results.values())
             + list(self._monthly_bill_results.values())
             + list(self._observed_consumption_results.values())
             + list(self._observed_losses_results.values())
@@ -247,15 +231,13 @@ class IntegrationCheckApp(App):
                 ("observed_generation",     ObservedGenerationCheckWidget,      self._observed_gen_results),
                 ("observed_grid",           ObservedGridCheckWidget,            self._observed_grid_results),
                 ("baked_observed",          BakedObservedCheckWidget,           self._baked_observed_results),
-                ("forecast_accuracy",       ForecastAccuracyCheckWidget,        self._forecast_acc_results),
+                ("forecast_error",          ForecastErrorCheckWidget,           self._forecast_error_results),
                 ("base_load",               BaseLoadCheckWidget,                self._base_load_results),
                 ("battery_runtime",         BatteryRuntimeCheckWidget,          self._battery_runtime_results),
                 ("observed_consumption",    ObservedConsumptionCheckWidget,     self._observed_consumption_results),
                 ("observed_losses",         ObservedLossesCheckWidget,          self._observed_losses_results),
                 ("profitability",           ProfitabilityCheckWidget,           self._profitability_results),
                 ("price_forecast",          PriceForecastCheckWidget,           self._price_forecast_results),
-                ("forecast_quality",        ForecastQualityCheckWidget,         self._forecast_quality_results),
-                ("array_calibration",       ArrayCalibrationCheckWidget,        self._array_calibration_results),
                 ("monthly_bill",            MonthlyBillCheckWidget,             self._monthly_bill_results),
             ):
                 r = results_map.get(eid)

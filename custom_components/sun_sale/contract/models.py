@@ -1,7 +1,6 @@
 """Shared data structures for sunSale. No logic, no HA imports."""
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from enum import Enum
@@ -407,13 +406,6 @@ class SchedulePolicy:
             solar instead of planning exports the inverter cannot deliver.
             ``None`` = uncapped (legacy behaviour, and the fallback for a bare
             ``SchedulePolicy()`` in ``ScheduleNode``).
-        ``forecast_reserve_soc`` — extra SoC fraction the planner may not spend,
-            sized from the measured spread of the day-ahead generation forecast.
-            The DP sells battery *now* on the strength of solar it expects
-            *later*; when that solar does not arrive the battery is empty and
-            the shortfall is imported at peak. Holding back roughly one standard
-            deviation of day-ahead forecast error bounds that exposure. Raises
-            the DP's SoC floor only — never forces a charge. ``None`` = disabled.
         ``load_reserve_enabled`` — when True, end-of-horizon charge up to the
             next days' household load that forecast solar will not cover is
             valued at the price of buying that load instead of the flat
@@ -459,7 +451,6 @@ class SchedulePolicy:
     export_limit_kw: float | None = None  # None → uncapped
     max_battery_charge_kw: float | None = None     # None → use BatteryConfig
     max_battery_discharge_kw: float | None = None  # None → use BatteryConfig
-    forecast_reserve_soc: float | None = None      # None → no reserve held
     # Value the next days' uncovered house load at buy price at the horizon end
     # (see pipeline.schedule.load_reserve_kwh). Off → the flat terminal value.
     load_reserve_enabled: bool = False
@@ -800,7 +791,7 @@ class ForecastErrorSlot:
     the slot under-generated — i.e. the panels were almost certainly curtailed
     (clipped) rather than the forecast being wrong. Censored slots keep their
     observed/error values for the chart but are excluded from the series-level
-    statistics and from every EMA quality bucket. See `forecast_accuracy.py`.
+    statistics. See `forecast_error.py`.
     """
     start: datetime
     end: datetime
@@ -1404,9 +1395,9 @@ class SunSaleConfig:
     set; the coordinator populates it from `hass.config.time_zone` at setup.
 
     `latitude` / `longitude` come from `hass.config` and drive the solar-position
-    geometry behind the clear-sky index. They are optional because HA allows an
-    unset home location; consumers must degrade gracefully rather than assume a
-    site, since a wrong coordinate silently mis-bins every accuracy sample.
+    geometry behind the modelled solar profile of the price forecast. They are
+    optional because HA allows an unset home location; consumers must degrade
+    gracefully rather than assume a site.
     """
     tariff: TariffConfig
     battery: BatteryConfig
@@ -1418,206 +1409,8 @@ class SunSaleConfig:
     # ISO 3166-1 alpha-2 country from `hass.config.country`; picks the public-
     # holiday calendar behind the profitability day classes. None → no holidays.
     holiday_country: str | None = None
-    # Opt-in: hold battery back against day-ahead forecast error. Off by
-    # default because it is dispatch-affecting and sized from the install's own
-    # measured error, which needs weeks of honest history to be meaningful.
-    forecast_reserve_enabled: bool = False
     # Cheap / expensive classification published to HA as the price level.
     price_levels: PriceLevelConfig = field(default_factory=PriceLevelConfig)
-
-
-# ---------------------------------------------------------------------------
-# Forecast quality — EMA running state and persistent store
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class AccuracyBucketState:
-    """Mutable EMA running state for one forecast quality bucket.
-
-    Updated in-place each time a new (forecast, observed) pair falls into
-    this bucket. All EMA fields are in kWh units; display conversion happens
-    at serialization time (×1000 → Wh).
-    """
-    ema_error: float = 0.0       # mean signed error — drives Bias metric
-    ema_abs_error: float = 0.0   # mean |error| — drives MAE metric
-    ema_sq_error: float = 0.0    # mean error² — drives RMSE metric (sqrt at display)
-    ema_obs: float = 0.0         # mean observed — needed for R² denominator
-    ema_obs_sq: float = 0.0      # mean observed² — needed for R² denominator
-    n: int = 0                   # total samples absorbed into EMA
-
-    def metrics(self) -> dict:
-        """Compute the quality metrics from current EMA state.
-
-        MAPE is deliberately absent. On PV it is dominated by near-zero slots —
-        a 0.36 kWh dawn slot missed by 0.86 kWh reports 239 % — so the aggregate
-        tracks how many dim slots the window happened to contain rather than how
-        good the forecast is. Bias/MAE/RMSE carry the same information in kWh,
-        where an error's size means something.
-
-        Returns:
-            Dict with keys n, bias_wh, mae_wh, rmse_wh, r2. Fields other than n
-            are None when n == 0. ``r2`` is additionally None when observed
-            variance is ~0 (a constant series has no variance to explain) and is
-            clamped at -9.99 below, since arbitrarily negative values only say
-            "far worse than predicting the mean".
-        """
-        if self.n == 0:
-            return {"n": 0, "bias_wh": None, "mae_wh": None,
-                    "rmse_wh": None, "r2": None}
-        bias_wh = round(self.ema_error * 1000, 2)
-        mae_wh  = round(self.ema_abs_error * 1000, 2)
-        rmse_wh = round(math.sqrt(max(0.0, self.ema_sq_error)) * 1000, 2)
-        obs_var = self.ema_obs_sq - self.ema_obs ** 2
-        if obs_var > 1e-12:
-            r2 = round(max(-9.99, min(1.0, 1.0 - self.ema_sq_error / obs_var)), 4)
-        else:
-            r2 = None
-        return {"n": self.n, "bias_wh": bias_wh, "mae_wh": mae_wh,
-                "rmse_wh": rmse_wh, "r2": r2}
-
-
-@dataclass(frozen=True)
-class SunTimes:
-    """Approximate sunrise and sunset datetimes for today, derived from sun.sun.
-
-    Both fields are UTC-aware. None when the sun.sun entity is unavailable or
-    the times cannot be derived from next_rising / next_setting attributes.
-    """
-    today_sunrise: datetime | None
-    today_sunset: datetime | None
-
-
-@dataclass(frozen=True)
-class ArrayCalibration:
-    """Effective PV array geometry fitted from measured generation.
-
-    The clear-sky index needs a denominator: what this array *would* produce
-    under a cloudless sky. Rather than asking the user for kWp/tilt/azimuth
-    (which they usually do not know accurately, and which existing installs
-    would have to be re-prompted for), these are fitted from observed output
-    against computed solar position.
-
-    ``kwp_eff`` is deliberately an *effective* capacity: it absorbs module
-    efficiency, inverter losses, wiring and the clear-sky model's own absolute
-    calibration. It is therefore not comparable to a nameplate rating — only to
-    itself over time, and to ``implied_forecast_kwp``.
-
-    Attributes:
-        kwp_eff: Fitted effective peak capacity in kW.
-        tilt_deg: Fitted array tilt from horizontal.
-        azimuth_deg: Fitted array facing, clockwise from true north.
-        fit_quality: 1 − (residual spread / mean) over the clear slots used;
-            1.0 is a perfect fit, ≤ 0 means the geometry explains nothing.
-        n_days: Number of distinct clear-ish days contributing to the fit.
-        n_slots: Number of slots contributing to the fit.
-        implied_forecast_kwp: The capacity implied by the *forecast provider's*
-            own peak output over the same geometry. Comparing this against
-            ``kwp_eff`` is the whole point: a large gap means the configured
-            array in the forecast provider is the wrong size.
-        correction_factor: ``kwp_eff / implied_forecast_kwp`` — what the
-            forecast would need to be multiplied by. ``None`` when the forecast
-            peak is too small to divide by.
-        confidence: 0–1 readiness score combining fit quality and sample count.
-            Consumers must refuse to act on a low-confidence calibration.
-        computed_at: When the fit was last recomputed.
-    """
-    kwp_eff: float
-    tilt_deg: float
-    azimuth_deg: float
-    fit_quality: float
-    n_days: int
-    n_slots: int
-    implied_forecast_kwp: float | None = None
-    correction_factor: float | None = None
-    confidence: float = 0.0
-    computed_at: datetime | None = None
-
-
-@dataclass(frozen=True)
-class SolarHealth:
-    """Verdict on whether the array is physically under-performing its own past.
-
-    Compares the *ceiling* of the clear-sky index over a recent window against
-    an older baseline. Cloud only ever pushes the index down, so the ceiling
-    estimates what the array can physically do while the mean would mostly
-    measure the weather.
-
-    Deliberately independent of the generation forecast: it needs the error
-    distribution to be stationary, not centred, so it stays informative even
-    while the forecast has no skill.
-
-    Attributes:
-        status: ``"ok"``, ``"degraded"``, or ``"unknown"``. ``"unknown"`` means
-            not enough clear weather or history to judge — never an all-clear.
-        recent_ceiling: Best clear-sky index in the recent window.
-        baseline_ceiling: Reference ceiling from the older window.
-        ratio: ``recent_ceiling / baseline_ceiling``; below ~0.8 reads as
-            soiling, snow, new shading or a dead string.
-        recent_days: Days contributing to the recent ceiling.
-        baseline_days: Days contributing to the baseline.
-        computed_at: When this verdict was formed.
-    """
-    status: str
-    recent_ceiling: float | None
-    baseline_ceiling: float | None
-    ratio: float | None
-    recent_days: int
-    baseline_days: int
-    computed_at: datetime | None = None
-
-
-# Bumped when persisted quality state stops being interpretable under the
-# current rules. v2 replaced the absolute-intensity and slot-position axes with
-# physically normalised ones (clear-sky index, solar elevation, solar azimuth)
-# and introduced the per-slot ingestion watermark. Everything below v2 is
-# dropped except the horizon buckets (forecast_accuracy.store_from_dict).
-FORECAST_QUALITY_STORE_VERSION = 2
-
-
-@dataclass
-class ForecastQualityStore:
-    """Persistent quality store — mutable EMA state for every accuracy axis.
-
-    The per-slot axes are keyed on *physical* coordinates rather than on raw
-    magnitude or slot index. Binning by absolute forecast kWh conflates "low
-    because it is dawn" with "low because it is overcast" — unrelated failure
-    modes with unrelated fixes — so each axis below isolates one cause:
-
-    csi_bins: keyed by clear-sky-index band start in whole percent ("0", "10",
-            … "100"). The "100" bucket is an **overflow** holding every slot at
-            or above 100 %: a well-populated overflow means the array beat the
-            clear-sky model built from its own declared capacity, which is the
-            signature of a declared capacity that is too small.
-    elevation_bins: keyed by solar-elevation band start in whole degrees
-            ("0", "5", …). Isolates air-mass and low-sun model error.
-    azimuth_bins: keyed by solar-azimuth band start in whole degrees
-            ("0", "15", …). A fixed obstruction — tree, chimney, neighbouring
-            roof — shows up as a persistent deficit in specific bearings.
-    horizon: keyed by day-ahead horizon as str ("0"–"6"). d0/d1 are the only
-            horizons the DP can act on; the price series caps planning at ~32 h,
-            so d2–d6 are informational.
-    horizon_pending: unresolved day-ahead forecast records awaiting actual
-            generation data. Each entry is a dict with keys target_date
-            (ISO str), horizon (int), forecast_kwh (float).
-    last_ingested_slot_utc: ISO timestamp of the newest per-slot sample already
-            absorbed. The DAG re-runs every coordinator cycle over the same
-            3-day error window, so without this watermark each slot is re-fed
-            ~288×/day — which collapses an α=0.1 EMA's effective memory from
-            months to minutes. Slots at or before this mark are skipped. The
-            horizon buckets need no watermark: they commit once per
-            (target_date, horizon) by construction.
-    version: store schema version. A freshly constructed store is current by
-            definition; only a *persisted* payload below the current version is
-            legacy, so the migration check reads the dict, not this default.
-    """
-    csi_bins: dict[str, AccuracyBucketState] = field(default_factory=dict)
-    elevation_bins: dict[str, AccuracyBucketState] = field(default_factory=dict)
-    azimuth_bins: dict[str, AccuracyBucketState] = field(default_factory=dict)
-    horizon: dict[str, AccuracyBucketState] = field(default_factory=dict)
-    horizon_pending: list[dict] = field(default_factory=list)
-    last_ingested_slot_utc: str | None = None
-    version: int = FORECAST_QUALITY_STORE_VERSION
 
 
 @dataclass(frozen=True)
@@ -1991,18 +1784,6 @@ class MonthlyBillResult:
     computed_at: datetime
     today_cost_eur: float = 0.0       # net cost for today so far (today_start → now)
     yesterday_cost_eur: float = 0.0   # net cost for the full previous local day
-
-
-@dataclass
-class ForecastAccuracyResult:
-    """Single output of ForecastAccuracyNode: per-cycle slot errors + persistent EMA quality.
-
-    error_series carries the aligned forecast/observed deltas for this cycle.
-    quality carries the updated persistent EMA buckets across all three groups
-    and is saved to storage by the coordinator after each cycle.
-    """
-    error_series: ForecastErrorSeries
-    quality: ForecastQualityStore
 
 
 # ---------------------------------------------------------------------------

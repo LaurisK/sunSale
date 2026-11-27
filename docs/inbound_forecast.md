@@ -158,7 +158,7 @@ Coordinator flow (`orchestration/coordinator.py:_async_update_data`):
 Downstream consumers:
 - `LockoutNode` (`pipeline/calculation.py`) — calls `generation.energy_between(slot.start, slot.end)` per price slot. The 1:1 grid alignment means each call returns exactly the matching slot's `expected_kwh`.
 - `ScheduleNode` (`pipeline/schedule.py`) — iterates `generation.slots` directly.
-- `ForecastAccuracyNode` (`pipeline/forecast_accuracy.py`) — pairs each forecast slot against the observed series. (The former `ChargingProfileNode` consumer was removed; per-slot solar disposition now lives inside the DP via `pipeline/slot_physics.py`.)
+- `ForecastErrorNode` (`pipeline/forecast_error.py`) — pairs each forecast slot against the observed series. (The former `ChargingProfileNode` consumer was removed; per-slot solar disposition now lives inside the DP via `pipeline/slot_physics.py`.)
 - `sensor.py` "Solar forecast" diagnostic sensor — exposes the full slot list plus the four totals for chart rendering.
 
 ---

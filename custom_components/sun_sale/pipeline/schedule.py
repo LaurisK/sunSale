@@ -257,7 +257,6 @@ def optimize_schedule(
     profitability_tilt_alpha: float = DEFAULT_PROFITABILITY_TILT_ALPHA,
     terminal_value_discount: float = DEFAULT_TERMINAL_VALUE_DISCOUNT,
     max_discharge_to_grid_kw: float | None = None,
-    forecast_reserve_soc: float = 0.0,
     load_reserve_kwh: float = 0.0,
     running_average: RunningSellAverage | None = None,
     discharge_gate_enabled: bool = False,
@@ -306,11 +305,6 @@ def optimize_schedule(
         max_discharge_to_grid_kw: Optional AC-power cap applied only to the
             Discharge-to-grid mode; ``None`` means use hardware max. Does not
             affect discharge in SelfUse/NoExport (load cover).
-        forecast_reserve_soc: Extra SoC fraction the planner may not spend,
-            held back against the generation forecast being wrong. Raises the
-            floor of the DP's SoC envelope only — it never forces a charge, and
-            a battery already below the raised floor is not stranded (the
-            bucketer clamps such a state to its lowest bucket). 0 disables it.
         load_reserve_kwh: Storage-side kWh of end-of-horizon charge valued at
             the load-reserve price (what buying that house load would cost)
             instead of the flat terminal value — see
@@ -380,28 +374,7 @@ def optimize_schedule(
         future_slots, base_load_profile, local_tz, slot_hours,
     )
 
-    # The reserve is a planning floor, not a hardware limit: the DP simply may
-    # not schedule its way below it. Two clamps keep it well-behaved —
-    #   * under max_soc, so a huge reserve degrades to "hold everything"
-    #     instead of inverting the envelope;
-    #   * never above the *current* SoC, because a reserve cannot retroactively
-    #     create charge. A battery already under the floor must still be
-    #     schedulable (and must not be reported as fuller than it is); the
-    #     reserve then simply stops it being drained further.
-    reserve = max(0.0, forecast_reserve_soc)
-    floor_soc = min(
-        battery_config.max_soc,
-        battery_config.min_soc + reserve,
-        max(battery_config.min_soc, battery_state.soc),
-    )
-    # Threaded through the slot physics, not just the value lookup: the DP's
-    # bucketing only shapes which mode is chosen, while the discharge depth
-    # itself is bounded by the config handed to simulate_slot.
-    planning_config = (
-        replace(battery_config, min_soc=floor_soc)
-        if floor_soc > battery_config.min_soc else battery_config
-    )
-    bucketer = _Bucketer(floor_soc, battery_config.max_soc, _SOC_BUCKETS)
+    bucketer = _Bucketer(battery_config.min_soc, battery_config.max_soc, _SOC_BUCKETS)
 
     actions = _filter_actions(
         _ACTIONS,
@@ -415,7 +388,7 @@ def optimize_schedule(
     if not bucketer.has_envelope:
         return replace(_standby_only_schedule(
             future_slots, baseload_kwh, solar_kwh, slot_hours,
-            planning_config, cap_kwh, degradation_cost, export_limit_kw, now,
+            battery_config, cap_kwh, degradation_cost, export_limit_kw, now,
         ), gate=idle_gate, precharge=idle_precharge)
 
     flat_per_kwh = _terminal_value_per_storage_kwh(
@@ -488,7 +461,7 @@ def optimize_schedule(
         """Walk ``choice`` forward from the real SoC on the given solar figures."""
         return _forward_roll(
             future_slots, baseload_kwh, solar, slot_hours,
-            planning_config, battery_state, cap_kwh, degradation_cost,
+            battery_config, battery_state, cap_kwh, degradation_cost,
             export_limit_kw, bucketer, choice, now,
             current_mode, mode_change_penalty, actions,
             max_discharge_to_grid_kw,
@@ -502,9 +475,9 @@ def optimize_schedule(
         """Run one pass's DP and roll its policy forward on the real forecast."""
         choice = _run_dp(
             future_slots, baseload_kwh, solar, slot_hours,
-            planning_config, cap_kwh, degradation_cost, export_limit_kw,
+            battery_config, cap_kwh, degradation_cost, export_limit_kw,
             bucketer, valuation, mode_change_penalty, actions,
-            max_discharge_to_grid_kw, floor_soc, discharge_mask,
+            max_discharge_to_grid_kw, discharge_mask,
             feed_in_mask, pins, closed,
         )
         return _Plan(choice, roll(choice, solar_kwh))
@@ -513,7 +486,7 @@ def optimize_schedule(
         """Hold ``end_soc`` at a price above any sell: tradable mid-horizon, not at the end."""
         return replace(
             valuation,
-            hold_kwh=max(0.0, end_soc - floor_soc) * cap_kwh,
+            hold_kwh=max(0.0, end_soc - battery_config.min_soc) * cap_kwh,
             hold_eur_kwh=max(
                 flat_per_kwh, max(p.sell_eur_kwh for p in future_slots),
             ),
@@ -562,8 +535,8 @@ def optimize_schedule(
                 cost_blocked, feed_in_mask,
             )
             gain = (
-                _plan_value(roll(room.choice, boosted_solar_kwh), floor_soc, cap_kwh, hold)
-                - _plan_value(planned, floor_soc, cap_kwh, hold)
+                _plan_value(roll(room.choice, boosted_solar_kwh), battery_config.min_soc, cap_kwh, hold)
+                - _plan_value(planned, battery_config.min_soc, cap_kwh, hold)
             )
             if gain > _PASS_MIN_GAIN_EUR:
                 current = room
@@ -584,7 +557,7 @@ def optimize_schedule(
                 tiered = replace(
                     terminal,
                     precharge_kwh=(
-                        max(0.0, end_soc - floor_soc) + precharge.target_soc - peak
+                        max(0.0, end_soc - battery_config.min_soc) + precharge.target_soc - peak
                     ) * cap_kwh,
                     precharge_eur_kwh=_precharge_value_per_kwh(
                         precharge, degradation_cost, flat_per_kwh,
@@ -623,8 +596,8 @@ def optimize_schedule(
                     cost_blocked, feed_in_mask,
                 )
                 gain = (
-                    _plan_value(profit.schedule, floor_soc, cap_kwh, hold)
-                    - _plan_value(current.schedule, floor_soc, cap_kwh, hold)
+                    _plan_value(profit.schedule, battery_config.min_soc, cap_kwh, hold)
+                    - _plan_value(current.schedule, battery_config.min_soc, cap_kwh, hold)
                 )
                 if gain > _PASS_MIN_GAIN_EUR:
                     current = profit
@@ -1185,7 +1158,6 @@ def _run_dp(
     mode_change_penalty: float,
     actions: tuple[StorageMode, ...],
     max_discharge_to_grid_kw: float | None = None,
-    floor_soc: float | None = None,
     discharge_blocked: list[bool] | None = None,
     feed_in_blocked: list[bool] | None = None,
     pinned: list[StorageMode | None] | None = None,
@@ -1214,11 +1186,6 @@ def _run_dp(
         actions: Modes the DP may pick from (possibly filtered by policy).
         max_discharge_to_grid_kw: AC-power cap for Discharge mode; ``None``
             means hardware max.
-        floor_soc: Bottom of the DP's SoC envelope, which the forecast reserve
-            may have raised above ``battery_config.min_soc``. Terminal value is
-            measured from this same floor so held charge is not double-counted
-            as being "above minimum". ``None`` falls back to the battery's own
-            minimum.
         discharge_blocked: Per-slot flags; ``True`` removes Discharge from that
             slot's choices (its sell price is below the battery cycle cost, or
             below the discharge gate's running average). ``None`` blocks nothing.
@@ -1254,10 +1221,9 @@ def _run_dp(
         [[0.0] * n_prev for _ in range(n_buckets)]
         for _ in range(n_slots + 1)
     ]
-    terminal_floor = battery_config.min_soc if floor_soc is None else floor_soc
     for b in range(n_buckets):
         v_term = _terminal_value(
-            bucketer.to_soc(b), terminal_floor, cap_kwh, terminal,
+            bucketer.to_soc(b), battery_config.min_soc, cap_kwh, terminal,
         )
         for m in range(n_prev):
             value[n_slots][b][m] = v_term
@@ -1374,7 +1340,6 @@ def _forward_roll(
     mode_change_penalty: float,
     actions: tuple[StorageMode, ...],
     max_discharge_to_grid_kw: float | None = None,
-    forecast_reserve_soc: float = 0.0,
 ) -> Schedule:
     """Walk the chosen policy forward from the actual current SoC and mode.
 

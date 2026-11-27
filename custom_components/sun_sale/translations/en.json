@@ -436,7 +436,7 @@
           "go_to": "On Confirm"
         },
         "data_description": {
-          "inverter_entity_pv_power": "Feeds the observed generation series and the clear-sky calibration.",
+          "inverter_entity_pv_power": "Feeds the observed generation series.",
           "inverter_entity_ac_port_power": "Needed together with the backup port for the observed consumption and losses series: both are part of the power balance, so leaving either out switches those two series off.",
           "inverter_entity_backup_power": "Reads ~0 unless the inverter is bridging backup-protected loads with the grid down. Also part of the consumption / losses balance.",
           "inverter_entity_grid_import_power": "Only for inverters that publish each direction separately. Left blank, sunSale splits the signed net grid sensor itself, which is what most installs do.",
@@ -494,7 +494,7 @@
           "go_to": "On Confirm"
         },
         "data_description": {
-          "inverter_entity_pv_power": "Feeds the observed generation series and the clear-sky calibration.",
+          "inverter_entity_pv_power": "Feeds the observed generation series.",
           "inverter_entity_ac_port_power": "Needed together with the backup port for the observed consumption and losses series: both are part of the power balance, so leaving either out switches those two series off.",
           "inverter_entity_backup_power": "Reads ~0 unless the inverter is bridging backup-protected loads with the grid down. Also part of the consumption / losses balance.",
           "inverter_entity_grid_import_power": "Only for inverters that publish each direction separately. Left blank, sunSale splits the signed net grid sensor itself, which is what most installs do.",
@@ -998,7 +998,7 @@
           "go_to": "On Confirm"
         },
         "data_description": {
-          "inverter_entity_pv_power": "Feeds the observed generation series and the clear-sky calibration.",
+          "inverter_entity_pv_power": "Feeds the observed generation series.",
           "inverter_entity_ac_port_power": "Needed together with the backup port for the observed consumption and losses series: both are part of the power balance, so leaving either out switches those two series off.",
           "inverter_entity_backup_power": "Reads ~0 unless the inverter is bridging backup-protected loads with the grid down. Also part of the consumption / losses balance.",
           "inverter_entity_grid_import_power": "Only for inverters that publish each direction separately. Left blank, sunSale splits the signed net grid sensor itself, which is what most installs do.",
@@ -1056,7 +1056,7 @@
           "go_to": "On Confirm"
         },
         "data_description": {
-          "inverter_entity_pv_power": "Feeds the observed generation series and the clear-sky calibration.",
+          "inverter_entity_pv_power": "Feeds the observed generation series.",
           "inverter_entity_ac_port_power": "Needed together with the backup port for the observed consumption and losses series: both are part of the power balance, so leaving either out switches those two series off.",
           "inverter_entity_backup_power": "Reads ~0 unless the inverter is bridging backup-protected loads with the grid down. Also part of the consumption / losses balance.",
           "inverter_entity_grid_import_power": "Only for inverters that publish each direction separately. Left blank, sunSale splits the signed net grid sensor itself, which is what most installs do.",

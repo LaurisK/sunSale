@@ -86,11 +86,6 @@
       this._entryEntityIds = null;   // Set of this entry's entity_ids, or null = no scoping
       this._eidByKey       = null;   // logical key (sunsale_<key>) → scoped entity_id
       this._chart        = null;
-      this._csiChart     = null;
-      this._elevChart    = null;
-      this._azimChart    = null;
-      this._horizonChart = null;
-      this._qualityCharts = [];   // [{chart, el, title, labels, metrics}] for resize
       this._resizeObs    = null;
       this._resizeRaf    = 0;
       this._lastResizeW  = -1;
@@ -154,10 +149,6 @@
       if (this._resizeObs) { this._resizeObs.disconnect(); this._resizeObs = null; }
       if (this._resizeRaf) { cancelAnimationFrame(this._resizeRaf); this._resizeRaf = 0; }
       if (this._chart) { this._chart.dispose(); this._chart = null; }
-      for (const key of ['_csiChart', '_elevChart', '_azimChart', '_horizonChart']) {
-        if (this[key]) { this[key].dispose(); this[key] = null; }
-      }
-      this._qualityCharts = [];
     }
 
     // ── Boot ──────────────────────────────────────────────────────────────────
@@ -273,21 +264,6 @@
             color: var(--secondary-text-color, #888);
           }
           #chart { width: 100%; }
-          #accuracy { margin-top: 24px; }
-          .accuracy-title {
-            font-size: 0.85rem;
-            font-weight: 600;
-            color: var(--secondary-text-color, #888);
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            margin: 16px 0 4px;
-          }
-          .accuracy-subtitle {
-            font-size: 0.75rem;
-            color: var(--secondary-text-color, #666);
-            margin: 0 0 4px;
-          }
-          .accuracy-chart { width: 100%; }
           .bill-title {
             font-size: 0.85rem;
             font-weight: 600;
@@ -734,7 +710,6 @@
           <div id="status">Loading…</div>
           <div id="chart"></div>
           <div id="bill"></div>
-          <div id="accuracy"></div>
         </div>
       `;
 
@@ -1905,34 +1880,6 @@
       return { top, left: side, right: side, bottom, height: top + PLOT + bottom };
     }
 
-    // Responsive geometry for a forecast-quality chart. The long descriptive
-    // title is allowed to wrap (estimate its line count to reserve the top
-    // margin) and the bottom-anchored 5-metric legend wraps on narrow screens
-    // (reserve the bottom for it plus the rotated x-axis labels). Side margins
-    // tighten on narrow viewports. Returns grid edges, title sizing, and the
-    // total canvas height so the container and the option stay in sync.
-    _qualityGeom(title, availW) {
-      const narrow    = availW < 560;
-      const side      = narrow ? 40 : 56;
-      const titleFont = narrow ? 11 : 12;
-      const innerW    = Math.max(80, availW - 2 * side);
-      let titleLines  = 1;
-      const ctx = (this._legendMeasureCtx ||=
-        document.createElement('canvas').getContext('2d'));
-      if (ctx) {
-        ctx.font = `600 ${titleFont}px sans-serif`;
-        titleLines = Math.min(3, Math.max(1,
-          Math.ceil(ctx.measureText(title).width / innerW)));
-      }
-      const legendRows = this._estimateLegendRows(
-        ['MAE (Wh)', 'RMSE (Wh)', 'Bias (Wh)', 'MAPE (%)', 'R²×100 (%)'], availW);
-      const top    = 8 + titleLines * (titleFont + 4) + 8;
-      const bottom = legendRows * 20 + 30;   // wrapped legend + rotated x labels
-      const PLOT   = 200;                     // keep a readable plotting band
-      return { narrow, side, titleFont, titleWidth: innerW, top, bottom,
-               height: top + PLOT + bottom };
-    }
-
     // Single resize path for every ECharts instance on the panel. ECharts does
     // not auto-resize, so on a container-width change (HA sidebar toggle, window
     // resize, device rotation) each chart is re-fit and its responsive geometry
@@ -1956,15 +1903,6 @@
             });
             this._chart.resize();
           }
-        }
-
-        for (const qc of (this._qualityCharts || [])) {
-          if (!qc.chart || !qc.el) continue;
-          const aw = qc.el.clientWidth || window.innerWidth || 600;
-          qc.el.style.height = this._qualityGeom(qc.title, aw).height + 'px';
-          qc.chart.setOption(
-            this._buildQualityChartOption(qc.title, qc.labels, qc.metrics, aw));
-          qc.chart.resize();
         }
       });
     }
@@ -2799,13 +2737,6 @@
       this._ensureResizeObserver();
 
       this._renderBillSummary();
-
-      const dashAttrsForQuality = this._hass.states[this._dashboardEid]?.attributes;
-      this._renderAccuracySection(
-        dashAttrsForQuality?.forecast_quality ?? null,
-        dashAttrsForQuality?.array_calibration ?? null,
-        dashAttrsForQuality?.solar_health ?? null,
-      );
     }
 
     // ── Net Billing ────────────────────────────────────────────────────────────
@@ -2897,281 +2828,6 @@
           ${prevHtml}
         </div>
       `;
-    }
-
-    // ── Forecast Quality Charts ────────────────────────────────────────────────
-
-    _buildQualityChartOption(title, xLabels, metricsArr, availW) {
-      // metricsArr: [{n, bias_wh, mae_wh, rmse_wh, r2}, ...] aligned with xLabels.
-      // MAPE is deliberately absent: on PV it is dominated by near-zero slots
-      // and tracks how many dim slots a window held, not forecast quality.
-      const get = (key) => metricsArr.map(m => (m && m[key] != null) ? m[key] : null);
-
-      const maeSeries  = get('mae_wh');
-      const rmseSeries = get('rmse_wh');
-      const biasSeries = get('bias_wh');
-      const r2Series   = get('r2').map(v => v != null ? +(v * 100).toFixed(2) : null);
-
-      const UNIT = ['Wh', 'Wh', 'Wh', '%'];
-      const g    = this._qualityGeom(title, availW || 600);
-
-      return {
-        backgroundColor: 'transparent',
-        animation:       false,
-        textStyle:       { fontFamily: 'inherit', color: '#aaa' },
-        title: {
-          text:      title,
-          // Wrap the long descriptive title within the plot width instead of
-          // letting it clip off the canvas edges on narrow screens.
-          textStyle: { color: '#aaa', fontSize: g.titleFont, fontWeight: 600,
-                       width: g.titleWidth, overflow: 'break',
-                       lineHeight: g.titleFont + 4 },
-          top:       0,
-          left:      'center',
-        },
-        grid: { left: g.side, right: g.side, top: g.top, bottom: g.bottom },
-        legend: {
-          show:      true,
-          textStyle: { color: '#aaa' },
-          bottom:    0,
-        },
-        tooltip: {
-          trigger:         'axis',
-          axisPointer:     { type: 'shadow' },
-          backgroundColor: '#1f1f1f',
-          borderColor:     '#555',
-          textStyle:       { color: '#e0e0e0', fontSize: 12 },
-          padding:         [8, 12],
-          formatter: (params) => {
-            const head = `<div style="font-size:11px;color:#aaa;margin-bottom:4px;padding-bottom:4px;border-bottom:1px solid #444;">${params[0]?.axisValueLabel ?? ''}</div>`;
-            const rows = params.map(p => {
-              if (p.value == null) return '';
-              const swatch = `<span style="display:inline-block;width:9px;color:${p.color}">●</span>`;
-              return `<div>${swatch} ${p.seriesName}: <strong>${(+p.value).toFixed(1)}</strong> ${UNIT[p.seriesIndex] || ''}</div>`;
-            }).filter(Boolean).join('');
-            return head + rows;
-          },
-        },
-        xAxis: {
-          type:      'category',
-          data:      xLabels,
-          axisLine:  { show: false },
-          axisTick:  { show: false },
-          axisLabel: { color: '#aaa', fontSize: g.narrow ? 9 : 10, rotate: -30 },
-        },
-        yAxis: [
-          {
-            type:          'value',
-            name:          'Wh',
-            nameTextStyle: { color: '#ffb300', fontSize: 10 },
-            position:      'left',
-            axisLine:      { show: false },
-            axisTick:      { show: false },
-            splitLine:     { lineStyle: { color: 'rgba(255,255,255,0.07)' } },
-            axisLabel: {
-              color:    '#ffb300',
-              fontSize: 10,
-              formatter: v => (v != null ? v.toFixed(1) : ''),
-            },
-          },
-          {
-            type:          'value',
-            name:          '%',
-            nameTextStyle: { color: '#66bb6a', fontSize: 10 },
-            position:      'right',
-            axisLine:      { show: false },
-            axisTick:      { show: false },
-            splitLine:     { show: false },
-            axisLabel: {
-              color:    '#66bb6a',
-              fontSize: 10,
-              formatter: v => (v != null ? v.toFixed(1) : ''),
-            },
-          },
-        ],
-        series: [
-          {
-            name:       'MAE (Wh)',
-            type:       'bar',
-            yAxisIndex: 0,
-            data:       maeSeries,
-            itemStyle:  { color: '#ffb300', opacity: 0.8 },
-            barWidth:   '60%',
-          },
-          {
-            name:       'RMSE (Wh)',
-            type:       'line',
-            yAxisIndex: 0,
-            smooth:     true,
-            showSymbol: false,
-            data:       rmseSeries,
-            lineStyle:  { color: '#ff7043', width: 2, type: 'dashed' },
-            itemStyle:  { color: '#ff7043' },
-          },
-          {
-            name:       'Bias (Wh)',
-            type:       'line',
-            yAxisIndex: 0,
-            smooth:     true,
-            showSymbol: false,
-            data:       biasSeries,
-            lineStyle:  { color: '#42a5f5', width: 2, type: 'dotted' },
-            itemStyle:  { color: '#42a5f5' },
-          },
-          {
-            name:       'R²×100 (%)',
-            type:       'line',
-            yAxisIndex: 1,
-            smooth:     true,
-            showSymbol: false,
-            data:       r2Series,
-            lineStyle:  { color: '#ab47bc', width: 2, type: 'dashed' },
-            itemStyle:  { color: '#ab47bc' },
-          },
-        ],
-      };
-    }
-
-    _renderAccuracySection(quality, calibration, health) {
-      const container = this.shadowRoot.querySelector('#accuracy');
-      if (!container) return;
-
-      // Dispose previous charts up front so both the no-data and the rebuild
-      // paths drop stale instances (and clear the resize registry).
-      for (const key of ['_csiChart', '_elevChart', '_azimChart', '_horizonChart']) {
-        if (this[key]) { this[key].dispose(); this[key] = null; }
-      }
-      this._qualityCharts = [];
-
-      const csi     = quality?.csi_bins       || {};
-      const elev    = quality?.elevation_bins || {};
-      const azim    = quality?.azimuth_bins   || {};
-      const horizon = quality?.horizon        || {};
-
-      if (!Object.keys(csi).length && !Object.keys(elev).length &&
-          !Object.keys(azim).length && !Object.keys(horizon).length) {
-        container.innerHTML = '<div class="accuracy-title">Forecast Quality</div>'
-          + '<div class="accuracy-subtitle" style="color:#666">No quality data yet — accumulates over time.</div>';
-        return;
-      }
-
-      const sunriseStr = quality.sunrise_utc
-        ? new Date(quality.sunrise_utc).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12: false})
-        : '—';
-      const sunsetStr = quality.sunset_utc
-        ? new Date(quality.sunset_utc).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12: false})
-        : '—';
-
-      // The clear-sky axis needs a fitted array for its denominator; say so
-      // rather than rendering an empty chart that looks like a failure.
-      const csiNote = Object.keys(csi).length
-        ? ''
-        : '<div class="accuracy-subtitle" style="color:#666">Clear-sky index awaits array calibration.</div>';
-
-      // Array calibration: the correction factor is the actionable number —
-      // it says whether the forecast provider is configured with the right
-      // array. Low confidence is called out so it is not acted on too early.
-      let calibrationNote = '';
-      if (calibration) {
-        const corr = calibration.correction_factor;
-        const conf = calibration.confidence ?? 0;
-        const confLabel = conf >= 0.5 ? '' : ' — low confidence, do not act yet';
-        const corrLabel = (corr == null)
-          ? 'no comparison yet'
-          : `forecast implies ${calibration.implied_forecast_kwp} kWp → ×${corr.toFixed(2)}`;
-        calibrationNote =
-          `<div class="accuracy-subtitle">Array fit: ${calibration.kwp_eff} kWp at `
-          + `${calibration.tilt_deg}° tilt / ${calibration.azimuth_deg}° azimuth `
-          + `(${calibration.n_days}d, confidence ${conf.toFixed(2)})</div>`
-          + `<div class="accuracy-subtitle">${corrLabel}${confLabel}</div>`;
-      }
-
-      let healthNote = '';
-      if (health && health.status) {
-        const colors = { ok: '#66bb6a', degraded: '#ff7043', unknown: '#888' };
-        const ratioStr = health.ratio != null ? ` (${(health.ratio * 100).toFixed(0)}% of baseline)` : '';
-        healthNote =
-          `<div class="accuracy-subtitle">Array health: `
-          + `<span style="color:${colors[health.status] || '#888'}">${health.status}</span>`
-          + `${ratioStr}</div>`;
-      }
-
-      container.innerHTML = `
-        <div class="accuracy-title">Forecast Quality</div>
-        <div class="accuracy-subtitle">Sunrise ${sunriseStr} · Sunset ${sunsetStr} (local)</div>
-        <div class="accuracy-subtitle">EMA α=0.1 running accuracy per bucket</div>
-        ${calibrationNote}
-        ${healthNote}
-        ${csiNote}
-        <div id="csi-chart" class="accuracy-chart" style="height:300px"></div>
-        <div id="elev-chart" class="accuracy-chart" style="height:300px"></div>
-        <div id="azim-chart" class="accuracy-chart" style="height:300px"></div>
-        <div id="horizon-chart" class="accuracy-chart" style="height:300px"></div>
-      `;
-
-      // Initialise one quality chart: size its container to the responsive
-      // height, build the width-aware option, and register it for resize.
-      const mount = (selector, title, labels, metrics) => {
-        const el = container.querySelector(selector);
-        if (!el || !labels.length) return null;
-        const availW = el.clientWidth || window.innerWidth || 600;
-        el.style.height = this._qualityGeom(title, availW).height + 'px';
-        const chart = window.echarts.init(el, null, { renderer: 'canvas' });
-        chart.setOption(this._buildQualityChartOption(title, labels, metrics, availW));
-        this._qualityCharts.push({ chart, el, title, labels, metrics });
-        return chart;
-      };
-
-      // Numeric-keyed groups sort by value, not lexically ("100" < "20").
-      const ordered = (group) => Object.keys(group).map(Number).sort((a, b) => a - b);
-
-      // Clear-sky index — the headline. The final bucket is an overflow for
-      // everything at or above 100%: a heavy overflow means the array is
-      // out-producing the capacity the forecast was configured with.
-      {
-        const keys = ordered(csi);
-        const labels = keys.map(k => (k >= 100 ? '≥100% ⚠' : `${k}–${k + 10}%`));
-        this._csiChart = mount('#csi-chart',
-          'Clear-Sky Index — Accuracy by Fraction of Clear-Sky Potential',
-          labels, keys.map(k => csi[String(k)]));
-      }
-
-      // Solar elevation — isolates air-mass / low-sun model error.
-      {
-        const keys = ordered(elev);
-        this._elevChart = mount('#elev-chart',
-          'Solar Elevation — Accuracy by Sun Height Above Horizon',
-          keys.map(k => `${k}–${k + 5}°`), keys.map(k => elev[String(k)]));
-      }
-
-      // Solar azimuth — a persistent deficit in specific bearings is a fixed
-      // obstruction (tree, chimney, neighbouring roof), not forecast error.
-      {
-        const keys = ordered(azim);
-        const compass = (d) => {
-          if (d >= 337.5 || d < 22.5) return 'N';
-          if (d < 67.5)  return 'NE';
-          if (d < 112.5) return 'E';
-          if (d < 157.5) return 'SE';
-          if (d < 202.5) return 'S';
-          if (d < 247.5) return 'SW';
-          if (d < 292.5) return 'W';
-          return 'NW';
-        };
-        this._azimChart = mount('#azim-chart',
-          'Solar Azimuth — Accuracy by Sun Bearing (dips = fixed shading)',
-          keys.map(k => `${k}° ${compass(k)}`), keys.map(k => azim[String(k)]));
-      }
-
-      // Forecast horizon. The DP plans only ~32 h ahead (bounded by the price
-      // series), so d2–d6 cannot influence a decision and are informational.
-      {
-        const keys = ordered(horizon);
-        this._horizonChart = mount('#horizon-chart',
-          'Forecast Horizon — Day-Ahead Accuracy (d0/d1 drive dispatch; d2+ informational)',
-          keys.map(k => (k <= 1 ? `d${k}` : `d${k} (info)`)),
-          keys.map(k => horizon[String(k)]));
-      }
     }
   }
 

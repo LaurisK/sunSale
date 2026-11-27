@@ -10,6 +10,21 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Removed
+- **The Forecast Quality section of the panel** (below Net Billing) and everything
+  that only fed it: the running forecast-accuracy statistics by clear-sky level,
+  sun height, sun bearing and days ahead; the fitted array size and orientation;
+  and the array health verdict. Their data was never used by the planner. The
+  matching dashboard-sensor attributes (`forecast_quality`, `array_calibration`,
+  `solar_health`), the debug entries and the deep checks go with them. The
+  per-slot forecast-vs-observed error overlay on the main chart stays.
+- **The unused forecast reserve and forecast-correction settings**
+  (`forecast_reserve_enabled`, `apply_forecast_correction`): no setup page ever
+  offered them and the plan with them off is unchanged.
+- The two stores that held that data (`sun_sale_forecast_quality`,
+  `sun_sale_array_calibration`) are no longer read or written; their files stay in
+  Home Assistant's `.storage` and can be deleted by hand.
+
 ## [0.11.0] — 2026-10-27
 
 ### Added

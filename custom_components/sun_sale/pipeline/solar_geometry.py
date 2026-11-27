@@ -3,18 +3,7 @@
 Implements the NOAA Solar Position Algorithm: given a UTC instant and a site's
 latitude/longitude, returns the sun's apparent elevation and azimuth. Accurate
 to well under a tenth of a degree over the years this integration cares about,
-which is far tighter than the bucket widths that consume it.
-
-Why this exists
----------------
-The forecast-quality buckets used to bin errors by *absolute* forecast kWh and
-by *slot index* within the solar day. Both axes conflate unrelated causes: a
-low-output slot may be low because the sun is near the horizon or because it is
-overcast, and those are different failure modes with different fixes. Solar
-position is the physical coordinate that separates them — it lets
-``clear_sky.py`` express every slot as a fraction of its clear-sky potential,
-and lets accuracy be binned by elevation (air-mass / model error) and azimuth
-(fixed obstructions such as trees or a chimney).
+which is far tighter than its consumers need.
 
 All angles are degrees. Azimuth is measured clockwise from true north, so
 0° = N, 90° = E, 180° = S, 270° = W.

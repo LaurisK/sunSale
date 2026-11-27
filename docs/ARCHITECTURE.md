@@ -50,7 +50,7 @@ HA state machine
 │   T1  Pricing · BatteryState · BatteryStatus · BaseLoadProfile
 │   T2  Generation · ObservedGeneration · ObservedGrid · ObservedConsumption ·
 │       ObservedLosses · Degradation · BatteryRuntime · Profitability
-│   T3  Lockout · ForecastAccuracy · MonthlyBill
+│   T3  Lockout · ForecastError · MonthlyBill
 │   T4  Schedule  (SoC-bucketed dynamic programming)
 │
 │   Pure-Python helpers used by nodes:
@@ -65,7 +65,7 @@ HA state machine
 │     pipeline/profitability.py     (rolling daily-peak percentile)
 │     pipeline/monthly_bill.py      (running bill = carry + live)
 │     pipeline/base_load.py         (P10 baseload profile)
-│     pipeline/forecast_accuracy.py (MAE/bias/MAPE + EMAs)
+│     pipeline/forecast_error.py    (forecast-vs-observed MAE/bias/MAPE)
 └──────────────────────────────────────────────────────────────────────
       │  Schedule (with StorageMode per slot)
       ▼
@@ -138,7 +138,7 @@ custom_components/sun_sale/
 │   │   ├── tier2.py             Generation / ObservedGeneration / ObservedGrid /
 │   │   │                        ObservedConsumption / ObservedLosses / Degradation /
 │   │   │                        BatteryRuntime / Profitability
-│   │   ├── tier3.py             Lockout / ForecastAccuracy / MonthlyBill
+│   │   ├── tier3.py             Lockout / ForecastError / MonthlyBill
 │   │   └── tier4.py             ScheduleNode
 │   ├── tariff.py                buy_price / sell_price
 │   ├── battery.py               CapacityEstimator, degradation_cost_per_kwh
@@ -148,7 +148,7 @@ custom_components/sun_sale/
 │   ├── profitability.py         Rolling 30d daily-peak percentile (day-class normalised)
 │   ├── monthly_bill.py          Running monthly bill = persistent carry + live slot costs
 │   ├── base_load.py             24h P10 baseload profile + battery runtime estimate
-│   └── forecast_accuracy.py     Forecast vs observed deltas + EMA quality buckets
+│   └── forecast_error.py        Forecast vs observed per-slot deltas (curtailment-censored)
 │
 ├── outbound/                    HA-write adapters + post-DAG actuation
 │   ├── driver.py                InverterDriver / InverterControlDriver protocols + ControlRow
@@ -300,7 +300,7 @@ A **mode override** (`select.sunsale_mode_override`) is the single source of ope
 4. **Capacity estimation** — update the `CapacityEstimator` from the inverter's energy counters and persist; inject `EstimatedCapacity`.
 5. **DAG run** — `DagEngine.run(primary, config, now)` executes tiers T1→T4; returns the `secondary` dict.
 6. **Inverter control tick** — call `InverterControlModule.tick(...)` (observe → plan → act → verify → reconcile).
-7. **Build sensor dict** — map type-keyed `secondary` entries to the string-keyed dict sensors read (`"pricing"`, `"forecast"`, `"calculation"`, `"schedule"`, `"battery_state"`, `"battery_status"`, `"battery_runtime"`, `"degradation_cost"`, `"estimated_capacity"`, `"profitability_score"`, `"observed_generation"`, `"observed_grid"`, `"observed_consumption"`, `"observed_losses"`, `"forecast_accuracy"`/`"forecast_quality"`, `"monthly_bill"`, `"today_*_live_kwh"`, …).
+7. **Build sensor dict** — map type-keyed `secondary` entries to the string-keyed dict sensors read (`"pricing"`, `"forecast"`, `"calculation"`, `"schedule"`, `"battery_state"`, `"battery_status"`, `"battery_runtime"`, `"degradation_cost"`, `"estimated_capacity"`, `"profitability_score"`, `"observed_generation"`, `"observed_grid"`, `"observed_consumption"`, `"observed_losses"`, `"forecast_error"`, `"monthly_bill"`, `"today_*_live_kwh"`, …).
 
 The coordinator contains no domain computation — it owns the schedule, the persistent stores, and the string↔type bridge to sensors. The verify loop runs on `async_call_later` *between* ticks and pushes an `on_state_change` callback so the panel tracks it in real time.
 
@@ -327,7 +327,7 @@ The Tier column is illustrative — tiers are derived from the `consumes` (+ `co
 | `BatteryRuntimeNode` | 2 | `BatteryStatus`, `BaseLoadProfile` | `BatteryRuntimeEstimate` |
 | `ProfitabilityNode` | 2 | `PriceSeries`, `PriceHistory` | `ProfitabilityScore` |
 | `LockoutNode` | 3 | `PriceSeries`, `GenerationSeries`, `BatteryState` | `CalculationResult` |
-| `ForecastAccuracyNode` | 3 | `GenerationSeries`, `ObservedGenerationSeries` | `ForecastAccuracyResult` |
+| `ForecastErrorNode` | 3 | `GenerationSeries`, `ObservedGenerationSeries` | `ForecastErrorSeries` |
 | `MonthlyBillNode` | 3 | `PriceSeries`, `ObservedGridSeries` | `MonthlyBillResult` |
 | `ScheduleNode` | 4 | `PriceSeries`, `CalculationResult`, `GenerationSeries`, `BatteryState`, `DegradationCost`, `BaseLoadProfile`, `SchedulePolicy` (+ optional `ProfitabilityScore`, primary `InverterModeReading`) | `Schedule` |
 
@@ -368,7 +368,7 @@ All types are dataclasses in `contract/models.py`. Frozen unless they're mutated
 | `BatteryRuntimeEstimate` | `BatteryRuntimeNode` | hours of household runtime from current SoC against the P10 baseload |
 | `BaseLoadProfile` | `BaseLoadProfileNode` | 24 hourly P10 kW buckets from consumption-daily buckets |
 | `ProfitabilityScore` | `ProfitabilityNode` | `score ∈ [0, 1]` (None until enough history), `today_peak_eur_kwh`, `day_class` |
-| `ForecastAccuracyResult` | `ForecastAccuracyNode` | `errors: ForecastErrorSeries`, EMA buckets |
+| `ForecastErrorSeries` | `ForecastErrorNode` | per-slot `forecast_kwh` / `observed_kwh` / `error_kwh` (sign `observed − forecast`, curtailment-suspect slots `censored`), MAE / bias / MAPE |
 | `MonthlyBillResult` | `MonthlyBillNode` | `live_slots`, `carry_eur`, `running_total_eur`, `previous_month_total_eur` |
 
 `PriceSlot` carries `buy_eur_kwh`, `sell_eur_kwh` (can be negative or zero), `spot_eur_kwh`, and `sources` for diagnostics. Sellability (the strict `> 0` check) lives downstream in `slot_physics` / `schedule`.

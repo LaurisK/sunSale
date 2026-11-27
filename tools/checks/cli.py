@@ -17,10 +17,8 @@ from .credentials import CredentialsError, resolve_credentials
 from .derived import check_observed_consumption, check_observed_losses
 from .export_guard import check_export_guard
 from .forecast import (
-    check_array_calibration,
     check_forecast,
-    check_forecast_accuracy,
-    check_forecast_quality,
+    check_forecast_error,
 )
 from .inverter import check_inverter_mode
 from .observed import (
@@ -103,12 +101,10 @@ def main(argv: list[str] | None = None) -> int:
     observed_gen_results           = {s.entry_id: check_observed_generation(s)       for s in snapshots}
     observed_grid_results          = {s.entry_id: check_observed_grid(s)             for s in snapshots}
     baked_observed_results         = {s.entry_id: check_baked_observed(s)            for s in snapshots}
-    forecast_acc_results           = {s.entry_id: check_forecast_accuracy(s)         for s in snapshots}
+    forecast_error_results         = {s.entry_id: check_forecast_error(s)            for s in snapshots}
     base_load_results              = {s.entry_id: check_base_load(s)                 for s in snapshots}
     battery_runtime_results        = {s.entry_id: check_battery_runtime(s)           for s in snapshots}
     profitability_results          = {s.entry_id: check_profitability(s)             for s in snapshots}
-    forecast_quality_results       = {s.entry_id: check_forecast_quality(s)          for s in snapshots}
-    array_calibration_results      = {s.entry_id: check_array_calibration(s)         for s in snapshots}
     monthly_bill_results           = {s.entry_id: check_monthly_bill(s)              for s in snapshots}
     observed_consumption_results   = {s.entry_id: check_observed_consumption(s)      for s in snapshots}
     observed_losses_results        = {s.entry_id: check_observed_losses(s)           for s in snapshots}
@@ -123,12 +119,10 @@ def main(argv: list[str] | None = None) -> int:
         schedule_results, battery_results,
         observed_gen_results, observed_grid_results,
         baked_observed_results,
-        forecast_acc_results,
+        forecast_error_results,
         base_load_results, battery_runtime_results,
         profitability_results,
         price_forecast_results,
-        forecast_quality_results,
-        array_calibration_results,
         monthly_bill_results,
         observed_consumption_results,
         observed_losses_results,
