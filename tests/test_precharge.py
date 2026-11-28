@@ -487,8 +487,8 @@ def _plan_peak(schedule: Schedule) -> float:
 
 def test_the_target_is_bought_in_the_cheap_slots_before_the_profit_pass():
     # An evening load of 2 kWh from the floor: the plain plan charges just over
-    # 50 % at the first cheap slot and never again. The precharge pass runs before
-    # the profit pass, so it measures what is missing against the plan so far - no
+    # 50 % at the first cheap slot and never again. Stage 2 runs before
+    # stage 6, so it measures what is missing against the plan so far - no
     # grid trades yet - and buys the whole gap in the cheap slots.
     prices = _prices()
     buy = _buy_by_start(prices)
@@ -519,7 +519,7 @@ def test_a_plan_that_already_peaks_above_the_target_is_left_alone():
 
 def test_profit_buys_do_not_count_toward_the_target():
     # Cheap nights and a 0.4 kW house: the plain plan fills to the ceiling for
-    # profit, but the profit pass comes after the precharge, so the target is
+    # profit, but stage 6 comes after the precharge, so the target is
     # still bought first and the plan ends up holding it.
     prices = _prices()
     plain = plan(prices, precharge=None, load=_flat_load(0.4))

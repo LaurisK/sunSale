@@ -68,7 +68,7 @@ HA state machine
 │     pipeline/battery.py           (capacity + degradation)
 │     pipeline/calculation.py       (expected solar per plannable slot)
 │     pipeline/slot_physics.py      (per-slot StorageMode physics)
-│     pipeline/schedule.py          (SoC-bucketed DP, four passes → StorageMode/slot)
+│     pipeline/schedule.py          (SoC-bucketed DP, six numbered stages → StorageMode/slot)
 │     pipeline/discharge_gate.py    (running sell average)
 │     pipeline/precharge.py         (precharge decision, running buy average)
 │     pipeline/profitability.py     (rolling daily-peak percentile)
@@ -162,7 +162,7 @@ custom_components/sun_sale/
 │   ├── battery.py               CapacityEstimator, degradation_cost_per_kwh
 │   ├── calculation.py           Expected solar per plannable slot (CalculationNode's logic)
 │   ├── slot_physics.py          simulate_slot — one StorageMode over one slot
-│   ├── schedule.py              SoC-bucketed DP, four passes → StorageMode per slot
+│   ├── schedule.py              SoC-bucketed DP, six numbered stages → StorageMode per slot
 │   ├── discharge_gate.py        Running sell average + the once-a-day fold
 │   ├── precharge.py             Precharge decision + running buy average
 │   ├── profitability.py         Rolling 30d daily-peak percentile (day-class normalised)
@@ -431,7 +431,7 @@ All types are dataclasses in `contract/models.py`. Frozen unless they're mutated
 | `GenerationSeries` | `GenerationNode` | `slots: tuple[GenerationSlot, ...]`, `primary`, `overlays`, `computed_at` |
 | `DegradationCost` | `DegradationNode` | `value_kwh` |
 | `CalculationResult` | `CalculationNode` | `slots` (`SlotDecision`: `start`, `end`, `expected_solar_kwh`), `computed_at` |
-| `Schedule` | `ScheduleNode` | `slots: list[ScheduleSlot]` (each carries target `StorageMode`), `total_expected_profit_eur`, `degradation_cost_per_kwh`, `computed_at`, and the optional `terminal`, `gate`, `precharge`, `feed_in_floor` records of the planning passes |
+| `Schedule` | `ScheduleNode` | `slots: list[ScheduleSlot]` (each carries target `StorageMode`), `total_expected_profit_eur`, `degradation_cost_per_kwh`, `computed_at`, and the optional `terminal`, `gate`, `precharge`, `feed_in_floor` records of the planning stages |
 | `ObservedGenerationSeries` | `ObservedGenerationNode` | per-slot kWh; yesterday baked-in, today raw |
 | `ObservedGridSeries` | `ObservedGridNode` | per-slot gross `import_kwh` / `export_kwh`, today totals |
 | `ObservedConsumptionSeries` / `ObservedLossesSeries` | `ObservedConsumption/LossesNode` | synthetic per-slot kWh from the derived cross-stream sample |

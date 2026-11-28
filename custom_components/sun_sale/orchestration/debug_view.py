@@ -672,6 +672,7 @@ def _build_entry(capture: _EntryCapture) -> dict:
                         "expected_soc_after": round(s.expected_soc_after, 4),
                         "expected_profit_eur": s.expected_profit_eur,
                         "spillover_kwh": round(s.spillover_kwh, 4),
+                        "stage": s.stage,
                         "reason": s.reason,
                     }
                     for s in schedule.slots

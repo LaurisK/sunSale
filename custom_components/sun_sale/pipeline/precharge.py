@@ -3,7 +3,9 @@
 Pure Python — no Home Assistant imports.
 
 The buy-side counterpart of the discharge gate, built the same way: nothing here
-forces a slot. This module only decides whether the precharge is *armed*;
+forces a slot. It is stage 2, stock-up, of the planner's numbered stages (the
+Precharge switch). Target: buy what is cheap now to sell beyond the horizon, up
+to the precharge target. This module only decides whether the stage is *armed*;
 :func:`pipeline.schedule.optimize_schedule` then plans normally, reads the peak
 SoC that plan reaches, and if it falls short of the target buys the deficit in
 the cheapest slots the plan left unused, as long as they are under the buy
@@ -70,7 +72,7 @@ def plan_precharge(
         target_soc: Wanted SoC fraction.
         haircut: Fraction the forecast sun is assumed to run high by; the walk
             counts only ``1 − haircut`` of it, and the decision carries it so the
-            scheduler's precharge pass plans on the same figure.
+            scheduler's stage 2 plans on the same figure.
 
     Returns:
         The decision. ``active`` is False whenever the sun reaches the target

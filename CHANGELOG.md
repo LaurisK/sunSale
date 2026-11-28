@@ -53,6 +53,10 @@ Any behavior-affecting change bumps the `version` in
   reports an outage. The price level's emergency state reads it.
 - **The manual Solis form has the remote-control grid-adjustment select and
   timeout.** Both can be set by hand when the entities are not auto-detected.
+- **The debug view names, for every charge-from-grid and discharge-to-grid slot, the
+  stage that chose it.** `outputs.schedule.slots[].stage` is 1 (overfill), 2 (stock-up),
+  5 (sell bar) or 6 (profit), and `null` for every other slot. The schedule deep check
+  fails a grid slot that carries none of them.
 
 ### Changed
 - **The planner's house load is the hourly average of what the house and the inverter
@@ -97,6 +101,9 @@ Any behavior-affecting change bumps the `version` in
   right, and later months reset on the local month start.
 - **A deleted sunSale entry takes its store files with it** (all stored histories, the
   learned capacity and the running averages); they used to stay in `.storage`.
+- **The planner's steps are numbered 1-6, each with its stated purpose in the
+  documentation.** 1 Overfill, 2 Stock-up (the Precharge switch), 5 Sell bar, 6 Profit;
+  3 (house reserve) and 4 (buy order) are reserved for later. Plans are unchanged.
 
 ### Fixed
 - **The debug endpoint no longer freezes Home Assistant for about a second while it

@@ -267,6 +267,11 @@ class ScheduleSlot:
 
     ``spillover_kwh`` is a planned energy like ``expected_soc_after``, defined by
     ``slot_physics.spillover_kwh``; it is reported only and no dispatch code reads it.
+
+    ``stage`` names the planner stage (see ``pipeline/schedule.py``) that chose a
+    GridCharge or Discharge slot: 1 overfill, 2 stock-up, 5 sell bar, 6 profit
+    (3 and 4 are reserved, not built). ``None`` for every solar-routing slot. It
+    is reported only and no dispatch code reads it.
     """
     start: datetime
     end: datetime
@@ -276,6 +281,7 @@ class ScheduleSlot:
     expected_profit_eur: float   # Profit (negative = cost) from this action
     reason: str                  # Human-readable explanation
     spillover_kwh: float = 0.0   # Solar kWh the plan cannot store or sell for money (>=0)
+    stage: int | None = None     # Planner stage that chose a grid slot; None for solar routing
 
 
 @dataclass(frozen=True)
@@ -290,8 +296,8 @@ class TerminalValuation:
     Both sizes 0 is the single flat value the planner always used.
 
     ``hold_kwh`` / ``hold_eur_kwh`` is a third tier used only by the overfill and
-    profit passes' own DPs (never reported): the energy the plan so far ends with,
-    priced above any sell so the pass may trade it in the middle of the horizon
+    profit stages' own DPs (never reported): the energy the plan so far ends with,
+    priced above any sell so the stage may trade it in the middle of the horizon
     but not leave it short at the end.
     """
     reserve_kwh: float       # storage-side kWh valued at reserve_eur_kwh
@@ -323,10 +329,10 @@ class DischargeGate:
 
     ``average`` is carried even while the gate is off, because it is the value
     the coordinator persists. ``active`` says the gate shaped this plan.
-    ``overfill_gain_eur`` is what the overfill pass added (0 when no overfill was
+    ``overfill_gain_eur`` is what stage 1 (overfill) added (0 when no overfill was
     expected or no sale made room for it): stored energy sold in the best-priced
     slots, even under the bar, because the sun refills it. ``round_trip_gain_eur``
-    is what the profit pass added on top of the plan before it (0 when it found
+    is what stage 6 (profit) added on top of the plan before it (0 when it found
     nothing): buy→sell and sell→buy pairs inside the known prices that the
     Discharge bar alone had ruled out.
     """
@@ -376,7 +382,7 @@ class Precharge:
     valued at the horizon end. ``peak_soc`` is the highest SoC reached without
     the precharge (walk and plain plan) and ``shortfall_kwh`` its gap to the
     target, for display. ``haircut`` is the fraction the forecast sun is assumed
-    to run high by: the walk and the precharge pass's DP both plan on
+    to run high by: the walk and stage 2's (stock-up) DP both plan on
     ``solar × (1 − haircut)``.
     """
     average: RunningBuyAverage | None = None

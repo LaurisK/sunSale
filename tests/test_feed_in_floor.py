@@ -162,8 +162,8 @@ def test_a_battery_already_full_with_the_sun_to_come_is_left_to_the_plain_plan()
     assert held.feed_in_floor.active is False
 
 
-def test_floor_survives_a_precharge_pass():
-    """The mask is carried into the DP the precharge pass runs."""
+def test_floor_survives_stage_2():
+    """The mask is carried into the DP stage 2 runs."""
     pre = Precharge(
         average=RunningBuyAverage(1.0, TODAY), active=True, target_soc=0.8,
         peak_soc=0.3, shortfall_kwh=6.0,

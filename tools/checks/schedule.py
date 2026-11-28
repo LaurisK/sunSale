@@ -15,6 +15,12 @@ from .snapshot import Snapshot
 # Debug-view figures are rounded to 4 decimals; 1 Wh absorbs the rounding.
 _SPILLOVER_TOL_KWH = 1e-3
 
+# The modes in which the battery trades with the grid, and the planner stages
+# that may choose them (1 overfill, 2 stock-up, 5 sell bar, 6 profit; 3 and 4
+# are reserved, not built).
+_GRID_MODE_VALUES = frozenset({"grid_charge", "discharge"})
+_BUILT_STAGES = frozenset({1, 2, 5, 6})
+
 
 def _utc(iso: str) -> datetime | None:
     """Parse an ISO timestamp to UTC, or None when it does not parse."""
@@ -116,6 +122,9 @@ class FeedInFloorCheck:
 def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
     """Validate schedule slot ordering and summed profit matches the declared total.
 
+    Every GridCharge / Discharge slot must name the stage that chose it (1, 2, 5
+    or 6; 3 and 4 are reserved, not built).
+
     Args:
         snap: Coordinator snapshot containing outputs.schedule.
 
@@ -182,6 +191,11 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
                 ok = False
                 result.mismatches.append(f"spillover {start_str}")
                 result.overall_ok = False
+
+        if s.get("mode") in _GRID_MODE_VALUES and s.get("stage") not in _BUILT_STAGES:
+            ok = False
+            result.mismatches.append(f"stage {start_str}")
+            result.overall_ok = False
 
         raw_soc = s.get("expected_soc_after")
         soc_pct = round(raw_soc * 100.0, 1) if raw_soc is not None else None
@@ -396,10 +410,10 @@ def _check_gate(
     """Cross-check the discharge gate's declared state against the plan.
 
     The invariant is what the gate promises: with it active, every Discharge slot
-    sells at or above the running average — except the slots of the two passes
-    that sell below it only for energy the plan gets back: the overfill pass
-    (``overfill_gain_eur`` > 0, refilled by the sun) and the profit pass
-    (``round_trip_gain_eur`` > 0, bought back cheaper). A plan neither pass
+    sells at or above the running average — except the slots of the two stages
+    that sell below it only for energy the plan gets back: stage 1, overfill
+    (``overfill_gain_eur`` > 0, refilled by the sun) and stage 6, profit
+    (``round_trip_gain_eur`` > 0, bought back cheaper). A plan neither stage
     changed therefore admits no below-average Discharge slot, and one they did
     change admits them only above the battery cycle cost (``2 × wear /
     efficiency``), the floor the planner never offers Discharge under. The average's own daily update is not
@@ -428,7 +442,7 @@ def _check_gate(
         if gc.active:
             gc.problems.append("gate shaped the plan while switched off")
         if gc.round_trip_gain_eur or gc.overfill_gain_eur:
-            gc.problems.append("a pass gain reported while the gate is off")
+            gc.problems.append("a stage gain reported while the gate is off")
         gc.ok = not gc.problems
         return gc
     if gc.average_eur_kwh is None:

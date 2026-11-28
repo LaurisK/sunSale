@@ -199,11 +199,11 @@ class DischargeGateSwitch(_SunSaleSwitchBase):
     Discharge-to-grid is then offered only in slots selling at or above the
     running sell-price average (0.9 × previous + 0.1 × the price yesterday's
     discharges to the grid really sold at, updated daily) — with two additions
-    that sell below it only for energy that comes back: the overfill pass plans
+    that sell below it only for energy that comes back: stage 1 (overfill) plans
     for a stronger sun than forecast (the overfill boost) and sells stored energy
-    in the best-priced slots to make room for the surplus, and the profit pass
+    in the best-priced slots to make room for the surplus, and stage 6 (profit)
     plans a buy→sell or sell→buy pair inside the known prices that returns what
-    it sells. Each pass appends to the plan before it and never takes a slot
+    it sells. Each stage appends to the plan before it and never takes a slot
     back. Dispatch-affecting, hence OFF by default.
     """
 

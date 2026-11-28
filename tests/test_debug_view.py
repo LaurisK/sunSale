@@ -234,6 +234,14 @@ def test_schedule_slot_spillover_serialised():
     assert slots[1]["spillover_kwh"] == 0.0
 
 
+def test_schedule_slot_stage_serialised():
+    coord = make_coordinator(include_schedule=True)
+    coord.data["schedule"].slots[0] = replace(coord.data["schedule"].slots[0], stage=5)
+    slots = _entry_dict("e", coord)["outputs"]["schedule"]["slots"]
+    assert slots[0]["stage"] == 5
+    assert slots[1]["stage"] is None
+
+
 def test_schedule_none_when_no_schedule():
     coord = make_coordinator(include_schedule=False)
     result = _entry_dict("e", coord)

@@ -217,7 +217,7 @@ def _gate_snap(gate: dict, *, enabled: bool = True, discharge_hours=(18,), sells
             "start": f"2024-01-15T{h:02d}:00:00+00:00",
             "end": f"2024-01-15T{h + 1:02d}:00:00+00:00",
             "mode": "discharge", "power_kw": 5.0, "expected_soc_after": 0.5,
-            "expected_profit_eur": 0.0, "reason": "",
+            "expected_profit_eur": 0.0, "reason": "", "stage": 5,
         }
         for h in discharge_hours
     ]
@@ -537,3 +537,38 @@ def test_spillover_without_a_calculation_slot_is_only_sign_checked() -> None:
 
 def test_snapshot_without_spillover_field_still_passes() -> None:
     assert check_schedule(_spillover_snap(None)).overall_ok is True
+
+
+# ---------------------------------------------------------------------------
+# Stage tag on grid slots
+# ---------------------------------------------------------------------------
+
+
+def _stage_snap(stage) -> Snapshot:
+    """Snapshot with one Discharge slot whose ``stage`` is ``stage`` (absent when ``...``)."""
+    snap = _gate_snap(dict(_GOOD_GATE), enabled=False)
+    slot = snap.debug["outputs"]["schedule"]["slots"][0]
+    if stage is ...:
+        del slot["stage"]
+    else:
+        slot["stage"] = stage
+    snap.debug["outputs"]["schedule"]["gate"] = {"active": False}
+    return snap
+
+
+@pytest.mark.parametrize("stage", [1, 2, 5, 6])
+def test_a_grid_slot_tagged_with_a_built_stage_passes(stage) -> None:
+    result = check_schedule(_stage_snap(stage))
+    assert result.overall_ok is True
+
+
+@pytest.mark.parametrize("stage", [..., None, 0, 3, 4, 7])
+def test_a_grid_slot_without_a_built_stage_fails(stage) -> None:
+    result = check_schedule(_stage_snap(stage))
+    assert result.overall_ok is False
+    assert any(m.startswith("stage ") for m in result.mismatches)
+
+
+def test_a_solar_routing_slot_needs_no_stage() -> None:
+    result = check_schedule(_snap({"export_limit_kw": 10.0}))
+    assert result.overall_ok is True

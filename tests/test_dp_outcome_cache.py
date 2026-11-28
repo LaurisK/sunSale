@@ -2,7 +2,7 @@
 
 Oracle: the same ``optimize_schedule`` call with the table disabled (every cell
 simulated afresh, the behaviour before the table existed) must return a Schedule
-equal to the one the table-sharing passes produce. Geometry: the two-day hourly
+equal to the one the table-sharing stages produce. Geometry: the two-day hourly
 horizon of the gate and floor tests (UTC, 10 kWh / 5 kW battery, 10-95 % SoC).
 """
 from __future__ import annotations
@@ -91,7 +91,7 @@ _POLICIES = {
         "running_average": SELL_AVERAGE, "discharge_gate_enabled": True,
         "precharge": _PRECHARGE,
     },
-    "floor_guard_reruns_passes": {
+    "floor_guard_reruns_stages": {
         "running_average": SELL_AVERAGE, "feed_in_floor_enabled": True,
         "discharge_gate_enabled": True, "precharge": _PRECHARGE, "load_reserve_kwh": 2.0,
     },

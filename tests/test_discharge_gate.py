@@ -1,4 +1,4 @@
-"""Tests for the discharge gate: running sell average and the passes it switches on.
+"""Tests for the discharge gate: running sell average and the stages it switches on.
 
 Pure Python, no HA required. The unit tests pin ``fold_running``; the
 scenario tests drive ``optimize_schedule`` over a two-day hourly horizon (today
@@ -218,7 +218,7 @@ def test_average_above_every_price_still_sells_only_what_it_buys_back():
 
 
 # ---------------------------------------------------------------------------
-# optimize_schedule: the profit pass (buy -> sell and sell -> buy)
+# optimize_schedule: stage 6, profit (buy -> sell and sell -> buy)
 # ---------------------------------------------------------------------------
 
 _VALLEY_THEN_PEAK = {**{h: 0.02 for h in range(2, 6)}, **{h: 0.30 for h in range(8, 11)}}
@@ -226,7 +226,7 @@ _PEAK_THEN_VALLEY = {**{h: 0.30 for h in range(8, 11)}, **{h: 0.02 for h in rang
 _PEAK_ONLY = {h: 0.30 for h in range(8, 11)}
 
 
-def test_profit_pass_buys_in_the_valley_and_sells_the_peak_under_the_bar():
+def test_profit_stage_buys_in_the_valley_and_sells_the_peak_under_the_bar():
     prices = _prices(_VALLEY_THEN_PEAK)
     got = plan(prices, avg=_BAR, soc=0.12)
     sells = _sell_by_start(got, prices)
@@ -238,7 +238,7 @@ def test_profit_pass_buys_in_the_valley_and_sells_the_peak_under_the_bar():
     assert got.gate.round_trip_gain_eur > 0.01
 
 
-def test_profit_pass_sells_the_peak_and_buys_it_back_in_the_valley():
+def test_profit_stage_sells_the_peak_and_buys_it_back_in_the_valley():
     prices = _prices(_PEAK_THEN_VALLEY)
     got = plan(prices, avg=_BAR, soc=0.90)
     charge = [s for s in got.slots if s.mode is StorageMode.GridCharge]
@@ -250,7 +250,7 @@ def test_profit_pass_sells_the_peak_and_buys_it_back_in_the_valley():
     assert got.gate.round_trip_gain_eur > 0.01
 
 
-def test_profit_pass_leaves_a_sale_it_cannot_buy_back_to_the_bar():
+def test_profit_stage_leaves_a_sale_it_cannot_buy_back_to_the_bar():
     # A morning peak under the bar and nothing cheaper afterwards: selling would
     # be liquidating stored energy, which is what the bar withholds.
     prices = _prices(_PEAK_ONLY)
@@ -259,25 +259,25 @@ def test_profit_pass_leaves_a_sale_it_cannot_buy_back_to_the_bar():
     assert got.gate.round_trip_gain_eur == 0.0
 
 
-def test_profit_pass_reports_no_gain_when_the_prices_hold_no_pair():
+def test_profit_stage_reports_no_gain_when_the_prices_hold_no_pair():
     prices = _prices({}, base1=0.20, base2=0.20)
     got = plan(prices, avg=5.0, soc=0.90)
     assert not any(s.mode in (D, StorageMode.GridCharge) for s in got.slots)
     assert got.gate.round_trip_gain_eur == 0.0
 
 
-def test_profit_pass_does_not_report_a_gain_with_the_gate_off():
+def test_profit_stage_does_not_report_a_gain_with_the_gate_off():
     prices = _prices(_PEAK_THEN_VALLEY)
     got = plan(prices, avg=_BAR, soc=0.90, enabled=False)
     assert got.gate.active is False
     assert got.gate.round_trip_gain_eur == 0.0
 
 
-def test_profit_pass_stays_under_the_unrestricted_plan():
+def test_profit_stage_stays_under_the_unrestricted_plan():
     prices = _prices(_TWO_PEAKS)
     swept = plan(prices, avg=_BAR)
     plain = plan(prices, avg=None, enabled=False)
-    # Whatever the profit pass adds, the unrestricted plan - which may also liquidate
+    # Whatever stage 6 adds, the unrestricted plan - which may also liquidate
     # stored energy - is the ceiling on the cash it can reach.
     assert swept.total_expected_profit_eur <= plain.total_expected_profit_eur + 1e-6
 
@@ -508,7 +508,7 @@ async def test_node_moves_only_the_day_when_nothing_was_sold():
 
 
 # ---------------------------------------------------------------------------
-# optimize_schedule: the passes append to one another
+# optimize_schedule: the stages append to one another
 # ---------------------------------------------------------------------------
 
 # Tomorrow's sun (8 kWh) fills a battery that starts nearly full, but its midday
@@ -520,7 +520,7 @@ _CHEAP_MIDDAY = {
 }
 
 
-def test_overfill_pass_makes_room_in_a_slot_under_the_bar():
+def test_overfill_stage_makes_room_in_a_slot_under_the_bar():
     prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
     got = plan(prices, avg=0.30, soc=0.90, solar=_sun(1.2), now=_LATE)
     sells = _sell_by_start(got, prices)
@@ -530,7 +530,7 @@ def test_overfill_pass_makes_room_in_a_slot_under_the_bar():
     assert got.gate.overfill_gain_eur > 0.01
 
 
-def test_overfill_pass_sells_nothing_the_sun_would_not_bring_back():
+def test_overfill_stage_sells_nothing_the_sun_would_not_bring_back():
     # The same prices with no sun: a sale under the bar would be liquidation.
     prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
     got = plan(prices, avg=0.30, soc=0.90, now=_LATE)
@@ -539,15 +539,15 @@ def test_overfill_pass_sells_nothing_the_sun_would_not_bring_back():
     assert got.gate.overfill_gain_eur == 0.0
 
 
-def test_overfill_pass_waits_for_the_gate():
+def test_overfill_stage_waits_for_the_gate():
     prices = _prices({23: 0.12}, _CHEAP_MIDDAY)
     got = plan(prices, avg=0.30, soc=0.90, solar=_sun(1.2), now=_LATE, enabled=False)
     assert got.gate.overfill_gain_eur == 0.0
 
 
-def test_a_later_pass_never_takes_back_an_earlier_passes_slot(monkeypatch):
-    # With the profit pass refused (and the overfill pass with it) the plan is what
-    # the precharge pass chose; allowing the pass adds pairs around those slots.
+def test_a_later_stage_never_takes_back_an_earlier_stages_slot(monkeypatch):
+    # With stage 6 refused (and stage 1 with it) the plan is what
+    # stage 2 chose; allowing stage 6 adds pairs around those slots.
     prices = _prices(_VALLEY_THEN_PEAK)
     pre = Precharge(
         average=RunningBuyAverage(0.10, TODAY), active=True, target_soc=0.6,
@@ -555,17 +555,17 @@ def test_a_later_pass_never_takes_back_an_earlier_passes_slot(monkeypatch):
     )
     grid = (D, StorageMode.GridCharge)
     with monkeypatch.context() as refused:
-        refused.setattr(schedule_module, "_PASS_MIN_GAIN_EUR", 1e9)
+        refused.setattr(schedule_module, "_STAGE_MIN_GAIN_EUR", 1e9)
         before = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
     after = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
     kept = {s.start for s in before.slots if s.mode in grid}
-    assert kept, "the precharge pass buys something to keep"
+    assert kept, "stage 2 buys something to keep"
     assert kept <= {s.start for s in after.slots if s.mode in grid}
     assert after.gate.round_trip_gain_eur > 0.01
     assert len({s.start for s in after.slots if s.mode in grid}) > len(kept)
 
 
-def test_precharge_buys_first_and_the_profit_pass_adds_the_pair_around_it():
+def test_precharge_buys_first_and_the_profit_stage_adds_the_pair_around_it():
     prices = _prices(_VALLEY_THEN_PEAK)
     pre = Precharge(
         average=RunningBuyAverage(0.10, TODAY), active=True, target_soc=0.6,
@@ -579,3 +579,62 @@ def test_precharge_buys_first_and_the_profit_pass_adds_the_pair_around_it():
     assert charge and sale
     assert all(sells[d.start] < _BAR for d in sale)
     assert got.slots[-1].expected_soc_after >= 0.60 - 0.05
+
+
+# ---------------------------------------------------------------------------
+# optimize_schedule: every grid slot names the stage that chose it
+# ---------------------------------------------------------------------------
+
+_GRID = (D, StorageMode.GridCharge)
+
+
+def test_with_every_switch_off_every_grid_slot_is_stage_6_and_the_rest_carry_none():
+    prices = _prices(_TWO_PEAKS)
+    got = plan(prices, avg=None, enabled=False)
+    grid = [s for s in got.slots if s.mode in _GRID]
+    assert grid, "the plain plan trades, or the check below proves nothing"
+    assert all(s.stage == 6 for s in grid)
+    assert all(s.stage is None for s in got.slots if s.mode not in _GRID)
+
+
+def test_the_slot_that_makes_room_for_the_sun_is_tagged_stage_1():
+    # The v0.8.0 incident geometry: the room is made at 09:00 by the overfill.
+    prices = _prices(*_NIGHT_AND_PEAKS, base1=0.10, base2=0.10)
+    got = plan(prices, avg=0.02, soc=0.90, solar=_sun(1.2), now=_LATE)
+    room = [s for s in got.slots if s.mode is D and s.start.hour == 9 and s.start.day == 16]
+    assert [s.stage for s in room] == [1]
+    assert got.gate.overfill_gain_eur > 0.01
+
+
+def test_a_sale_at_the_bar_is_tagged_stage_5_and_one_under_it_stage_6(monkeypatch):
+    prices = _prices(_TWO_PEAKS)
+    with monkeypatch.context() as refused:
+        refused.setattr(schedule_module, "_STAGE_MIN_GAIN_EUR", 1e9)
+        bar_only = plan(prices, avg=_BAR)
+    sales = [s for s in bar_only.slots if s.mode is D]
+    assert sales, "the sell bar sells the dear peak, or the check below proves nothing"
+    assert all(s.stage == 5 for s in sales)
+
+    full = plan(prices, avg=_BAR)
+    sells = _sell_by_start(full, prices)
+    under = [s for s in full.slots if s.mode is D and sells[s.start] < _BAR]
+    assert under and all(s.stage == 6 for s in under)
+
+
+def test_precharge_slots_are_tagged_stage_2_and_stay_so_when_later_stages_add_trades(monkeypatch):
+    prices = _prices(_VALLEY_THEN_PEAK)
+    pre = Precharge(
+        average=RunningBuyAverage(0.10, TODAY), active=True, target_soc=0.6,
+        peak_soc=0.12, shortfall_kwh=4.0,
+    )
+    with monkeypatch.context() as refused:
+        refused.setattr(schedule_module, "_STAGE_MIN_GAIN_EUR", 1e9)
+        alone = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
+    bought = {s.start for s in alone.slots if s.mode is StorageMode.GridCharge}
+    assert bought, "stage 2 buys something, or the check below proves nothing"
+    assert all(s.stage == 2 for s in alone.slots if s.start in bought)
+
+    full = plan(prices, avg=_BAR, soc=0.12, precharge=pre)
+    assert all(s.stage == 2 for s in full.slots if s.start in bought)
+    sales = [s for s in full.slots if s.mode is D]
+    assert sales and all(s.stage in (5, 6) for s in sales)
