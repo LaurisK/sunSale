@@ -498,17 +498,14 @@ def test_schedule_policy_clamps_load_reserve_knobs():
         max_discharge_to_grid_kw=None,
         load_reserve_enabled=True,
     )
-    for days, extra, want_days, want_extra in (
-        (1, -5.0, 3, 0.0), (99, 500.0, 6, 100.0), (4.6, 12.5, 5, 12.5),
-    ):
+    for days, want_days in ((1, 3), (99, 6), (4.6, 5)):
         primary = {}
-        SchedulePolicyStep(lambda d=days, e=extra: ScheduleKnobs(
-            **base, load_reserve_days=d, load_reserve_extra_kwh=e,
+        SchedulePolicyStep(lambda d=days: ScheduleKnobs(
+            **base, load_reserve_days=d,
         )).seed(primary, _NOW)
         pol = primary[SchedulePolicy]
         assert pol.load_reserve_days == want_days
         assert isinstance(pol.load_reserve_days, int)
-        assert pol.load_reserve_extra_kwh == want_extra
 
 
 def test_schedule_policy_passes_discharge_gate_and_converts_boost_to_a_fraction():

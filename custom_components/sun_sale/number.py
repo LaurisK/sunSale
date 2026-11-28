@@ -19,11 +19,13 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .contract.const import (
+    BUY_ORDER_HOURS_MAX,
+    BUY_ORDER_HOURS_MIN,
+    BUY_ORDER_KWH_MAX,
+    BUY_ORDER_KWH_MIN,
     DOMAIN,
     SCHEDULE_LOAD_RESERVE_DAYS_MAX,
     SCHEDULE_LOAD_RESERVE_DAYS_MIN,
-    SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX,
-    SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MIN,
     SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX,
     SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MIN,
     SCHEDULE_MODE_CHANGE_PENALTY_MAX,
@@ -64,7 +66,8 @@ async def async_setup_entry(
         TerminalValueDiscountNumber(coordinator, entry),
         MaxDischargeToGridKwNumber(coordinator, entry),
         LoadReserveDaysNumber(coordinator, entry),
-        LoadReserveExtraKwhNumber(coordinator, entry),
+        BuyOrderEnergyNumber(coordinator, entry),
+        BuyOrderHoursNumber(coordinator, entry),
         OverfillBoostNumber(coordinator, entry),
         PrechargeDaysNumber(coordinator, entry),
         PrechargeTargetSocNumber(coordinator, entry),
@@ -190,17 +193,78 @@ class LoadReserveDaysNumber(_SunSalePolicyNumber):
     _knob = "load_reserve_days"
 
 
-class LoadReserveExtraKwhNumber(_SunSalePolicyNumber):
-    """Extra kWh the load reserve holds on top of the house load (e.g. EV charge)."""
+class BuyOrderEnergyNumber(CoordinatorEntity, NumberEntity):
+    """The buy order: energy still to buy (kWh); setting it places an order, 0 cancels.
 
-    _attr_name = "sunSale Load Reserve Extra"
-    _attr_icon = "mdi:car-electric"
+    Not a knob: it reads the order the coordinator owns and restores nothing. The
+    order is a persisted record, and the number counts down as the battery really
+    charges from the grid.
+    """
+
+    _attr_name = "sunSale Buy Order Energy"
+    _attr_icon = "mdi:cart-arrow-down"
     _attr_native_unit_of_measurement = "kWh"
-    _attr_native_min_value = SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MIN
-    _attr_native_max_value = SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX
+    _attr_native_min_value = BUY_ORDER_KWH_MIN
+    _attr_native_max_value = BUY_ORDER_KWH_MAX
     _attr_native_step = 0.5
-    _unique_suffix = "load_reserve_extra_kwh"
-    _knob = "load_reserve_extra_kwh"
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
+        """Pin entity to config entry.
+
+        Args:
+            coordinator: sunSale data coordinator.
+            entry: Config entry this entity belongs to.
+        """
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_buy_order_kwh"
+        self._entry = entry
+
+    @property
+    def device_info(self) -> dict:
+        """Group under the sunSale device row."""
+        return {
+            "identifiers": {(DOMAIN, self._entry.entry_id)},
+            "name": "sunSale",
+            "manufacturer": "sunSale",
+        }
+
+    @property
+    def native_value(self) -> float:
+        """Return the kWh of the order still to buy (0 with no order)."""
+        order = self.coordinator.buy_order
+        return float(order.remaining_kwh) if order is not None else 0.0
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Place an order of ``value`` kWh due in the order's hours (0 cancels).
+
+        Args:
+            value: kWh to buy, requested by the user.
+        """
+        await self.coordinator.place_buy_order(float(value))
+        self.async_write_ha_state()
+
+
+class BuyOrderHoursNumber(_SunSalePolicyNumber):
+    """Hours until the buy order's deadline; changing it re-anchors an open order to now."""
+
+    _attr_name = "sunSale Buy Order Hours"
+    _attr_icon = "mdi:timer-outline"
+    _attr_native_unit_of_measurement = "h"
+    _attr_native_min_value = BUY_ORDER_HOURS_MIN
+    _attr_native_max_value = BUY_ORDER_HOURS_MAX
+    _attr_native_step = 1
+    _unique_suffix = "buy_order_hours"
+    _knob = "buy_order_hours"
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Set the hours and move an open order's deadline to now + ``value`` hours.
+
+        Args:
+            value: Hours requested by the user.
+        """
+        await self.coordinator.set_buy_order_hours(float(value))
+        self.async_write_ha_state()
 
 
 class OverfillBoostNumber(_SunSalePolicyNumber):

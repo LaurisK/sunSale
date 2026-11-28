@@ -159,14 +159,6 @@ def test_reserve_without_a_house_load_split_saves_the_round_trip_efficiency():
     assert reserve.house_kwh / reserve.storage_kwh == pytest.approx(0.9)
 
 
-def test_extra_kwh_counts_in_the_house_kwh_as_ac_energy():
-    """An EV charge reserved on top: 9 AC kWh are 9 grid kWh and 10 storage kWh."""
-    base = _reserve_of(_profile(0.30, 0.18))
-    with_ev = _reserve_of(_profile(0.30, 0.18), extra_kwh=9.0)
-    assert with_ev.house_kwh - base.house_kwh == pytest.approx(9.0)
-    assert with_ev.storage_kwh - base.storage_kwh == pytest.approx(10.0)
-
-
 def test_reserve_leaves_out_the_hours_the_sun_covers():
     """A sunny hour that covers the house load adds neither storage nor grid kWh."""
     dark = _reserve_of(_profile(0.30, 0.18))

@@ -34,6 +34,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from ..contract.const import (
+    BUY_ORDER_HOURS_MAX,
+    BUY_ORDER_HOURS_MIN,
+    BUY_ORDER_KWH_MAX,
+    BUY_ORDER_KWH_MIN,
     CAPACITY_OBS_COUNTER_RESET_EPS_KWH,
     CAPACITY_OBS_EMIT_SOC_DELTA,
     CAPACITY_OBS_MAX_WINDOW_S,
@@ -73,6 +77,7 @@ from ..contract.const import (
     SCHEDULE_SLOT_MINUTES,
     STORAGE_KEY_BAKED_OBSERVED,
     STORAGE_KEY_BUY_AVERAGE,
+    STORAGE_KEY_BUY_ORDER,
     STORAGE_KEY_CAPACITY,
     STORAGE_KEY_CONSUMPTION_DAILY,
     STORAGE_KEY_COUNTER_SNAPSHOT,
@@ -95,6 +100,7 @@ from ..contract.models import (
     BatteryRuntimeEstimate,
     BatteryState,
     BatteryStatus,
+    BuyOrder,
     CalculationResult,
     CapacityObservation,
     ConsumptionDailyBuckets,
@@ -228,6 +234,7 @@ from ..pipeline.nodes import (
 from ..pipeline.price_level import config_from_entry as price_level_config_from_entry
 from . import price_backfill
 from .cycle_steps import (
+    BuyOrderStep,
     CapacityStep,
     ConsumptionDailyStep,
     CycleStep,
@@ -323,6 +330,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._baked_observed_store: PersistentStore[BakedObservedHistory] | None = None
         self._sell_average_store: PersistentStore[RunningSellAverage] | None = None
         self._buy_average_store: PersistentStore[RunningBuyAverage] | None = None
+        self._buy_order_store: PersistentStore[BuyOrder] | None = None
         # Ordered pre-DAG primary-assembly steps — built at the end of
         # async_setup once all stores exist. See orchestration/cycle_steps.py.
         self._cycle_steps: tuple[CycleStep, ...] = ()
@@ -1217,6 +1225,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._baked_observed_store = self._stores[STORAGE_KEY_BAKED_OBSERVED]
         self._sell_average_store = self._stores[STORAGE_KEY_SELL_AVERAGE]
         self._buy_average_store = self._stores[STORAGE_KEY_BUY_AVERAGE]
+        self._buy_order_store = self._stores[STORAGE_KEY_BUY_ORDER]
 
         await self._async_backfill_price_history()
 
@@ -1257,6 +1266,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             SampleHistoryStep(self._history_stores, self._guarded),
             DerivedSampleStep(self._history_stores),
             RecorderResampleStep(self.hass, self._resampler, self._sun_sale_config),
+            BuyOrderStep(self._buy_order_store),
             PreRolloverSnapshotStep(self._counter_snapshot_store, self._sun_sale_config),
             WeatherStep(
                 self.hass,
@@ -1301,6 +1311,50 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._subscribe_export_guard()
         self._subscribe_grid_status()
         self._start_aligned_tick()
+
+    @property
+    def buy_order(self) -> BuyOrder | None:
+        """Return the stakeholder's buy order, or ``None`` before the first one is placed."""
+        return self._buy_order_store.value if self._buy_order_store is not None else None
+
+    async def place_buy_order(self, kwh: float, now: datetime | None = None) -> None:
+        """Place a buy order of ``kwh`` due in the knob's hours, replacing any earlier one.
+
+        Writer on the event loop for the energy number; :class:`BuyOrderStep` is
+        the only other writer. The plan follows at the next cycle.
+
+        Args:
+            kwh: Energy to buy, in kWh; clamped into the number's range. 0 cancels.
+            now: Placing time; the current time when omitted.
+        """
+        assert self._buy_order_store is not None
+        placed_at = now if now is not None else datetime.now(UTC)
+        energy = min(max(float(kwh), BUY_ORDER_KWH_MIN), BUY_ORDER_KWH_MAX)
+        if not energy > 0.0:
+            await self._buy_order_store.save(BuyOrder(0.0, placed_at, placed_at, 0.0, placed_at))
+            return
+        deadline = placed_at + timedelta(hours=self._buy_order_hours())
+        await self._buy_order_store.save(BuyOrder(energy, placed_at, deadline, energy, placed_at))
+
+    async def set_buy_order_hours(self, hours: float, now: datetime | None = None) -> None:
+        """Set the hours a new order is due in, and re-anchor an open order's deadline to now + hours.
+
+        Args:
+            hours: Hours until the deadline; clamped into the number's range.
+            now: Time to anchor the open order's deadline to; the current time when omitted.
+        """
+        self.knobs.buy_order_hours = float(hours)
+        order = self.buy_order
+        if order is None or not order.remaining_kwh > 0.0 or self._buy_order_store is None:
+            return
+        anchor = now if now is not None else datetime.now(UTC)
+        await self._buy_order_store.save(
+            replace(order, deadline=anchor + timedelta(hours=self._buy_order_hours())),
+        )
+
+    def _buy_order_hours(self) -> float:
+        """Return the knob's hours clamped into the supported range."""
+        return min(max(float(self.knobs.buy_order_hours), BUY_ORDER_HOURS_MIN), BUY_ORDER_HOURS_MAX)
 
     def read_schedule_knobs(self) -> ScheduleKnobs:
         """Snapshot the user-set schedule knobs for one cycle's policy build.
@@ -2051,6 +2105,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             "grid_export_power_history": primary.get(GridExportPowerHistory),
             "pv_power_history": primary.get(PvPowerHistory),
             "derived_power_history": primary.get(DerivedPowerHistory),
+            "buy_order": primary.get(BuyOrder),
             "inverter_mode_history": primary.get(InverterModeHistory),
             "inverter_mode_reading": primary.get(InverterModeReading),
             "baked_observed_history": primary.get(BakedObservedHistory),

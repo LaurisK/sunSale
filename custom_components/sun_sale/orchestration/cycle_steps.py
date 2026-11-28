@@ -28,12 +28,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..contract.const import (
     COUNTER_SNAPSHOT_HISTORY_RETENTION_DAYS,
+    DEFAULT_BUY_ORDER_HOURS,
     DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID,
     DEFAULT_SCHEDULE_ALLOW_FEED_IN,
     DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
@@ -41,7 +42,6 @@ from ..contract.const import (
     DEFAULT_SCHEDULE_FEED_IN_FLOOR,
     DEFAULT_SCHEDULE_LOAD_RESERVE,
     DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
-    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
     DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW,
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
@@ -54,8 +54,6 @@ from ..contract.const import (
     DEFAULT_SCHEDULE_USE_STANDBY,
     SCHEDULE_LOAD_RESERVE_DAYS_MAX,
     SCHEDULE_LOAD_RESERVE_DAYS_MIN,
-    SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX,
-    SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MIN,
     SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX,
     SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MIN,
     SCHEDULE_MODE_CHANGE_PENALTY_MAX,
@@ -80,6 +78,7 @@ from ..contract.models import (
     BackupPowerReading,
     BakedObservedHistory,
     BatteryReading,
+    BuyOrder,
     CapacityObservation,
     ConsumptionDailyBuckets,
     CounterSnapshotHistory,
@@ -106,6 +105,7 @@ from ..contract.models import (
     YesterdayPrices,
 )
 from ..inbound.consumption_daily import try_finalise_yesterday_consumption
+from ..inbound.observer.battery_trade import bought_kwh_between
 from ..inbound.observer.derived import build_derived_power_sample
 from ..inbound.observer.generation import GENERATION_SIDE_ID
 from ..inbound.observer.grid import GRID_EXPORT_SIDE_ID, GRID_IMPORT_SIDE_ID
@@ -178,7 +178,7 @@ class ScheduleKnobs:
     max_discharge_to_grid_kw: float | None = DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW
     load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
     load_reserve_days: float = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS
-    load_reserve_extra_kwh: float = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH
+    buy_order_hours: float = DEFAULT_BUY_ORDER_HOURS
     discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
     overfill_boost_pct: float = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
     feed_in_floor_enabled: bool = DEFAULT_SCHEDULE_FEED_IN_FLOOR
@@ -391,6 +391,63 @@ class RecorderResampleStep(CycleStep):
             primary[history_type] = history_type(
                 samples=merge_by_timestamp(existing, extra),
             )
+
+
+class BuyOrderStep(CycleStep):
+    """Count the buy order down by the energy the battery really charged from the grid.
+
+    Runs after :class:`RecorderResampleStep`, so the derived-power history holds
+    every sample the inverter published. ``seed`` is the one place the remainder
+    is decremented (pure: stored order + history + ``now``) and injects the
+    order as a primary; ``persist`` saves it when it changed. The user's writes
+    go through the coordinator; the store holds the one record both write.
+    """
+
+    label = "buy order"
+
+    def __init__(self, store: PersistentStore) -> None:
+        """Bind the buy-order store."""
+        self._store = store
+
+    def seed(self, primary: dict, now: datetime) -> None:
+        """Inject the stored order counted down to ``now`` (``None`` when none is placed)."""
+        order: BuyOrder | None = self._store.value if self._store else None
+        if order is not None:
+            order = _counted_down(order, primary.get(DerivedPowerHistory), now)
+        primary[BuyOrder] = order
+
+    async def persist(self, primary: dict, now: datetime) -> None:
+        """Save the counted-down order when it differs from the stored one."""
+        order: BuyOrder | None = primary.get(BuyOrder)
+        if order is not None and self._store is not None and order != self._store.value:
+            await self._store.save(order)
+
+
+def _counted_down(
+    order: BuyOrder, history: DerivedPowerHistory | None, now: datetime,
+) -> BuyOrder:
+    """Return ``order`` with the grid→battery energy since it was last counted taken off.
+
+    Args:
+        order: The stored order.
+        history: Derived-power samples including this cycle's; ``None`` counts nothing.
+        now: Cycle time; the new ``counted_until``.
+
+    Returns:
+        The order with ``remaining_kwh`` reduced by the energy bought in
+        ``[counted_until, now)`` and at 0 from the deadline on; unchanged once
+        spent or when ``now`` is not past ``counted_until``.
+    """
+    if not order.remaining_kwh > 0.0 or now <= order.counted_until:
+        return order
+    if now >= order.deadline:
+        return replace(order, remaining_kwh=0.0, counted_until=now)
+    bought = (
+        bought_kwh_between(history, order.counted_until, now) if history is not None else 0.0
+    )
+    return replace(
+        order, remaining_kwh=max(0.0, order.remaining_kwh - bought), counted_until=now,
+    )
 
 
 class PreRolloverSnapshotStep(CycleStep):
@@ -676,11 +733,6 @@ class SchedulePolicyStep(CycleStep):
                 SCHEDULE_LOAD_RESERVE_DAYS_MIN,
                 SCHEDULE_LOAD_RESERVE_DAYS_MAX,
             ))),
-            load_reserve_extra_kwh=_clamp(
-                k.load_reserve_extra_kwh,
-                SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MIN,
-                SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX,
-            ),
             discharge_gate_enabled=k.discharge_gate_enabled,
             overfill_boost=_clamp(
                 k.overfill_boost_pct,

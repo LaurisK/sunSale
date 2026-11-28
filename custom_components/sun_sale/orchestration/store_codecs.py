@@ -19,6 +19,7 @@ and every payload shape here are byte-identical to the codecs they replaced.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -27,6 +28,7 @@ from typing import Any
 from ..contract.const import (
     STORAGE_KEY_BAKED_OBSERVED,
     STORAGE_KEY_BUY_AVERAGE,
+    STORAGE_KEY_BUY_ORDER,
     STORAGE_KEY_CONSUMPTION_DAILY,
     STORAGE_KEY_COUNTER_SNAPSHOT,
     STORAGE_KEY_MODE_HISTORY,
@@ -39,6 +41,7 @@ from ..contract.const import (
 from ..contract.models import (
     BakedDayRecord,
     BakedObservedHistory,
+    BuyOrder,
     ConsumptionDailyBuckets,
     ConsumptionDayRecord,
     CounterSnapshotHistory,
@@ -641,6 +644,46 @@ def _deserialize_buy_average(d: dict) -> RunningBuyAverage | None:
     return _average_from_dict(d, RunningBuyAverage)
 
 
+def _serialize_buy_order(order: BuyOrder) -> dict:
+    """Serialise the buy order with its instants as ISO strings."""
+    return {
+        "placed_kwh": order.placed_kwh,
+        "placed_at": order.placed_at.isoformat(),
+        "deadline": order.deadline.isoformat(),
+        "remaining_kwh": order.remaining_kwh,
+        "counted_until": order.counted_until.isoformat(),
+    }
+
+
+def _deserialize_buy_order(d: dict) -> BuyOrder | None:
+    """Rebuild the buy order from its stored dict.
+
+    Args:
+        d: Dict from HA's Store.async_load().
+
+    Returns:
+        The restored order, or ``None`` when the payload is unusable (no order
+        is then placed, which is the safe reading: nothing is bought).
+    """
+    try:
+        order = BuyOrder(
+            placed_kwh=float(d["placed_kwh"]),
+            placed_at=datetime.fromisoformat(d["placed_at"]),
+            deadline=datetime.fromisoformat(d["deadline"]),
+            remaining_kwh=float(d["remaining_kwh"]),
+            counted_until=datetime.fromisoformat(d["counted_until"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    instants = (order.placed_at, order.deadline, order.counted_until)
+    if any(t.tzinfo is None for t in instants):
+        return None
+    energies = (order.placed_kwh, order.remaining_kwh)
+    if not all(math.isfinite(kwh) and kwh >= 0.0 for kwh in energies):
+        return None
+    return order
+
+
 def _average_from_dict(d: dict, cls: type) -> Any:
     """Build a ``{value, day}`` running average of type ``cls``, or ``None`` if unusable."""
     try:
@@ -735,5 +778,10 @@ SINGLETON_STORE_SPECS: tuple[SingletonStoreSpec, ...] = (
         storage_key=STORAGE_KEY_BUY_AVERAGE,
         serialize=_serialize_buy_average,
         deserialize=_deserialize_buy_average,
+    ),
+    SingletonStoreSpec(
+        storage_key=STORAGE_KEY_BUY_ORDER,
+        serialize=_serialize_buy_order,
+        deserialize=_deserialize_buy_order,
     ),
 )

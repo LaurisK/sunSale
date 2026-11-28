@@ -16,11 +16,16 @@ from .snapshot import Snapshot
 _SPILLOVER_TOL_KWH = 1e-3
 
 # The modes in which the battery trades with the grid, and the planner stages
-# that may choose them (1 overfill, 2 stock-up, 3 house reserve, 5 sell bar,
-# 6 profit; 4 is reserved, not built).
+# that may choose them (1 overfill, 2 stock-up, 3 house reserve, 4 buy order,
+# 5 sell bar, 6 profit).
 _GRID_MODE_VALUES = frozenset({"grid_charge", "discharge"})
-_BUILT_STAGES = frozenset({1, 2, 3, 5, 6})
+_STAGES = frozenset({1, 2, 3, 4, 5, 6})
 _HOUSE_RESERVE_STAGE = 3
+_BUY_ORDER_STAGE = 4
+
+# Mirrors ``inbound.observer.battery_trade.BOUGHT_CARRY_LIMIT``: the longest a
+# derived-power sample is held across a gap into a counting window.
+_BOUGHT_CARRY_LIMIT = timedelta(minutes=15)
 
 
 def _utc(iso: str) -> datetime | None:
@@ -49,6 +54,7 @@ class ScheduleCheckResult:
     precharge: PrechargeCheck | None = None
     feed_in_floor: FeedInFloorCheck | None = None
     house_reserve: HouseReserveCheck | None = None
+    buy_order: BuyOrderCheck | None = None
 
 
 # Tolerances for the terminal recompute. Prices reach the debug view rounded to
@@ -127,6 +133,22 @@ class HouseReserveCheck:
 
 
 @dataclass
+class BuyOrderCheck:
+    """Declared stage-4 (buy order) figures vs the order, the prices and the power history."""
+
+    active: bool = False
+    declared_remaining_kwh: float = 0.0
+    computed_remaining_kwh: float | None = None
+    planned_kwh: float = 0.0
+    price_eur_kwh: float = 0.0
+    stage_4_slots: int = 0
+    stage_4_kwh: float = 0.0
+    problems: list[str] = field(default_factory=list)
+    skip_reason: str = ""
+    ok: bool = True
+
+
+@dataclass
 class FeedInFloorCheck:
     """Declared feed-in-floor state vs the prices and plan it implies."""
 
@@ -143,8 +165,7 @@ class FeedInFloorCheck:
 def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
     """Validate schedule slot ordering and summed profit matches the declared total.
 
-    Every GridCharge / Discharge slot must name the stage that chose it (1, 2, 3,
-    5 or 6; 4 is reserved, not built).
+    Every GridCharge / Discharge slot must name the stage that chose it (1 to 6).
 
     Args:
         snap: Coordinator snapshot containing outputs.schedule.
@@ -213,7 +234,7 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
                 result.mismatches.append(f"spillover {start_str}")
                 result.overall_ok = False
 
-        if s.get("mode") in _GRID_MODE_VALUES and s.get("stage") not in _BUILT_STAGES:
+        if s.get("mode") in _GRID_MODE_VALUES and s.get("stage") not in _STAGES:
             ok = False
             result.mismatches.append(f"stage {start_str}")
             result.overall_ok = False
@@ -272,6 +293,13 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
         )
         if not result.house_reserve.ok:
             result.mismatches.append("house_reserve")
+            result.overall_ok = False
+
+    buy_order = schedule.get("buy_order")
+    if buy_order is not None or any(row.get("stage") == _BUY_ORDER_STAGE for row in slots):
+        result.buy_order = _check_buy_order(snap, buy_order or {}, slots)
+        if not result.buy_order.ok:
+            result.mismatches.append("buy_order")
             result.overall_ok = False
 
     floor = schedule.get("feed_in_floor")
@@ -546,8 +574,7 @@ def _check_terminal(
     what the reserve saves the house instead (``_house_reserve_value``,
     stage 3 on); the reserve size is the next
     ``load_reserve_days`` days' house load not covered by same-hour forecast
-    solar, at the storage the battery spends per kWh of it, plus the extra kWh
-    divided by efficiency.
+    solar, at the storage the battery spends per kWh of it.
 
     Args:
         snap: Coordinator snapshot.
@@ -597,7 +624,6 @@ def _check_terminal(
         reserve = _recompute_reserve(
             snap, slots, eff,
             days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
-            extra_kwh=policy.get("load_reserve_extra_kwh") or 0.0,
         )
         if reserve is None:
             tc.skip_reason = "reserve size not recomputable (forecast/baseload missing)"
@@ -697,7 +723,6 @@ def _check_house_reserve(
         _recompute_reserve(
             snap, slots, eff,
             days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
-            extra_kwh=policy.get("load_reserve_extra_kwh") or 0.0,
         ) if eff is not None else None
     )
     if reserve is None or eff is None or not rows:
@@ -742,8 +767,133 @@ def _check_house_reserve(
     return hc
 
 
+def _slot_kwh(row: dict) -> float:
+    """Return the storage kWh a schedule slot row moves (its power over its duration)."""
+    start, end = _utc(row.get("start", "")), _utc(row.get("end", ""))
+    if start is None or end is None:
+        return 0.0
+    return (row.get("power_kw") or 0.0) * (end - start).total_seconds() / 3600.0
+
+
+def _bought_kwh(samples: list[dict], start: datetime, end: datetime) -> float | None:
+    """Recompute the kWh the battery charged from the grid in ``[start, end)``.
+
+    Mirrors ``battery_trade.bought_kwh_between`` on the debug view's
+    derived-power samples: ``max(0, min(battery, grid))`` held from each sample
+    to the next, the last one to ``end``.
+
+    Args:
+        samples: ``inputs.derived_power_history.samples`` rows.
+        start: Window start (UTC); the history must reach back to it.
+        end: Window end (UTC).
+
+    Returns:
+        The energy, or ``None`` when the history does not cover ``start`` or holds
+        a silence longer than the carry limit inside the window.
+    """
+    points = sorted(
+        (t, max(0.0, min(s["battery_kw_signed"], s["grid_net_kw_signed"])))
+        for s in samples if (t := _utc(s.get("timestamp", ""))) is not None
+    )
+    if not points or points[0][0] > start:
+        return None
+    inside = [(t, kw) for t, kw in points if t < end]
+    before = [(t, kw) for t, kw in inside if t <= start]
+    held = ([(start, before[-1][1])] if before else []) + [(t, kw) for t, kw in inside if t > start]
+    stops = [t for t, _ in held[1:]] + [end]
+    if any(stop - t > _BOUGHT_CARRY_LIMIT for (t, _), stop in zip(held, stops, strict=True)):
+        return None
+    return sum(kw * (stop - t).total_seconds() / 3600.0 for (t, kw), stop in zip(held, stops, strict=True))
+
+
+def _check_buy_order(snap: Snapshot, buy_order: dict, slots: list[dict]) -> BuyOrderCheck:
+    """Cross-check stage 4 against the order, the prices and the derived-power history.
+
+    Holds the plan to what the stage promises: every slot it chose is a
+    GridCharge ending inside the order's window, together they charge no more
+    than the remaining kWh plus one lump (the largest slot), the stage's price is
+    at least the dearest buy in the window, and it chose nothing unless active.
+    Recomputes ``remaining_kwh`` as ``placed_kwh`` less the energy bought from
+    ``placed_at`` to ``counted_until`` when the history covers ``placed_at``.
+
+    Args:
+        snap: Coordinator snapshot.
+        buy_order: ``outputs.schedule.buy_order`` block (empty when absent).
+        slots: ``outputs.schedule.slots`` rows.
+
+    Returns:
+        BuyOrderCheck with the declared and recomputed figures and any broken invariant.
+    """
+    bc = BuyOrderCheck(
+        active=bool(buy_order.get("active")),
+        declared_remaining_kwh=buy_order.get("remaining_kwh") or 0.0,
+        planned_kwh=buy_order.get("planned_kwh") or 0.0,
+        price_eur_kwh=buy_order.get("price_eur_kwh") or 0.0,
+    )
+    stage_rows = [r for r in slots if r.get("stage") == _BUY_ORDER_STAGE]
+    bc.stage_4_slots = len(stage_rows)
+    bc.stage_4_kwh = sum(_slot_kwh(r) for r in stage_rows)
+    if not buy_order:
+        bc.problems.append(f"{bc.stage_4_slots} stage-4 slot(s) with no buy order reported")
+        bc.ok = False
+        return bc
+    if stage_rows and not bc.active:
+        bc.problems.append(f"{bc.stage_4_slots} stage-4 slot(s) while the stage is inactive")
+    if any(r.get("mode") != "grid_charge" for r in stage_rows):
+        bc.problems.append("a stage-4 slot is not a GridCharge")
+
+    deadline = _utc(buy_order.get("deadline") or "")
+    pricing = snap.pipeline.get("pricing") or {}
+    resolution = timedelta(seconds=pricing.get("resolution_s") or 0)
+    window_rows = [
+        r for r in pricing.get("slots") or []
+        if deadline is not None and (start := _utc(r.get("start", ""))) is not None
+        and start + resolution <= deadline and r.get("buy") is not None
+        and (r.get("priced") or r.get("forecast"))
+    ]
+    outside = [r for r in stage_rows if deadline is not None and (
+        (end := _utc(r.get("end", ""))) is None or end > deadline
+    )]
+    if outside:
+        bc.problems.append(f"{len(outside)} stage-4 slot(s) end after the deadline")
+
+    lump_kwh = max((_slot_kwh(r) for r in stage_rows), default=0.0)
+    if bc.stage_4_kwh > bc.declared_remaining_kwh + lump_kwh + _KWH_TOL:
+        bc.problems.append(
+            f"stage-4 slots charge {bc.stage_4_kwh:.3f} kWh, over the remaining "
+            f"{bc.declared_remaining_kwh:.3f} kWh plus one slot",
+        )
+    if bc.active and window_rows and bc.price_eur_kwh < max(r["buy"] for r in window_rows) - _EUR_TOL:
+        bc.problems.append(
+            f"price {bc.price_eur_kwh:.4f} is under the dearest window buy "
+            f"{max(r['buy'] for r in window_rows):.4f}",
+        )
+
+    order = snap.inputs.get("buy_order")
+    history = snap.inputs.get("derived_power_history")
+    placed_at = _utc((order or {}).get("placed_at") or "")
+    counted_until = _utc((order or {}).get("counted_until") or "")
+    if order is None or history is None or placed_at is None or counted_until is None:
+        bc.skip_reason = "remaining kWh not recomputable (order or power history missing)"
+    elif (order.get("remaining_kwh") or 0.0) <= 0.0:
+        bc.skip_reason = "order is spent or cancelled"
+    else:
+        bought = _bought_kwh(history.get("samples") or [], placed_at, counted_until)
+        if bought is None:
+            bc.skip_reason = "power history does not cover the order or has a gap"
+        else:
+            bc.computed_remaining_kwh = max(0.0, (order.get("placed_kwh") or 0.0) - bought)
+            if abs(bc.computed_remaining_kwh - (order.get("remaining_kwh") or 0.0)) > _KWH_TOL:
+                bc.problems.append(
+                    f"remaining {order.get('remaining_kwh'):.3f} kWh, recomputed "
+                    f"{bc.computed_remaining_kwh:.3f} kWh",
+                )
+    bc.ok = not bc.problems
+    return bc
+
+
 def _recompute_reserve(
-    snap: Snapshot, slots: list[dict], eff: float, *, days: int, extra_kwh: float,
+    snap: Snapshot, slots: list[dict], eff: float, *, days: int,
 ) -> tuple[float, float] | None:
     """Recompute the load reserve from the snapshot's forecast and base load.
 
@@ -752,7 +902,6 @@ def _recompute_reserve(
         slots: Schedule slot rows; the last one's end is the horizon end.
         eff: Round-trip efficiency.
         days: Days after the horizon end covered (policy knob).
-        extra_kwh: Extra AC kWh reserved on top of the house load.
 
     Returns:
         The storage kWh and the grid kWh the house would buy for the same hours,
@@ -800,10 +949,7 @@ def _recompute_reserve(
         load_kw, cover = load_by_hour.get(local.hour, (0.0, eff))
         shortfall_storage += max(0.0, load_kw - solar) / cover
         shortfall_house += max(0.0, load_kw - solar)
-    return (
-        shortfall_storage + max(0.0, extra_kwh) / eff,
-        shortfall_house + max(0.0, extra_kwh),
-    )
+    return shortfall_storage, shortfall_house
 
 
 class ScheduleSlotsTable(Static):
@@ -997,6 +1143,20 @@ class ScheduleCheckWidget(Static):
                     f"  feed-in floor: [{f_style}]{f_state}[/{f_style}]"
                     + (f"  ({'; '.join(fif.problems)})" if fif.problems else "")
                     + (f"  ({fif.skip_reason})" if fif.skip_reason else ""),
+                    markup=True,
+                )
+            boc = sc.buy_order
+            if boc is not None:
+                b_style = "green" if boc.ok else "red"
+                b_state = (
+                    f"{boc.declared_remaining_kwh:.2f} kWh to buy, {boc.stage_4_kwh:.2f} kWh "
+                    f"planned @ {boc.price_eur_kwh:.4f}€"
+                    if boc.active else "inactive"
+                )
+                yield Static(
+                    f"  buy order: [{b_style}]{b_state}[/{b_style}]"
+                    + (f"  ({'; '.join(boc.problems)})" if boc.problems else "")
+                    + (f"  ({boc.skip_reason})" if boc.skip_reason else ""),
                     markup=True,
                 )
             pre = sc.precharge

@@ -17,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from .contract.const import (
     CONF_PANEL_TITLE,
     DOMAIN,
+    RETIRED_NUMBER_KEYS,
     RETIRED_SENSOR_KEYS,
     RETIRED_STORAGE_KEYS,
     STORAGE_KEY_CAPACITY,
@@ -177,7 +178,7 @@ async def _async_setup_started_coordinator(
             raise ConfigEntryNotReady from exc
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    _async_remove_retired_sensors(hass, entry)
+    _async_remove_retired_entities(hass, entry)
 
     if not hass.data.get(_DEBUG_VIEW_KEY):
         hass.http.register_view(SunSaleDebugView())
@@ -242,20 +243,21 @@ async def _async_setup_started_coordinator(
     return True
 
 
-def _async_remove_retired_sensors(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove the entity-registry entries of sensors no platform creates any more.
+def _async_remove_retired_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the entity-registry entries of sensors and numbers no platform creates any more.
 
     Without this they stay behind as unavailable until the user deletes them.
 
     Args:
         hass: Home Assistant instance.
-        entry: Config entry whose unique ids scope the retired sensors.
+        entry: Config entry whose unique ids scope the retired entities.
     """
     registry = er.async_get(hass)
-    for key in RETIRED_SENSOR_KEYS:
-        entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{key}")
-        if entity_id is not None:
-            registry.async_remove(entity_id)
+    for platform, keys in (("sensor", RETIRED_SENSOR_KEYS), ("number", RETIRED_NUMBER_KEYS)):
+        for key in keys:
+            entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.entry_id}_{key}")
+            if entity_id is not None:
+                registry.async_remove(entity_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

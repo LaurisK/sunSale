@@ -30,10 +30,14 @@ from ...contract.models import (
     PriceSeries,
     SlotKwh,
 )
-from .engine import ObservedSeriesEngine, Side
+from .engine import ObservedSeriesEngine, Side, held_mean_over_window
 
 BOUGHT_SIDE_ID = "battery_bought"
 SOLD_SIDE_ID = "battery_sold"
+
+# Longest a sample may be held across a gap into a counting window: one cycle
+# plus the time a cycle may be late. A longer silence is not counted as bought.
+BOUGHT_CARRY_LIMIT = timedelta(minutes=15)
 
 # A slot counts as traded only above this energy (0.2 kW averaged over a
 # 15-minute slot), so sensor noise around zero never contributes a price.
@@ -62,6 +66,32 @@ def bought_kw(s: DerivedPowerSample) -> float:
 def sold_kw(s: DerivedPowerSample) -> float:
     """Return the kW the battery discharged to the grid in one sample (≥ 0)."""
     return max(0.0, min(-s.battery_kw_signed, -s.grid_net_kw_signed))
+
+
+def bought_kwh_between(history: DerivedPowerHistory, start: datetime, end: datetime) -> float:
+    """Return the kWh the battery charged from the grid in ``[start, end)``.
+
+    Each sample holds its ``bought_kw`` until the next one, the newest sample
+    before ``start`` holding into the window for at most ``BOUGHT_CARRY_LIMIT``,
+    and the last sample in the window holding to ``end``. Consecutive windows
+    that share a boundary therefore count each span once.
+
+    Args:
+        history: Persisted cross-stream power samples, sorted by timestamp.
+        start: Inclusive window start (UTC).
+        end: Exclusive window end (UTC).
+
+    Returns:
+        The energy in kWh, 0 when no sample lies in the window.
+    """
+    samples = history.samples
+    held = held_mean_over_window(
+        samples, [s.timestamp for s in samples], bought_kw,
+        window_start=start, window_end=end, carry_limit=BOUGHT_CARRY_LIMIT,
+    )
+    if held is None:
+        return 0.0
+    return held.mean_kw * held.covered_s / 3600.0
 
 
 def _weighted_mean(slots: list[SlotKwh], prices: list[float]) -> float | None:

@@ -275,6 +275,10 @@ RETIRED_STORAGE_KEYS = (
 # linger as unavailable.
 RETIRED_SENSOR_KEYS = ("forecast_pipeline", "calculation_pipeline")
 
+# Number unique-id suffixes of the same kind: "Load Reserve Extra" (kWh) was
+# replaced by the buy order's numbers.
+RETIRED_NUMBER_KEYS = ("load_reserve_extra_kwh",)
+
 # Debounce window (seconds) for PersistentStore writes. A single coordinator
 # tick fans out ~10–14 logical saves (the rolling sample histories plus the
 # monthly-bill / price-history stores), and off-cycle
@@ -317,6 +321,8 @@ STORAGE_KEY_COUNTER_SNAPSHOT = f"{DOMAIN}_counter_snapshot"
 # stored under the old meaning is never blended into the new one.
 STORAGE_KEY_SELL_AVERAGE = f"{DOMAIN}_realized_sell_average"
 STORAGE_KEY_BUY_AVERAGE = f"{DOMAIN}_realized_buy_average"
+# The stakeholder's buy order (stage 4): one record, owned by the coordinator.
+STORAGE_KEY_BUY_ORDER = f"{DOMAIN}_buy_order"
 
 # Bake-in source-kind discriminator values stored in BakedDayRecord.source_kind.
 SOURCE_KIND_DEDICATED_SENSOR = "dedicated_sensor"
@@ -488,13 +494,13 @@ DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID = True
 # Load reserve: value end-of-horizon charge the house will need over the next
 # days at buy price. Dispatch-affecting, hence off by default.
 DEFAULT_SCHEDULE_LOAD_RESERVE = False
-# Days after the horizon end the load reserve covers, and extra AC kWh held on
-# top of the house load (e.g. an EV charge the baseload profile does not see).
-# Three matched the 2026-09-28 backtest (a winter reserve of 3 days at buy price
-# gained €10-27 per winter at ≤ €3 summer cost): long enough to span a dark
-# winter spell, short enough that the forecast's daily totals still mean something.
+# Days after the horizon end the load reserve covers. Three matched the
+# 2026-09-28 backtest (a winter reserve of 3 days at buy price gained €10-27
+# per winter at ≤ €3 summer cost): long enough to span a dark winter spell,
+# short enough that the forecast's daily totals still mean something.
 DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS = 3
-DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH = 0.0
+# Buy order (stage 4): hours from placing the order to its deadline.
+DEFAULT_BUY_ORDER_HOURS = 12
 # Discharge gate: sell stored energy only above the running sell-price average,
 # and plan for a stronger sun than forecast so the battery keeps room for it.
 # Dispatch-affecting, hence off by default. The boost is the percentage added to
@@ -556,12 +562,15 @@ SCHEDULE_TERMINAL_VALUE_DISCOUNT_MAX = 1.0
 SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MIN = 0.5
 SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX = 30.0
 # Load reserve: 3 days matched the backtest; the forecast's daily totals end at
-# d6, and a day without one is skipped, so more days would add nothing. Extra
-# kWh is bounded by any sane pack.
+# d6, and a day without one is skipped, so more days would add nothing.
 SCHEDULE_LOAD_RESERVE_DAYS_MIN = 3
 SCHEDULE_LOAD_RESERVE_DAYS_MAX = 6
-SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MIN = 0.0
-SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX = 100.0
+# Buy order: the energy is bounded by any sane pack, the deadline by the 48 h
+# the planner can see ahead.
+BUY_ORDER_KWH_MIN = 0.0
+BUY_ORDER_KWH_MAX = 100.0
+BUY_ORDER_HOURS_MIN = 1
+BUY_ORDER_HOURS_MAX = 48
 SCHEDULE_OVERFILL_BOOST_PCT_MIN = 0.0
 SCHEDULE_OVERFILL_BOOST_PCT_MAX = 100.0
 # Precharge: the forecast's daily totals run today … d6, so a week is the most

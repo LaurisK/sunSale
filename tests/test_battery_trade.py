@@ -17,9 +17,11 @@ from custom_components.sun_sale.contract.models import (
     PriceSlot,
 )
 from custom_components.sun_sale.inbound.observer.battery_trade import (
+    BOUGHT_CARRY_LIMIT,
     MIN_SLOT_KWH,
     RealizedPrices,
     bought_kw,
+    bought_kwh_between,
     realized_trade_prices,
     sold_kw,
 )
@@ -157,3 +159,75 @@ def _sample_kw(*, battery: float, grid_net: float) -> DerivedPowerSample:
         timestamp=START, ac_port_kw_signed=0.0, backup_kw=0.0,
         grid_net_kw_signed=grid_net, solar_kw=0.0, battery_kw_signed=battery,
     )
+
+
+# ---------------------------------------------------------------------------
+# bought_kwh_between: the grid -> battery energy the buy order counts down by
+# ---------------------------------------------------------------------------
+
+
+def _samples(*points: tuple[int, float, float]) -> DerivedPowerHistory:
+    """Samples at ``(minute of the day, battery_kw, grid_net_kw)``."""
+    return DerivedPowerHistory(samples=tuple(
+        DerivedPowerSample(
+            timestamp=START + timedelta(minutes=minute), ac_port_kw_signed=0.0, backup_kw=0.0,
+            grid_net_kw_signed=grid, solar_kw=0.0, battery_kw_signed=battery,
+        )
+        for minute, battery, grid in points
+    ))
+
+
+def _bought(history: DerivedPowerHistory, start_minute: int, end_minute: int) -> float:
+    """The kWh bought between two minutes of the day."""
+    return bought_kwh_between(
+        history, START + timedelta(minutes=start_minute), START + timedelta(minutes=end_minute),
+    )
+
+
+def test_three_kw_from_the_grid_into_the_battery_for_an_hour_is_three_kwh():
+    history = _samples(*((m, 3.0, 3.0) for m in range(0, 61, 5)))
+    assert _bought(history, 0, 60) == pytest.approx(3.0)
+
+
+def test_the_battery_charging_from_the_sun_while_the_grid_exports_is_not_bought():
+    history = _samples(*((m, 3.0, -2.0) for m in range(0, 61, 5)))
+    assert _bought(history, 0, 60) == pytest.approx(0.0)
+
+
+def test_the_grid_leg_caps_the_energy_counted_as_bought():
+    history = _samples(*((m, 3.0, 1.0) for m in range(0, 61, 5)))
+    assert _bought(history, 0, 60) == pytest.approx(1.0)
+
+
+def test_each_sample_holds_its_power_until_the_next_one():
+    """1 kW for 30 minutes, then 3 kW for 30: 0.5 + 1.5 kWh, however sparse the samples."""
+    history = _samples((0, 1.0, 1.0), (30, 3.0, 3.0), (60, 0.0, 0.0))
+    assert _bought(history, 0, 60) == pytest.approx(2.0)
+
+
+def test_consecutive_windows_that_share_a_boundary_count_each_span_once():
+    history = _samples(*((m, 3.0, 3.0) for m in range(0, 121, 5)))
+    first, second = _bought(history, 0, 35), _bought(history, 35, 120)
+    assert first + second == pytest.approx(_bought(history, 0, 120))
+    assert _bought(history, 0, 120) == pytest.approx(6.0)
+
+
+def test_a_sample_before_the_window_holds_into_it():
+    """The last sample before the window carries 3 kW into it up to the first sample inside."""
+    history = _samples((0, 3.0, 3.0), (30, 0.0, 0.0))
+    assert _bought(history, 10, 40) == pytest.approx(3.0 * 20 / 60)
+
+
+def test_a_sample_older_than_the_carry_limit_does_not_hold_into_the_window():
+    gap_min = int(BOUGHT_CARRY_LIMIT.total_seconds() / 60) + 5
+    history = _samples((0, 3.0, 3.0), (gap_min + 10, 0.0, 0.0))
+    assert _bought(history, gap_min, gap_min + 10) == pytest.approx(0.0)
+
+
+def test_a_window_with_no_sample_inside_counts_nothing():
+    history = _samples((0, 3.0, 3.0), (120, 3.0, 3.0))
+    assert _bought(history, 30, 60) == 0.0
+
+
+def test_an_empty_history_counts_nothing():
+    assert _bought(DerivedPowerHistory(samples=()), 0, 60) == 0.0

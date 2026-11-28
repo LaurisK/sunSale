@@ -13,7 +13,6 @@ from .const import (
     DEFAULT_SCHEDULE_FEED_IN_FLOOR,
     DEFAULT_SCHEDULE_LOAD_RESERVE,
     DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
-    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
     DEFAULT_SCHEDULE_PRECHARGE,
@@ -270,7 +269,7 @@ class ScheduleSlot:
 
     ``stage`` names the planner stage (see ``pipeline/schedule.py``) that chose a
     GridCharge or Discharge slot: 1 overfill, 2 stock-up, 3 house reserve,
-    5 sell bar, 6 profit (4 is reserved, not built). ``None`` for every solar-routing slot. It
+    4 buy order, 5 sell bar, 6 profit. ``None`` for every solar-routing slot. It
     is reported only and no dispatch code reads it.
     """
     start: datetime
@@ -381,6 +380,45 @@ class HouseReserve:
 
 
 @dataclass(frozen=True)
+class BuyOrder:
+    """Persisted primary: the stakeholder's buy order (stage 4), one record.
+
+    ``placed_kwh`` is the energy ordered and ``remaining_kwh`` what is still to
+    buy: it counts down from the energy the battery really charged from the grid
+    in ``(placed_at, counted_until]`` and drops to 0 at ``deadline``. The deadline
+    is fixed when the order is placed (placing time + hours) and moves only when
+    the hours are changed. An order with ``remaining_kwh`` of 0 is spent or
+    cancelled; cancelling stores one with ``placed_kwh`` 0.
+    """
+    placed_kwh: float
+    placed_at: datetime
+    deadline: datetime
+    remaining_kwh: float
+    counted_until: datetime
+
+
+@dataclass(frozen=True)
+class BuyOrderPlan:
+    """What stage 4 (buy order) did to a plan.
+
+    ``remaining_kwh`` and ``deadline`` are the order as the plan saw it.
+    ``boundary`` is the last slot end at or before the deadline (the end of the
+    plan when the deadline is later), where the order's energy is due; ``None``
+    when the deadline lies before the first slot's end. ``price_eur_kwh`` is the
+    price a stored kWh is worth at ``boundary``, set above the dearest buy in the
+    window so the cheapest slots fill first. ``planned_kwh`` is the storage kWh
+    the stage's GridCharge slots charge. ``active`` says the stage solved a plan
+    (the window holds a slot and GridCharge is allowed).
+    """
+    remaining_kwh: float
+    deadline: datetime
+    boundary: datetime | None = None
+    price_eur_kwh: float = 0.0
+    planned_kwh: float = 0.0
+    active: bool = False
+
+
+@dataclass(frozen=True)
 class RunningBuyAverage:
     """Persisted primary: the running buy-price average, as of one local day.
 
@@ -438,6 +476,8 @@ class Schedule:
     feed_in_floor: FeedInFloor | None = None
     # None while Load Reserve is off.
     house_reserve: HouseReserve | None = None
+    # None while there is no buy order to fill.
+    buy_order: BuyOrderPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -474,10 +514,8 @@ class SchedulePolicy:
             next days' household load that forecast solar will not cover is
             valued at the price of buying that load instead of the flat
             sell-side terminal value. Can only make the planner hold more.
-        ``load_reserve_days`` / ``load_reserve_extra_kwh`` — how many days after
-            the horizon end the reserve covers, and extra AC kWh reserved on
-            top of the house load (an EV charge the baseload profile does not
-            see). Read only while ``load_reserve_enabled``.
+        ``load_reserve_days`` — how many days after the horizon end the reserve
+            covers. Read only while ``load_reserve_enabled``.
         ``discharge_gate_enabled`` — when True, Discharge-to-grid is offered only
             in slots selling at or above the running sell-price average, and the
             planner assumes a stronger sun than forecast so it leaves room for
@@ -519,7 +557,6 @@ class SchedulePolicy:
     # (see pipeline.schedule.load_reserve_kwh). Off → the flat terminal value.
     load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
     load_reserve_days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS   # days after the horizon end covered
-    load_reserve_extra_kwh: float = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH  # AC kWh held on top (e.g. EV charge)
     discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
     # Fraction added to the forecast when planning (the knob is in percent).
     overfill_boost: float = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT / 100.0

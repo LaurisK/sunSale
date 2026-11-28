@@ -1106,23 +1106,13 @@ def test_missing_day_totals_are_skipped_not_guessed():
     assert reserve == pytest.approx(20 * 0.5 / 0.9)
 
 
-def test_no_forecast_at_all_reserves_only_the_extra():
-    """No daily totals: no day is reserved for, only the explicit extra kWh."""
+def test_no_forecast_at_all_reserves_nothing():
+    """No daily totals: no day is reserved for."""
     reserve = estimate_load_reserve_kwh(
         GenerationSeries(slots=()), _flat_baseload(0.5),
         horizon_end=NOW + timedelta(days=1), now=NOW, local_tz=UTC, eff=1.0,
-        extra_kwh=7.0,
-    ).storage_kwh
-    assert reserve == pytest.approx(7.0)
-
-
-def test_extra_kwh_adds_on_top_of_the_uncovered_load():
-    """Extra AC kWh (an EV charge) converts to storage kWh like the load."""
-    gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0)
-    kwargs = dict(horizon_end=NOW + timedelta(days=2), now=NOW, local_tz=UTC, eff=0.9)
-    base = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), **kwargs).storage_kwh
-    with_ev = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), extra_kwh=18.0, **kwargs).storage_kwh
-    assert with_ev - base == pytest.approx(18.0 / 0.9)
+    )
+    assert (reserve.storage_kwh, reserve.house_kwh) == (0.0, 0.0)
 
 
 def test_days_beyond_the_forecast_are_skipped():

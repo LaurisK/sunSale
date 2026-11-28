@@ -40,8 +40,17 @@ Scope:
          price; stages 1 and 2 keep the capped price of the refill. A GridCharge
          the solve adds in a slot dearer than that price is a trade inside the
          horizon, not the reserve's, and is tagged 6.
-      4. Buy order. Target: the stakeholder's X kWh bought within N hours.
-         Reserved, not built.
+      4. Buy order. Target: the stakeholder's X kWh bought within N hours. On
+         top of what the window reaches without buying (storing the most sun
+         the window brings, on the same actions, StandBy closed), X kWh more are
+         due at the last slot boundary before the deadline; the cheapest slots in
+         that window buy them (the DP, with a value on the energy held at that
+         boundary, the earlier stages' slots pinned and StandBy closed in the
+         window; never forced slots). Nothing is valued past the boundary: what
+         was bought is ordinary stored energy that stages 5 and 6 may sell, and
+         they plan without the boundary's value.
+         The cheapest new slots up to X kWh are tagged 4; a further new GridCharge
+         is a trade inside the horizon and is tagged 6.
       5. Sell bar (discharge gate). Target: sell stored energy only at good
          prices. Discharge is offered in the slots selling at or above the
          running sell average, down to what the DP and the reserves keep.
@@ -89,6 +98,8 @@ from ..contract.models import (
     BaseLoadProfile,
     BatteryConfig,
     BatteryState,
+    BuyOrder,
+    BuyOrderPlan,
     CalculationResult,
     DischargeGate,
     FeedInFloor,
@@ -138,6 +149,11 @@ _SOC_EPS = 1e-9
 # worth more than this, so a gain inside the SoC bucketing noise cannot flip the
 # plan between cycles.
 _STAGE_MIN_GAIN_EUR = 0.01
+
+# Stage 4 values the ordered energy this much above the dearest buy in its window
+# (plus the wear of the charge leg the DP charges anyway), so every slot of the
+# window qualifies and the DP fills the cheapest ones first.
+_BUY_ORDER_PRICE_MARGIN_EUR_KWH = 0.01
 
 # The two modes in which the battery trades with the grid. A stage pins the slots
 # an earlier stage gave them; every other mode is solar routing, which the DP
@@ -230,17 +246,28 @@ class LoadReserve(NamedTuple):
 
 
 class _Stage(IntEnum):
-    """The numbered planner stages that can choose a grid slot.
-
-    4 (buy order) is reserved, not built: the number is fixed here so that
-    adding it renumbers nothing.
-    """
+    """The numbered planner stages that can choose a grid slot."""
 
     OVERFILL = 1
     STOCK_UP = 2
     HOUSE_RESERVE = 3
+    BUY_ORDER = 4
     SELL_BAR = 5
     PROFIT = 6
+
+
+class _Waypoint(NamedTuple):
+    """Stage 4's value on the energy held at one slot boundary, and the window it opens.
+
+    The energy above the planning floor at the start of slot ``boundary_index`` is worth
+    ``eur_kwh`` for each kWh, up to ``size_kwh``.
+    The slots before ``boundary_index`` are the order's window: StandBy is closed in them
+    (idling the battery is not a purchase) and GridCharge is closed after them.
+    """
+
+    boundary_index: int
+    size_kwh: float
+    eur_kwh: float
 
 
 @dataclass(frozen=True)
@@ -254,6 +281,7 @@ class _StageState:
     round_trip_gain: float
     stage_of: tuple[int | None, ...]
     house_reserve: HouseReserve | None
+    buy_order: BuyOrderPlan | None
 
 
 @dataclass(frozen=True)
@@ -266,6 +294,7 @@ class _Stages:
     overfill_gain: float
     round_trip_gain: float
     house_reserve: HouseReserve | None
+    buy_order: BuyOrderPlan | None
 
 
 def _adopt(
@@ -361,6 +390,7 @@ def optimize_schedule(
     overfill_boost: float = DEFAULT_OVERFILL_BOOST,
     precharge: Precharge | None = None,
     feed_in_floor_enabled: bool = False,
+    buy_order: BuyOrder | None = None,
 ) -> Schedule:
     """Compute a future StorageMode schedule via SoC-bucketed dynamic programming.
 
@@ -437,6 +467,11 @@ def optimize_schedule(
             instead of exported cheaply. If the stages' final plan would fill the
             battery, the surplus has to be exported anyway and they run again
             without the floor. Reported on ``Schedule.feed_in_floor``.
+        buy_order: The stakeholder's buy order. While it has energy remaining
+            and a deadline ahead, and grid charging is allowed, stage 4 buys
+            ``remaining_kwh`` on top of what the plan so far holds at the last
+            slot boundary before the deadline. ``None`` runs no stage 4.
+            Reported on ``Schedule.buy_order``.
 
     Two export guards apply regardless of policy: Discharge is never scheduled
     in a slot selling below the battery cycle cost (``2 × deg / eff``), and
@@ -594,7 +629,7 @@ def optimize_schedule(
     def plan(
         valuation: TerminalValuation, solar: list[float], pins: list[StorageMode | None] | None,
         closed: frozenset[StorageMode], discharge_mask: list[bool],
-        feed_in_mask: list[bool] | None,
+        feed_in_mask: list[bool] | None, waypoint: _Waypoint | None = None,
     ) -> _Plan:
         """Run one stage's DP and roll its policy forward on the real forecast."""
         outcomes = outcome_tables.setdefault(
@@ -605,7 +640,7 @@ def optimize_schedule(
             battery_config, cap_kwh, degradation_cost, export_limit_kw,
             bucketer, valuation, mode_change_penalty, actions,
             max_discharge_to_grid_kw, discharge_mask,
-            feed_in_mask, pins, closed, outcomes,
+            feed_in_mask, pins, closed, outcomes, waypoint,
         )
         return _Plan(choice, roll(choice, solar_kwh))
 
@@ -618,6 +653,12 @@ def optimize_schedule(
                 flat_per_kwh, max(p.sell_eur_kwh for p in future_slots),
             ),
         )
+
+    # Stage 4's window: the slots that end by the order's deadline.
+    order_window = (
+        0 if buy_order is None
+        else sum(1 for p in future_slots if p.end <= buy_order.deadline)
+    )
 
     def run_stages(feed_in_mask: list[bool] | None) -> _Stages:
         """Run the numbered stages in order, each one appending to the plan before it.
@@ -741,6 +782,75 @@ def optimize_schedule(
                 claims=lambda index: future_slots[index].buy_eur_kwh < reserve_bar,
             )
 
+        def stage_4_buy_order(state: _StageState) -> _StageState:
+            """Stage 4, buy order. Target: the stakeholder's X kWh bought within N hours.
+
+            Runs while the order has energy remaining and a deadline ahead. The
+            energy held at the last slot boundary before the deadline is worth
+            more than the dearest buy in the window, up to what the window
+            reaches without buying plus the remaining kWh, so the stored sun
+            comes first and the cheapest window slots buy the rest. StandBy is
+            closed in the window, so idling the battery cannot stand in for a
+            purchase the counter would never see, and the baseline is solved
+            under the same closure. Nothing is valued after the boundary, and
+            stages 5 and 6 plan without it.
+            """
+            if buy_order is None or buy_order.remaining_kwh <= 0:
+                return state
+            report = BuyOrderPlan(
+                remaining_kwh=buy_order.remaining_kwh, deadline=buy_order.deadline,
+            )
+            if state.plan is None or order_window <= 0:
+                return replace(state, buy_order=report)
+            boundary = future_slots[order_window - 1].end
+            report = replace(report, boundary=boundary)
+            if StorageMode.GridCharge not in actions:
+                return replace(state, buy_order=report)
+            price = max(
+                max(p.buy_eur_kwh for p in future_slots[:order_window])
+                + degradation_cost + _BUY_ORDER_PRICE_MARGIN_EUR_KWH,
+                flat_per_kwh,
+            )
+            pins = _pins_of(state.plan.schedule)
+            # What the window reaches without a purchase: the same action set and
+            # waypoint with GridCharge closed, so the PV the window can store is
+            # in it and so is the drain of the slots StandBy no longer idles.
+            unbought = plan(
+                state.terminal, solar_kwh, pins,
+                frozenset({StorageMode.Discharge, StorageMode.GridCharge}), cost_blocked,
+                feed_in_mask, _Waypoint(order_window, cap_kwh, price),
+            )
+            baseline_kwh = max(
+                0.0,
+                unbought.schedule.slots[order_window - 1].expected_soc_after
+                - battery_config.min_soc,
+            ) * cap_kwh
+            ordered = plan(
+                state.terminal, solar_kwh, pins,
+                frozenset({StorageMode.Discharge}), cost_blocked, feed_in_mask,
+                _Waypoint(order_window, baseline_kwh + buy_order.remaining_kwh, price),
+            )
+            # The order claims the cheapest new slots until they hold its kWh; a
+            # slot beyond that is the profit stage's trade, not the order's.
+            fresh = sorted(
+                (
+                    index for index, slot in enumerate(ordered.schedule.slots)
+                    if slot.mode is StorageMode.GridCharge and state.stage_of[index] is None
+                ),
+                key=lambda index: future_slots[index].buy_eur_kwh,
+            )
+            claimed: set[int] = set()
+            claimed_kwh = 0.0
+            for index in fresh:
+                if claimed_kwh >= buy_order.remaining_kwh:
+                    break
+                claimed.add(index)
+                claimed_kwh += ordered.schedule.slots[index].power_kw * slot_hours
+            state = _adopt(state, ordered, _Stage.BUY_ORDER, claims=claimed.__contains__)
+            return replace(state, buy_order=replace(
+                report, price_eur_kwh=price, planned_kwh=claimed_kwh, active=True,
+            ))
+
         def stage_5_sell_bar(state: _StageState) -> _StageState:
             """Stage 5, sell bar. Target: sell stored energy only at good prices.
 
@@ -789,24 +899,28 @@ def optimize_schedule(
                 )
             return state
 
-        # The step list. Stage 4 (buy order) is reserved: it goes between 3 and 5.
         steps = (
             stage_1_overfill, stage_2_stock_up, stage_3_house_reserve,
-            stage_5_sell_bar, stage_6_profit,
+            stage_4_buy_order, stage_5_sell_bar, stage_6_profit,
         )
 
-        # Stage 3 compares against the plan so far, which exists only once some
-        # stage asks for one; a reserve with GridCharge open is such a stage.
+        # Stages 3 and 4 compare against the plan so far, which exists only once
+        # some stage asks for one; a reserve or an order with GridCharge open is
+        # such a stage.
         house_reserve_armed = reserve_kwh > 0 and StorageMode.GridCharge in actions
+        buy_order_armed = (
+            buy_order is not None and buy_order.remaining_kwh > 0 and order_window > 0
+            and StorageMode.GridCharge in actions
+        )
         base: _Plan | None = None
-        if gate_active or armed or house_reserve_armed:
+        if gate_active or armed or house_reserve_armed or buy_order_armed:
             base = plan(
                 terminal, solar_kwh, None, _GRID_MODES, cost_blocked, feed_in_mask,
             )
         state = _StageState(
             plan=base, terminal=terminal, precharge=idle_precharge,
             overfill_gain=0.0, round_trip_gain=0.0,
-            stage_of=(None,) * len(future_slots), house_reserve=None,
+            stage_of=(None,) * len(future_slots), house_reserve=None, buy_order=None,
         )
         for step in steps:
             state = step(state)
@@ -814,7 +928,7 @@ def optimize_schedule(
         return _Stages(
             _tagged(state.plan.schedule, state.stage_of), state.terminal,
             state.precharge, state.overfill_gain, state.round_trip_gain,
-            state.house_reserve,
+            state.house_reserve, state.buy_order,
         )
 
     stages = run_stages(feed_in_blocked)
@@ -839,7 +953,7 @@ def optimize_schedule(
             round_trip_gain_eur=stages.round_trip_gain,
         ),
         precharge=stages.precharge, feed_in_floor=floor_out,
-        house_reserve=stages.house_reserve,
+        house_reserve=stages.house_reserve, buy_order=stages.buy_order,
     )
 
 
@@ -1056,6 +1170,24 @@ def _precharge_value_per_kwh(
     return max(average + deg_cost, flat_per_kwh)
 
 
+def _waypoint_value(
+    waypoint: _Waypoint, soc: float, floor_soc: float, cap_kwh: float,
+) -> float:
+    """Return the EUR stage 4's waypoint adds for holding ``soc`` at its boundary.
+
+    Args:
+        waypoint: The order's value on the energy held at the boundary.
+        soc: State of charge at the boundary (fraction).
+        floor_soc: Planning floor the energy is measured from.
+        cap_kwh: Estimated usable capacity.
+
+    Returns:
+        ``eur_kwh`` for each kWh up to ``size_kwh`` kWh.
+    """
+    energy = max(0.0, soc - floor_soc) * cap_kwh
+    return waypoint.eur_kwh * min(energy, waypoint.size_kwh)
+
+
 def _terminal_value(soc: float, floor_soc: float, cap_kwh: float,
                     terminal: TerminalValuation) -> float:
     """Return the EUR worth of holding ``soc`` at the end of the horizon.
@@ -1105,7 +1237,6 @@ def estimate_load_reserve_kwh(
     local_tz: tzinfo,
     eff: float,
     days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
-    extra_kwh: float = 0.0,
 ) -> LoadReserve:
     """Estimate what the house will need from the battery after the horizon.
 
@@ -1125,19 +1256,14 @@ def estimate_load_reserve_kwh(
     them as dark would reserve full days of load all summer, and borrowing a
     neighbour's total would invent a forecast; neither is reserved for.
 
-    ``extra_kwh`` is AC energy reserved on top of the house load — an EV charge
-    the baseload profile never sees — and converts to storage kWh the same way.
-
     Args:
         generation: Forecast series (slots to tomorrow 24:00, daily totals to d6).
         base_load_profile: House drain and house load per local hour (kW).
         horizon_end: End of the last scheduled slot.
         now: Cycle timestamp — anchors "today" for the daily totals.
         local_tz: HA local timezone.
-        eff: Round-trip efficiency; converts the extra AC kWh to storage kWh and
-            caps the house load's cover efficiency.
+        eff: Round-trip efficiency; caps the house load's cover efficiency.
         days: Days after ``horizon_end`` to reserve for.
-        extra_kwh: Extra AC kWh to reserve on top of the uncovered load.
 
     Returns:
         The storage kWh the battery spends covering it and the grid kWh the
@@ -1160,11 +1286,7 @@ def estimate_load_reserve_kwh(
         uncovered_ac = max(0.0, base_load_profile.house_load_at(t, local_tz) - solar)
         shortfall_storage_kwh += uncovered_ac / cover_eff if cover_eff > 0 else uncovered_ac
         shortfall_house_kwh += uncovered_ac
-    extra_ac = max(0.0, extra_kwh)
-    return LoadReserve(
-        storage_kwh=shortfall_storage_kwh + (extra_ac / eff if eff > 0 else extra_ac),
-        house_kwh=shortfall_house_kwh + extra_ac,
-    )
+    return LoadReserve(storage_kwh=shortfall_storage_kwh, house_kwh=shortfall_house_kwh)
 
 
 def sun_only_peak_soc(
@@ -1475,6 +1597,7 @@ def _run_dp(
     pinned: list[StorageMode | None] | None = None,
     closed: frozenset[StorageMode] = frozenset(),
     outcomes: _OutcomeTable | None = None,
+    waypoint: _Waypoint | None = None,
 ) -> list[list[list[StorageMode]]]:
     """Backward DP — compute the optimal mode for every (slot, soc_bucket, prev_mode) cell.
 
@@ -1517,6 +1640,10 @@ def _run_dp(
             simulation results of earlier solves on this same ``solar_kwh`` (and
             everything else but the masks, pins and ``terminal``); read from and
             filled in. ``None`` simulates every cell afresh.
+        waypoint: Stage 4's value on the energy held at one slot boundary (see
+            :class:`_Waypoint`), added to the value layer of that boundary. It
+            also closes StandBy in the slots before the boundary and GridCharge
+            from it on. ``None`` adds nothing.
 
     Returns:
         ``choice[t][b][m]`` — the optimal StorageMode for slot ``t`` when the
@@ -1548,6 +1675,20 @@ def _run_dp(
         for m in range(n_prev):
             value[n_slots][b][m] = v_term
 
+    def add_waypoint(layer: list[list[float]]) -> None:
+        """Add the waypoint's value of each bucket's energy to one value layer."""
+        if waypoint is None:
+            return
+        for b, per_prev in enumerate(layer):
+            gain = _waypoint_value(
+                waypoint, bucketer.to_soc(b), battery_config.min_soc, cap_kwh,
+            )
+            for m in range(n_prev):
+                per_prev[m] += gain
+
+    if waypoint is not None and waypoint.boundary_index == n_slots:
+        add_waypoint(value[n_slots])
+
     choice: list[list[list[StorageMode]]] = [
         [[fallback_mode] * n_prev for _ in range(n_buckets)]
         for _ in range(n_slots)
@@ -1562,6 +1703,10 @@ def _run_dp(
                 (StorageMode.FeedIn, feed_in_blocked),
             ) if mask is not None and mask[t]
         )
+        if waypoint is not None:
+            barred |= (
+                {StorageMode.StandBy} if t < waypoint.boundary_index else {StorageMode.GridCharge}
+            )
         pin = None if pinned is None or pinned[t] not in actions else pinned[t]
         allowed = [
             action == pin if pin is not None else action not in barred
@@ -1639,6 +1784,8 @@ def _run_dp(
                         best_mode = action
                 value[t][b][prev_m] = best_total
                 choice[t][b][prev_m] = best_mode
+        if waypoint is not None and waypoint.boundary_index == t:
+            add_waypoint(value[t])
 
     return choice
 

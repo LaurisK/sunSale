@@ -1,14 +1,17 @@
 """Tests for number.py — schedule-policy tuning knob entities."""
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from custom_components.sun_sale.contract.models import BuyOrder
 from custom_components.sun_sale.number import (
+    BuyOrderEnergyNumber,
+    BuyOrderHoursNumber,
     LoadReserveDaysNumber,
-    LoadReserveExtraKwhNumber,
     ModeChangePenaltyNumber,
     OverfillBoostNumber,
     PrechargeDaysNumber,
@@ -17,6 +20,7 @@ from custom_components.sun_sale.number import (
     ProfitabilityTiltAlphaNumber,
     TerminalValueDiscountNumber,
 )
+from custom_components.sun_sale.orchestration.coordinator import SunSaleCoordinator
 from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 
 
@@ -36,7 +40,7 @@ def _make_number(cls, attr: str, initial: float):
         (ProfitabilityTiltAlphaNumber, "profitability_tilt_alpha", "profitability_tilt_alpha", 0.5),
         (TerminalValueDiscountNumber, "terminal_value_discount", "terminal_value_discount", 0.5),
         (LoadReserveDaysNumber, "load_reserve_days", "load_reserve_days", 3),
-        (LoadReserveExtraKwhNumber, "load_reserve_extra_kwh", "load_reserve_extra_kwh", 12.5),
+        (BuyOrderHoursNumber, "buy_order_hours", "buy_order_hours", 6.0),
         (OverfillBoostNumber, "overfill_boost_pct", "overfill_boost_pct", 20.0),
         (PrechargeDaysNumber, "precharge_days", "precharge_days", 3),
         (PrechargeTargetSocNumber, "precharge_target_soc_pct", "precharge_target_soc_pct", 80.0),
@@ -56,7 +60,6 @@ def test_native_value_mirrors_coordinator(cls, attr, suffix, initial):
         (ProfitabilityTiltAlphaNumber, "profitability_tilt_alpha"),
         (TerminalValueDiscountNumber, "terminal_value_discount"),
         (LoadReserveDaysNumber, "load_reserve_days"),
-        (LoadReserveExtraKwhNumber, "load_reserve_extra_kwh"),
         (OverfillBoostNumber, "overfill_boost_pct"),
         (PrechargeDaysNumber, "precharge_days"),
         (PrechargeTargetSocNumber, "precharge_target_soc_pct"),
@@ -127,14 +130,11 @@ async def test_restore_numeric_state_overrides_default(monkeypatch):
 
 
 def test_load_reserve_knob_bounds():
-    """Days span 3–6 in whole days; extra kWh starts at 0."""
+    """Days span 3–6 in whole days."""
     days, _ = _make_number(LoadReserveDaysNumber, "load_reserve_days", 3)
-    extra, _ = _make_number(LoadReserveExtraKwhNumber, "load_reserve_extra_kwh", 0.0)
     assert (
         days._attr_native_min_value, days._attr_native_max_value, days._attr_native_step,
     ) == (3, 6, 1)
-    assert extra._attr_native_min_value == 0.0
-    assert extra._attr_native_unit_of_measurement == "kWh"
 
 
 def test_overfill_boost_knob_is_a_percentage_defaulting_to_twenty():
@@ -170,3 +170,78 @@ def test_precharge_haircut_is_a_percent_that_defaults_to_trusting_the_forecast()
     ) == (0.0, 50.0, 5)
     assert haircut._attr_native_unit_of_measurement == "%"
     assert ScheduleKnobs().precharge_haircut_pct == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Buy order numbers: views of the order the coordinator owns
+# ---------------------------------------------------------------------------
+
+
+class _MemoryStore:
+    """A fake of ``PersistentStore``: the cached value and an awaitable save."""
+
+    def __init__(self, value=None) -> None:
+        self.value = value
+
+    async def save(self, value) -> None:
+        self.value = value
+
+
+def _buy_order_numbers(order=None):
+    """Both buy-order numbers on a real coordinator whose order store is in memory."""
+    entry = MagicMock()
+    entry.entry_id = "test_entry"
+    entry.data = {}
+    coord = SunSaleCoordinator(MagicMock(), entry)
+    coord._buy_order_store = _MemoryStore(order)  # noqa: SLF001
+    return BuyOrderEnergyNumber(coord, entry), BuyOrderHoursNumber(coord, entry), coord
+
+
+async def test_setting_the_energy_places_an_order_due_the_hours_number_after_now():
+    energy, hours, coord = _buy_order_numbers()
+    await hours.async_set_native_value(6.0)
+    before = datetime.now(UTC)
+    await energy.async_set_native_value(5.0)
+    after = datetime.now(UTC)
+    order = coord.buy_order
+    assert order is not None
+    assert (order.placed_kwh, order.remaining_kwh) == (5.0, 5.0)
+    assert before <= order.placed_at <= after
+    assert order.deadline - order.placed_at == timedelta(hours=6)
+
+
+async def test_setting_the_energy_to_zero_cancels_the_order():
+    energy, _, coord = _buy_order_numbers()
+    await energy.async_set_native_value(5.0)
+    await energy.async_set_native_value(0.0)
+    assert energy.native_value == 0.0
+    assert coord.buy_order is not None
+    assert coord.buy_order.remaining_kwh == 0.0
+
+
+async def test_changing_the_hours_moves_the_open_orders_deadline_to_now_plus_the_hours():
+    energy, hours, coord = _buy_order_numbers()
+    await energy.async_set_native_value(5.0)
+    before = datetime.now(UTC)
+    await hours.async_set_native_value(30.0)
+    after = datetime.now(UTC)
+    assert coord.buy_order is not None
+    assert before + timedelta(hours=30) <= coord.buy_order.deadline <= after + timedelta(hours=30)
+    assert coord.buy_order.remaining_kwh == 5.0
+
+
+def test_the_energy_number_reads_the_remaining_kwh_from_the_coordinator():
+    now = datetime(2024, 1, 15, tzinfo=UTC)
+    energy, _, coord = _buy_order_numbers()
+    assert energy.native_value == 0.0
+    coord._buy_order_store.value = BuyOrder(5.0, now, now + timedelta(hours=12), 3.25, now)  # noqa: SLF001
+    assert energy.native_value == pytest.approx(3.25)
+
+
+def test_the_buy_order_numbers_are_one_to_forty_eight_hours_and_a_kwh_amount():
+    energy, hours, _ = _buy_order_numbers()
+    assert (hours._attr_native_min_value, hours._attr_native_max_value) == (1, 48)
+    assert hours._attr_native_unit_of_measurement == "h"
+    assert energy._attr_native_min_value == 0.0
+    assert energy._attr_native_unit_of_measurement == "kWh"
+    assert energy._attr_unique_id != hours._attr_unique_id

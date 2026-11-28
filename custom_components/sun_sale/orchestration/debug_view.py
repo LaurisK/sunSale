@@ -230,6 +230,7 @@ def _build_entry(capture: _EntryCapture) -> dict:
     grid_export_power_history = data.get("grid_export_power_history")
     pv_power_history = data.get("pv_power_history")
     derived_power_history = data.get("derived_power_history")
+    buy_order = data.get("buy_order")
     observed_grid = data.get("observed_grid")
     observed_consumption = data.get("observed_consumption")
     observed_losses = data.get("observed_losses")
@@ -340,6 +341,15 @@ def _build_entry(capture: _EntryCapture) -> dict:
                     for s in derived_power_history.samples
                 ],
             } if derived_power_history is not None else None,
+            # The stakeholder's order and how much of it is still to buy; the
+            # check recomputes ``remaining_kwh`` from ``derived_power_history``.
+            "buy_order": {
+                "placed_kwh": round(buy_order.placed_kwh, 4),
+                "placed_at": buy_order.placed_at.isoformat(),
+                "deadline": buy_order.deadline.isoformat(),
+                "remaining_kwh": round(buy_order.remaining_kwh, 4),
+                "counted_until": buy_order.counted_until.isoformat(),
+            } if buy_order is not None else None,
             "tariff_config": (
                 dataclasses.asdict(capture.tariff_config)
                 if capture.tariff_config is not None else None
@@ -633,7 +643,7 @@ def _build_entry(capture: _EntryCapture) -> dict:
                 "allow_discharge_to_grid": bool(capture.knobs.allow_discharge_to_grid),
                 "load_reserve_enabled":    bool(capture.knobs.load_reserve_enabled),
                 "load_reserve_days":       int(capture.knobs.load_reserve_days),
-                "load_reserve_extra_kwh":  round(float(capture.knobs.load_reserve_extra_kwh), 4),
+                "buy_order_hours":         round(float(capture.knobs.buy_order_hours), 2),
                 "discharge_gate_enabled":  bool(capture.knobs.discharge_gate_enabled),
                 "overfill_boost_pct":      round(float(capture.knobs.overfill_boost_pct), 2),
                 "feed_in_floor_enabled":   bool(capture.knobs.feed_in_floor_enabled),
@@ -728,6 +738,17 @@ def _build_entry(capture: _EntryCapture) -> dict:
                     ),
                     "remainder_kwh": round(schedule.house_reserve.remainder_kwh, 4),
                 } if schedule.house_reserve is not None else None,
+                "buy_order": {
+                    "active": schedule.buy_order.active,
+                    "remaining_kwh": round(schedule.buy_order.remaining_kwh, 4),
+                    "deadline": schedule.buy_order.deadline.isoformat(),
+                    "boundary": (
+                        schedule.buy_order.boundary.isoformat()
+                        if schedule.buy_order.boundary is not None else None
+                    ),
+                    "price_eur_kwh": round(schedule.buy_order.price_eur_kwh, 6),
+                    "planned_kwh": round(schedule.buy_order.planned_kwh, 4),
+                } if schedule.buy_order is not None else None,
                 "feed_in_floor": {
                     "active": schedule.feed_in_floor.active,
                     "overfill": schedule.feed_in_floor.overfill,

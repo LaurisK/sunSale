@@ -355,6 +355,31 @@ async def test_setup_removes_the_registry_entries_of_the_retired_sensors():
     assert removed == {"sensor.sunsale_forecast", "sensor.sunsale_calculation"}
 
 
+async def test_setup_removes_the_registry_entry_of_the_retired_load_reserve_extra_number():
+    """The buy order replaced the Load Reserve Extra number; its entry must not linger as unavailable."""
+    registry = MagicMock()
+    registered = {
+        "test_entry_load_reserve_extra_kwh": "number.sunsale_load_reserve_extra",
+        "test_entry_load_reserve_days": "number.sunsale_load_reserve_days",
+        "other_entry_load_reserve_extra_kwh": "number.other_load_reserve_extra",
+    }
+    registry.async_get_entity_id.side_effect = (
+        lambda domain, platform, unique_id: (
+            registered.get(unique_id) if (domain, platform) == ("number", DOMAIN) else None
+        )
+    )
+    hass = make_hass()
+    entry = make_entry()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=_failing_coordinator()), \
+            patch("custom_components.sun_sale.er") as er_module:
+        er_module.async_get.return_value = registry
+        await async_setup_entry(hass, entry)
+
+    removed = {c.args[0] for c in registry.async_remove.call_args_list}
+    assert removed == {"number.sunsale_load_reserve_extra"}
+
+
 async def test_setup_with_no_retired_sensor_entries_removes_nothing():
     """A fresh install has nothing to clean up."""
     registry = MagicMock()

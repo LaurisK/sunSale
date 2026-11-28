@@ -20,7 +20,7 @@ Two guards against the schema-drift class that poisoned the capacity estimate
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,7 @@ import pytest
 from custom_components.sun_sale.contract.const import (
     STORAGE_KEY_BAKED_OBSERVED,
     STORAGE_KEY_BUY_AVERAGE,
+    STORAGE_KEY_BUY_ORDER,
     STORAGE_KEY_CONSUMPTION_DAILY,
     STORAGE_KEY_COUNTER_SNAPSHOT,
     STORAGE_KEY_MODE_HISTORY,
@@ -40,6 +41,7 @@ from custom_components.sun_sale.contract.const import (
 from custom_components.sun_sale.contract.models import (
     BakedDayRecord,
     BakedObservedHistory,
+    BuyOrder,
     CapacityObservation,
     ConsumptionDailyBuckets,
     ConsumptionDayRecord,
@@ -221,6 +223,14 @@ def _rep_buy_average() -> RunningBuyAverage:
     return RunningBuyAverage(value_eur_kwh=0.1175, day=date(2026, 7, 10))
 
 
+def _rep_buy_order() -> BuyOrder:
+    """Return a part-filled order: 3.25 of 8.5 kWh left, counted up to 5 minutes after placing."""
+    return BuyOrder(
+        placed_kwh=8.5, placed_at=_T0, deadline=_T0 + timedelta(hours=12),
+        remaining_kwh=3.25, counted_until=_T1,
+    )
+
+
 # storage_key -> representative singleton value
 _SINGLETON_REPRESENTATIVE = {
     STORAGE_KEY_CONSUMPTION_DAILY: _rep_consumption_daily,
@@ -233,6 +243,7 @@ _SINGLETON_REPRESENTATIVE = {
     STORAGE_KEY_BAKED_OBSERVED: _rep_baked_observed,
     STORAGE_KEY_SELL_AVERAGE: _rep_sell_average,
     STORAGE_KEY_BUY_AVERAGE: _rep_buy_average,
+    STORAGE_KEY_BUY_ORDER: _rep_buy_order,
 }
 
 
@@ -328,6 +339,21 @@ def test_running_average_unusable_payload_loads_as_none(key):
     """A malformed payload becomes None so the schedule reseeds, never a fake zero."""
     spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == key)
     for bad in ({}, {"value": "x", "day": "2026-07-10"}, {"value": 0.1, "day": "nope"}, {"value": 0.1}):
+        assert spec.deserialize(bad) is None
+
+
+def test_buy_order_unusable_payload_loads_as_none():
+    """A malformed or impossible order becomes None (nothing is bought), never a made-up order."""
+    spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == STORAGE_KEY_BUY_ORDER)
+    good = json.loads((FIXTURE_DIR / f"{STORAGE_KEY_BUY_ORDER}.json").read_text())
+    for bad in (
+        {},
+        {**good, "remaining_kwh": "x"},
+        {**good, "deadline": "nope"},
+        {**good, "remaining_kwh": -1.0},
+        {**good, "placed_kwh": float("nan")},
+        {**good, "deadline": "2026-07-10T20:00:00"},   # no UTC offset: not an instant
+    ):
         assert spec.deserialize(bad) is None
 
 

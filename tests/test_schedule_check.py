@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -157,14 +158,12 @@ def test_switch_off_zero_reserve_passes() -> None:
     assert result.terminal.computed_reserve_kwh is None
 
 
-def test_terminal_recompute_honours_days_and_extra() -> None:
-    """Policy days and extra kWh feed the reserve recompute."""
-    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": (5 * 24 * 0.5 + 9.0) / 0.9})
-    snap.debug["pipeline"]["schedule_policy"].update(
-        {"load_reserve_days": 5, "load_reserve_extra_kwh": 9.0},
-    )
+def test_terminal_recompute_honours_days() -> None:
+    """The policy's reserve days feed the reserve recompute."""
+    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 5 * 24 * 0.5 / 0.9})
+    snap.debug["pipeline"]["schedule_policy"].update({"load_reserve_days": 5})
     result = check_schedule(snap)
-    assert result.terminal.computed_reserve_kwh == pytest.approx((60.0 + 9.0) / 0.9)
+    assert result.terminal.computed_reserve_kwh == pytest.approx(60.0 / 0.9)
     assert result.overall_ok is True
 
 
@@ -292,6 +291,132 @@ def test_a_house_reserve_report_with_load_reserve_off_fails() -> None:
         **_GOOD_TERMINAL, "reserve_kwh": 0.0, "reserve_eur_kwh": 0.14,
     }
     assert check_schedule(snap).overall_ok is False
+
+
+# ---------------------------------------------------------------------------
+# Buy order (stage 4)
+# ---------------------------------------------------------------------------
+
+_DAY = "2024-01-15"
+_GOOD_BUY_ORDER = {
+    "active": True, "remaining_kwh": 3.0, "deadline": f"{_DAY}T08:00:00+00:00",
+    "boundary": f"{_DAY}T08:00:00+00:00", "price_eur_kwh": 0.30, "planned_kwh": 1.0,
+}
+
+
+def _buy_order_snap(block: dict | None, *, stage_4_hours=(0,), order_remaining: float = 3.0,
+                    history_from: str = "2024-01-14T23:00:00+00:00") -> Snapshot:
+    """Snapshot with a 1 kWh stage-4 GridCharge in each of ``stage_4_hours`` and a bought-energy history.
+
+    The order was placed at 23:00 for 5 kWh and counted up to 00:00; the battery charged
+    from the grid at 2 kW over that hour (2 kWh), so 3 kWh remain. Window prices are
+    0.20-0.28 (hours 0-7); hour 9, after the deadline, is 9.0.
+    """
+    snap = _snap({"allow_grid_charging": True})
+    schedule = snap.debug["outputs"]["schedule"]
+    template = schedule["slots"][0]
+    schedule["slots"] = [
+        {
+            **template, "start": f"{_DAY}T{h:02d}:00:00+00:00", "end": f"{_DAY}T{h + 1:02d}:00:00+00:00",
+            "mode": "grid_charge", "stage": 4, "power_kw": 1.0,
+        }
+        for h in stage_4_hours
+    ]
+    schedule["buy_order"] = block
+    snap.debug["pipeline"]["pricing"] = {"resolution_s": 3600, "slots": [
+        {"start": f"{_DAY}T{h:02d}:00:00+00:00", "buy": buy, "priced": True}
+        for h, buy in ((0, 0.20), (1, 0.25), (7, 0.28), (9, 9.0))
+    ]}
+    start = datetime.fromisoformat(history_from)
+    snap.debug["inputs"] = {
+        "buy_order": {
+            "placed_kwh": 5.0, "placed_at": "2024-01-14T23:00:00+00:00",
+            "deadline": f"{_DAY}T08:00:00+00:00", "remaining_kwh": order_remaining,
+            "counted_until": f"{_DAY}T00:00:00+00:00",
+        },
+        "derived_power_history": {"samples": [
+            {
+                "timestamp": (start + timedelta(minutes=5 * i)).isoformat(),
+                "battery_kw_signed": 2.0, "grid_net_kw_signed": 2.0,
+            }
+            for i in range(13)
+        ]},
+    }
+    return snap
+
+
+def test_a_consistent_buy_order_passes_and_recomputes_the_remaining_kwh() -> None:
+    result = check_schedule(_buy_order_snap(dict(_GOOD_BUY_ORDER)))
+    assert result.buy_order is not None
+    assert result.buy_order.computed_remaining_kwh == pytest.approx(3.0)
+    assert result.overall_ok is True
+
+
+def test_a_remaining_kwh_that_is_not_the_order_less_the_energy_bought_fails() -> None:
+    result = check_schedule(_buy_order_snap(dict(_GOOD_BUY_ORDER), order_remaining=4.0))
+    assert result.overall_ok is False
+    assert "buy_order" in result.mismatches
+
+
+def test_a_remaining_kwh_within_the_tolerance_of_the_recompute_passes() -> None:
+    result = check_schedule(_buy_order_snap(dict(_GOOD_BUY_ORDER), order_remaining=3.04))
+    assert result.overall_ok is True
+
+
+def test_a_stage_4_slot_that_ends_after_the_deadline_fails() -> None:
+    block = {**_GOOD_BUY_ORDER, "deadline": f"{_DAY}T00:30:00+00:00"}
+    result = check_schedule(_buy_order_snap(block))
+    assert result.overall_ok is False
+    assert any("after the deadline" in p for p in result.buy_order.problems)
+
+
+def test_stage_4_slots_charging_more_than_the_remaining_kwh_plus_one_slot_fail() -> None:
+    block = {**_GOOD_BUY_ORDER, "remaining_kwh": 1.0}
+    result = check_schedule(_buy_order_snap(block, stage_4_hours=(0, 1, 2, 3), order_remaining=1.0))
+    assert result.overall_ok is False
+    assert any("over the remaining" in p for p in result.buy_order.problems)
+
+
+def test_stage_4_slots_charging_the_remaining_kwh_plus_one_slot_pass() -> None:
+    block = {**_GOOD_BUY_ORDER, "remaining_kwh": 1.0}
+    result = check_schedule(_buy_order_snap(block, stage_4_hours=(0, 1), order_remaining=1.0))
+    assert not any("over the remaining" in p for p in result.buy_order.problems)
+
+
+def test_a_price_under_the_dearest_buy_of_the_window_fails_and_the_dearer_slot_after_it_does_not_count() -> None:
+    low = check_schedule(_buy_order_snap({**_GOOD_BUY_ORDER, "price_eur_kwh": 0.27}))
+    assert low.overall_ok is False
+    assert any("dearest window buy" in p for p in low.buy_order.problems)
+    just_enough = check_schedule(_buy_order_snap({**_GOOD_BUY_ORDER, "price_eur_kwh": 0.28}))
+    assert just_enough.overall_ok is True
+
+
+def test_a_stage_4_slot_without_a_buy_order_report_fails() -> None:
+    result = check_schedule(_buy_order_snap(None))
+    assert result.overall_ok is False
+    assert "buy_order" in result.mismatches
+
+
+def test_a_stage_4_slot_while_the_stage_is_inactive_fails() -> None:
+    result = check_schedule(_buy_order_snap({**_GOOD_BUY_ORDER, "active": False}))
+    assert result.overall_ok is False
+
+
+def test_an_inactive_order_with_no_stage_4_slot_passes() -> None:
+    result = check_schedule(_buy_order_snap({**_GOOD_BUY_ORDER, "active": False}, stage_4_hours=()))
+    assert result.overall_ok is True
+
+
+def test_the_remaining_kwh_is_not_recomputed_when_the_history_starts_after_the_order() -> None:
+    snap = _buy_order_snap(dict(_GOOD_BUY_ORDER), order_remaining=4.5, history_from="2024-01-14T23:30:00+00:00")
+    result = check_schedule(snap)
+    assert result.buy_order.computed_remaining_kwh is None
+    assert result.overall_ok is True
+
+
+def test_a_spent_order_is_not_recomputed() -> None:
+    result = check_schedule(_buy_order_snap(dict(_GOOD_BUY_ORDER), order_remaining=0.0))
+    assert result.buy_order.computed_remaining_kwh is None
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +783,7 @@ def test_a_grid_slot_tagged_with_a_built_stage_passes(stage) -> None:
     assert result.overall_ok is True
 
 
-@pytest.mark.parametrize("stage", [..., None, 0, 4, 7])
+@pytest.mark.parametrize("stage", [..., None, 0, 7])
 def test_a_grid_slot_without_a_built_stage_fails(stage) -> None:
     result = check_schedule(_stage_snap(stage))
     assert result.overall_ok is False

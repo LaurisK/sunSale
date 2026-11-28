@@ -18,6 +18,8 @@ from custom_components.sun_sale.contract.models import (
     BaseLoadProfile,
     BaseLoadSlot,
     BatteryState,
+    BuyOrder,
+    BuyOrderPlan,
     CalculationResult,
     ConsumptionDailyBuckets,
     ConsumptionDayRecord,
@@ -114,6 +116,8 @@ def make_coordinator(
     precharge: Precharge | None = None,
     feed_in_floor: FeedInFloor | None = None,
     house_reserve: HouseReserve | None = None,
+    buy_order_plan: BuyOrderPlan | None = None,
+    buy_order: BuyOrder | None = None,
     feed_in_floor_enabled: bool = False,
     grid_available: bool | None = None,
     grid_status_entity_ids: tuple[str, ...] = (),
@@ -136,7 +140,7 @@ def make_coordinator(
         terminal_value_discount=terminal_value_discount,
         load_reserve_enabled=load_reserve_enabled,
         load_reserve_days=5,
-        load_reserve_extra_kwh=12.5,
+        buy_order_hours=6.0,
         discharge_gate_enabled=discharge_gate_enabled,
         overfill_boost_pct=20.0,
         feed_in_floor_enabled=feed_in_floor_enabled,
@@ -160,6 +164,7 @@ def make_coordinator(
         precharge=precharge,
         feed_in_floor=feed_in_floor,
         house_reserve=house_reserve,
+        buy_order=buy_order_plan,
     ) if include_schedule else None
 
     ps = _make_price_series()
@@ -176,6 +181,7 @@ def make_coordinator(
         "estimated_capacity": 9.8,
         "prices": [],
         "grid_power_kw": 0.1,
+        "buy_order": buy_order,
     }
     return coord
 
@@ -386,7 +392,7 @@ def test_schedule_terminal_serialised():
     assert schedule["computed_at"] == BASE.isoformat()
     assert result["pipeline"]["schedule_policy"]["load_reserve_enabled"] is True
     assert result["pipeline"]["schedule_policy"]["load_reserve_days"] == 5
-    assert result["pipeline"]["schedule_policy"]["load_reserve_extra_kwh"] == 12.5
+    assert result["pipeline"]["schedule_policy"]["buy_order_hours"] == 6.0
     assert result["config"]["round_trip_efficiency"] == 0.9
 
 
@@ -473,6 +479,50 @@ def test_schedule_house_reserve_serialised():
 def test_schedule_house_reserve_none_while_load_reserve_is_off():
     result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["house_reserve"] is None
+
+
+def test_schedule_buy_order_serialised():
+    """Stage 4's window, price and planned kWh reach outputs.schedule.buy_order."""
+    plan = BuyOrderPlan(
+        remaining_kwh=3.25004, deadline=NOW + timedelta(hours=8), boundary=NOW + timedelta(hours=8),
+        price_eur_kwh=0.4630666, planned_kwh=3.00004, active=True,
+    )
+    result = _entry_dict("e", make_coordinator(buy_order_plan=plan))
+    assert result["outputs"]["schedule"]["buy_order"] == {
+        "active": True, "remaining_kwh": 3.25, "deadline": (NOW + timedelta(hours=8)).isoformat(),
+        "boundary": (NOW + timedelta(hours=8)).isoformat(), "price_eur_kwh": 0.463067,
+        "planned_kwh": 3.0,
+    }
+
+
+def test_schedule_buy_order_without_a_window_reports_no_boundary():
+    plan = BuyOrderPlan(remaining_kwh=2.0, deadline=NOW - timedelta(hours=1))
+    block = _entry_dict("e", make_coordinator(buy_order_plan=plan))["outputs"]["schedule"]["buy_order"]
+    assert block["boundary"] is None
+    assert block["active"] is False
+
+
+def test_schedule_buy_order_none_while_there_is_no_order():
+    result = _entry_dict("e", make_coordinator())
+    assert result["outputs"]["schedule"]["buy_order"] is None
+
+
+def test_inputs_carry_the_buy_order_the_check_recomputes_the_remainder_from():
+    order = BuyOrder(
+        placed_kwh=5.0, placed_at=NOW, deadline=NOW + timedelta(hours=12),
+        remaining_kwh=3.25004, counted_until=NOW + timedelta(minutes=5),
+    )
+    result = _entry_dict("e", make_coordinator(buy_order=order))
+    assert result["inputs"]["buy_order"] == {
+        "placed_kwh": 5.0, "placed_at": NOW.isoformat(),
+        "deadline": (NOW + timedelta(hours=12)).isoformat(), "remaining_kwh": 3.25,
+        "counted_until": (NOW + timedelta(minutes=5)).isoformat(),
+    }
+
+
+def test_inputs_buy_order_none_while_no_order_was_placed():
+    result = _entry_dict("e", make_coordinator())
+    assert result["inputs"]["buy_order"] is None
 
 
 def test_schedule_precharge_serialised():

@@ -10,6 +10,7 @@ from ...contract.models import (
     BaseLoadProfile,
     BatteryConfig,
     BatteryState,
+    BuyOrder,
     CalculationResult,
     DegradationCost,
     DerivedPowerHistory,
@@ -94,8 +95,8 @@ class ScheduleNode(DagNode):
     # readiness. InverterModeReading is not listed — it is a primary
     # (translator) input with no producer node, so it carries no ordering
     # concern (same pattern as ForecastErrorNode / MonthlyBillNode).
-    # RunningSellAverage / RunningBuyAverage are likewise stored primaries read
-    # via ctx.get.
+    # RunningSellAverage / RunningBuyAverage / BuyOrder are likewise stored
+    # primaries read via ctx.get.
     consumes_optional = [ProfitabilityScore]
 
     async def _compute(self, ctx: NodeContext) -> Schedule:
@@ -169,7 +170,6 @@ class ScheduleNode(DagNode):
                 local_tz=ctx.config.local_tz,
                 eff=ctx.config.battery.round_trip_efficiency,
                 days=policy.load_reserve_days,
-                extra_kwh=policy.load_reserve_extra_kwh,
             )
 
         # The solve is 0.2-0.6 s of pure CPU; run it in a worker thread so the
@@ -203,6 +203,7 @@ class ScheduleNode(DagNode):
             overfill_boost=policy.overfill_boost,
             precharge=precharge_plan,
             feed_in_floor_enabled=policy.feed_in_floor_enabled,
+            buy_order=ctx.get(BuyOrder),
         )
 
         return schedule

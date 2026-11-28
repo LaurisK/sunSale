@@ -11,6 +11,11 @@ Any behavior-affecting change bumps the `version` in
 ## [Unreleased]
 
 ### Added
+- **Buy order.** Enter the energy to buy (kWh) and within how many hours. sunSale buys it
+  in the cheapest slots before then, on top of what the battery reaches without buying
+  (the sun it stores, the house reserve), and the energy number
+  counts down as the battery really charges from the grid. Once bought it is ordinary
+  stored energy, which the planner may sell later.
 - **The planner plans charging and discharging at what the battery accepts right now,
   re-read every cycle.** Solis reads the BMS charge and discharge current limits
   (amps times the nominal voltage) and the plan never budgets more than the smaller of
@@ -62,7 +67,7 @@ Any behavior-affecting change bumps the `version` in
   timeout.** Both can be set by hand when the entities are not auto-detected.
 - **The debug view names, for every charge-from-grid and discharge-to-grid slot, the
   stage that chose it.** `outputs.schedule.slots[].stage` is 1 (overfill), 2 (stock-up),
-  3 (house reserve), 5 (sell bar) or 6 (profit), and `null` for every other slot. The schedule deep check
+  3 (house reserve), 4 (buy order), 5 (sell bar) or 6 (profit), and `null` for every other slot. The schedule deep check
   fails a grid slot that carries none of them.
 
 ### Changed
@@ -109,8 +114,8 @@ Any behavior-affecting change bumps the `version` in
 - **A deleted sunSale entry takes its store files with it** (all stored histories, the
   learned capacity and the running averages); they used to stay in `.storage`.
 - **The planner's steps are numbered 1-6, each with its stated purpose in the
-  documentation.** 1 Overfill, 2 Stock-up (the Precharge switch), 5 Sell bar, 6 Profit;
-  3 (house reserve) and 4 (buy order) are reserved for later. Plans are unchanged.
+  documentation.** 1 Overfill, 2 Stock-up (the Precharge switch), 3 House reserve,
+  4 Buy order, 5 Sell bar, 6 Profit. Plans are unchanged.
 
 ### Fixed
 - **The debug endpoint no longer freezes Home Assistant for about a second while it
@@ -224,6 +229,9 @@ Any behavior-affecting change bumps the `version` in
   slot length of the whole series**; the most common spacing is used.
 
 ### Removed
+- **The Load Reserve Extra (EV) number.** The buy order replaces it; automations that
+  set it must move to the buy order. Its entity registry entry is removed at the next
+  start.
 - **`sensor.sunsale_forecast` and `sensor.sunsale_calculation`**, and the lockout
   windows, negative-sale kWh and notes only they published. Nothing in sunSale read
   them; the planner uses only the expected solar per slot, which stays. Their entity
