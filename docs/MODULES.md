@@ -591,7 +591,8 @@ Recovers a price sensor whose integration dropped it and never retries — the H
 
 ### `orchestration/debug_view.py`
 HTTP view at `/api/sun_sale/debug` exposing the most recent `primary`, `secondary`, inputs, and outputs as JSON for `tools/integration_check.py`. It is the check harness's only source: every pipeline output a deep check validates must be serialised here.
-- **Exposes:** `SunSaleDebugView`.
+- **Exposes:** `SunSaleDebugView`. Each entry of the reply list carries `version` (the manifest version, from `homeassistant.loader.async_get_integration`).
+- **Two halves:** `get` runs on the event loop and only captures (`_capture_entry`: every read that touches `hass`, the driver or a coordinator method, plus copies of `coordinator.data`, the config and the knobs); `_build_reply_body` builds each entry (`_build_entry`, which takes the capture and nothing else) and JSON-encodes the list in one `hass.async_add_executor_job`. A new field that needs a live read goes into `_EntryCapture`, never into the builder.
 - **Depends on:** `contract.{const, models}`, `pipeline.price_level`.
 - **Tests:** `tests/test_debug_view.py`.
 

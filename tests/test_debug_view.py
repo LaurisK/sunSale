@@ -1,15 +1,24 @@
 """Tests for the /api/sun_sale/debug view."""
 from __future__ import annotations
 
+import inspect
+import json
+import sys
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from custom_components.sun_sale.contract.const import DOMAIN
 from custom_components.sun_sale.contract.models import (
     BatteryState,
     CalculationResult,
+    DerivedPowerHistory,
+    DerivedPowerSample,
     DischargeGate,
     EnergyAlert,
     EnergyAlertStatus,
@@ -29,10 +38,13 @@ from custom_components.sun_sale.contract.models import (
     TerminalValuation,
 )
 from custom_components.sun_sale.inbound.pricing import build_price_series
+from custom_components.sun_sale.orchestration import debug_view
 from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 from custom_components.sun_sale.orchestration.debug_view import (
     SunSaleDebugView,
-    _coordinator_to_dict,
+    _build_entry,
+    _build_reply_body,
+    _capture_entry,
 )
 from tests.conftest import BASE_DT, default_tariff_config, make_price
 
@@ -161,13 +173,18 @@ def make_coordinator(
     return coord
 
 
+def _entry_dict(entry_id: str, coordinator: MagicMock, version: str | None = "9.9.9") -> dict:
+    """Capture then build one entry, the two halves ``get`` runs on the loop and in the executor."""
+    return _build_entry(_capture_entry(entry_id, coordinator, version, NOW))
+
+
 # ---------------------------------------------------------------------------
-# _coordinator_to_dict shape tests
+# _entry_dict shape tests
 # ---------------------------------------------------------------------------
 
 def test_required_top_level_keys_present():
     coord = make_coordinator()
-    result = _coordinator_to_dict("entry_abc", coord)
+    result = _entry_dict("entry_abc", coord)
 
     for key in ("entry_id", "timestamp", "automation_enabled", "inputs",
                 "pipeline", "outputs", "last_dispatched_action", "last_dispatched_at"):
@@ -176,20 +193,20 @@ def test_required_top_level_keys_present():
 
 def test_entry_id_matches():
     coord = make_coordinator()
-    result = _coordinator_to_dict("my_entry", coord)
+    result = _entry_dict("my_entry", coord)
     assert result["entry_id"] == "my_entry"
 
 
 def test_automation_enabled_propagated():
-    result_on = _coordinator_to_dict("e", make_coordinator(automation_enabled=True))
-    result_off = _coordinator_to_dict("e", make_coordinator(automation_enabled=False))
+    result_on = _entry_dict("e", make_coordinator(automation_enabled=True))
+    result_off = _entry_dict("e", make_coordinator(automation_enabled=False))
     assert result_on["automation_enabled"] is True
     assert result_off["automation_enabled"] is False
 
 
 def test_schedule_slots_serialised():
     coord = make_coordinator(include_schedule=True)
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
 
     schedule = result["outputs"]["schedule"]
     assert schedule is not None
@@ -208,20 +225,20 @@ def test_schedule_slot_spillover_serialised():
     coord.data["schedule"].slots[0] = replace(
         coord.data["schedule"].slots[0], spillover_kwh=1.23456,
     )
-    slots = _coordinator_to_dict("e", coord)["outputs"]["schedule"]["slots"]
+    slots = _entry_dict("e", coord)["outputs"]["schedule"]["slots"]
     assert slots[0]["spillover_kwh"] == 1.2346
     assert slots[1]["spillover_kwh"] == 0.0
 
 
 def test_schedule_none_when_no_schedule():
     coord = make_coordinator(include_schedule=False)
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     assert result["outputs"]["schedule"] is None
 
 
 def test_pipeline_pricing_present():
     coord = make_coordinator()
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     pricing = result["pipeline"]["pricing"]
     assert pricing is not None
     assert "slot_count" in pricing
@@ -234,7 +251,7 @@ def test_pipeline_pricing_present():
 
 def test_pipeline_forecast_present():
     coord = make_coordinator()
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     forecast = result["pipeline"]["forecast"]
     assert forecast is not None
     assert forecast["slots"] == []
@@ -242,7 +259,7 @@ def test_pipeline_forecast_present():
 
 def test_pipeline_calculation_present():
     coord = make_coordinator()
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     calc = result["pipeline"]["calculation"]
     assert calc is not None
     assert calc["slot_count"] == len(calc["slots"]) == 4
@@ -251,7 +268,7 @@ def test_pipeline_calculation_present():
 
 def test_battery_state_in_inputs():
     coord = make_coordinator()
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     battery = result["inputs"]["battery"]
     assert battery is not None
     assert abs(battery["soc"] - 0.62) < 1e-9
@@ -260,7 +277,7 @@ def test_battery_state_in_inputs():
 
 def test_tariff_config_serialised():
     coord = make_coordinator()
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     tc = result["inputs"]["tariff_config"]
     assert tc is not None
     assert list(tc["buy"]["grid_fees"]) == [0.03]
@@ -272,7 +289,7 @@ def test_last_dispatched_fields():
         last_dispatched_action="charge_from_grid",
         last_dispatched_at=BASE,
     )
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     assert result["last_dispatched_action"] == "charge_from_grid"
     assert result["last_dispatched_at"] == BASE.isoformat()
 
@@ -280,7 +297,7 @@ def test_last_dispatched_fields():
 def test_last_dispatched_at_none_is_null():
     coord = make_coordinator(last_dispatched_at=None)
     coord.last_dispatched_at = None
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     assert result["last_dispatched_at"] is None
 
 
@@ -291,7 +308,7 @@ def test_last_dispatched_at_none_is_null():
 
 def test_schedule_policy_present_and_default():
     coord = make_coordinator()
-    policy = _coordinator_to_dict("e", coord)["pipeline"]["schedule_policy"]
+    policy = _entry_dict("e", coord)["pipeline"]["schedule_policy"]
     assert policy["use_standby"] is True
     assert policy["allow_grid_charging"] is True
     assert policy["allow_feed_in"] is True
@@ -311,7 +328,7 @@ def test_schedule_policy_reflects_disabled_flags():
         profitability_tilt_alpha=0.0,
         terminal_value_discount=0.25,
     )
-    policy = _coordinator_to_dict("e", coord)["pipeline"]["schedule_policy"]
+    policy = _entry_dict("e", coord)["pipeline"]["schedule_policy"]
     assert policy["use_standby"] is False
     assert policy["allow_grid_charging"] is False
     assert policy["allow_feed_in"] is False
@@ -345,7 +362,7 @@ def test_schedule_terminal_serialised():
             reserve_kwh=12.5, reserve_eur_kwh=0.21, flat_eur_kwh=0.065,
         ),
     )
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     schedule = result["outputs"]["schedule"]
     assert schedule["terminal"] == {
         "reserve_kwh": 12.5, "reserve_eur_kwh": 0.21, "flat_eur_kwh": 0.065,
@@ -360,14 +377,14 @@ def test_schedule_terminal_serialised():
 
 def test_schedule_terminal_none_when_not_applied():
     """A degenerate schedule carries no terminal block."""
-    result = _coordinator_to_dict("e", make_coordinator())
+    result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["terminal"] is None
     assert result["pipeline"]["schedule_policy"]["load_reserve_enabled"] is False
 
 
 def test_pricing_slots_carry_forecast_flag():
     """The check rebuilds plannable_slots from priced ∪ forecast rows."""
-    result = _coordinator_to_dict("e", make_coordinator())
+    result = _entry_dict("e", make_coordinator())
     assert all("forecast" in s for s in result["pipeline"]["pricing"]["slots"])
 
 
@@ -382,7 +399,7 @@ def test_schedule_gate_serialised():
             overfill_gain_eur=0.0123456,
         ),
     )
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     assert result["outputs"]["schedule"]["gate"] == {
         "active": True,
         "average_eur_kwh": 0.123457,
@@ -397,7 +414,7 @@ def test_schedule_gate_serialised():
 
 def test_schedule_gate_none_for_a_hand_built_schedule():
     """A schedule built without the gate (degenerate paths of old callers) reports None."""
-    result = _coordinator_to_dict("e", make_coordinator())
+    result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["gate"] is None
     assert result["pipeline"]["schedule_policy"]["discharge_gate_enabled"] is False
 
@@ -408,7 +425,7 @@ def test_schedule_feed_in_floor_serialised():
         feed_in_floor_enabled=True,
         feed_in_floor=FeedInFloor(floor_eur_kwh=0.1983456, active=False, overfill=True),
     )
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     assert result["outputs"]["schedule"]["feed_in_floor"] == {
         "active": False, "overfill": True, "floor_eur_kwh": 0.198346,
     }
@@ -417,7 +434,7 @@ def test_schedule_feed_in_floor_serialised():
 
 def test_schedule_feed_in_floor_none_while_switched_off():
     """No floor block is reported when the planner was not asked for one."""
-    result = _coordinator_to_dict("e", make_coordinator())
+    result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["feed_in_floor"] is None
     assert result["pipeline"]["schedule_policy"]["feed_in_floor_enabled"] is False
 
@@ -434,7 +451,7 @@ def test_schedule_precharge_serialised():
             precharge_kwh=14.0, precharge_eur_kwh=0.1234567,
         ),
     )
-    result = _coordinator_to_dict("e", coord)
+    result = _entry_dict("e", coord)
     schedule = result["outputs"]["schedule"]
     assert schedule["precharge"] == {
         "active": True,
@@ -454,7 +471,7 @@ def test_schedule_precharge_serialised():
 
 def test_schedule_precharge_none_for_a_hand_built_schedule():
     """A schedule built without the precharge block reports None."""
-    result = _coordinator_to_dict("e", make_coordinator())
+    result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["precharge"] is None
 
 
@@ -472,7 +489,7 @@ def test_inputs_yesterday_solar_carries_the_stored_yesterday_bucket():
         )],
     )
 
-    stored = _coordinator_to_dict("e", coord)["inputs"]["yesterday_solar"]
+    stored = _entry_dict("e", coord)["inputs"]["yesterday_solar"]
 
     assert stored["date"] == "2024-01-14"
     assert stored["entries"] == [{
@@ -486,7 +503,7 @@ def test_inputs_yesterday_solar_is_empty_before_the_store_has_loaded():
     coord = make_coordinator()
     coord._yesterday_store = None
 
-    stored = _coordinator_to_dict("e", coord)["inputs"]["yesterday_solar"]
+    stored = _entry_dict("e", coord)["inputs"]["yesterday_solar"]
 
     assert stored == {"date": None, "entries": []}
 
@@ -497,18 +514,18 @@ def test_inputs_yesterday_solar_is_empty_before_the_store_has_loaded():
 
 @pytest.mark.parametrize("grid_available", [True, False, None])
 def test_inputs_report_whether_the_grid_is_present(grid_available):
-    result = _coordinator_to_dict("e", make_coordinator(grid_available=grid_available))
+    result = _entry_dict("e", make_coordinator(grid_available=grid_available))
     assert result["inputs"]["grid_available"] is grid_available
 
 
 def test_config_names_the_entities_grid_availability_is_read_from():
     coord = make_coordinator(grid_status_entity_ids=("sensor.grid_status", "sensor.run_mode"))
-    config = _coordinator_to_dict("e", coord)["config"]
+    config = _entry_dict("e", coord)["config"]
     assert config["grid_status_entity_ids"] == ["sensor.grid_status", "sensor.run_mode"]
 
 
 def test_config_grid_status_entities_are_empty_when_there_are_none():
-    assert _coordinator_to_dict("e", make_coordinator())["config"]["grid_status_entity_ids"] == []
+    assert _entry_dict("e", make_coordinator())["config"]["grid_status_entity_ids"] == []
 
 
 
@@ -517,7 +534,7 @@ def test_config_grid_status_entities_are_empty_when_there_are_none():
 # ---------------------------------------------------------------------------
 
 def test_energy_alert_block_is_empty_when_no_alert_holds():
-    block = _coordinator_to_dict("e", make_coordinator())["pipeline"]["energy_alert"]
+    block = _entry_dict("e", make_coordinator())["pipeline"]["energy_alert"]
     assert block["state"] is None
     assert block["excess"]["active"] is False
     assert block["emergency"]["runtime_minutes"] is None
@@ -526,7 +543,7 @@ def test_energy_alert_block_is_empty_when_no_alert_holds():
 def test_energy_alert_block_reports_an_excess_trigger():
     trigger = ExcessTrigger(ExcessReason.SPILLOVER, BASE, 0.83333)
     status = EnergyAlertStatus(alert=EnergyAlert.EXCESS, excess=trigger, min_soc=0.1, computed_at=BASE)
-    block = _coordinator_to_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
+    block = _entry_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
     assert block["state"] == "excess"
     assert block["excess"] == {
         "active": True, "reason": "spillover", "slot_start": BASE.isoformat(), "start_soc": 0.8333,
@@ -539,9 +556,156 @@ def test_energy_alert_block_reports_the_emergency_runtime_and_its_cap():
         alert=EnergyAlert.EMERGENCY, grid_available=False, min_soc=0.1, remaining_kwh_usable=23.0,
         runtime_minutes=1380.04, emergency_limit_hours=24.0, horizon_hours=48, computed_at=BASE,
     )
-    block = _coordinator_to_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
+    block = _entry_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
     assert block["state"] == "emergency"
     assert block["emergency"] == {
         "grid_available": False, "limit_hours": 24.0, "horizon_hours": 48,
         "remaining_kwh_usable": 23.0, "runtime_minutes": 1380.0,
     }
+
+
+# ---------------------------------------------------------------------------
+# GET handler: version in every entry, build and encode off the event loop
+# ---------------------------------------------------------------------------
+
+MANIFEST_VERSION: str = json.loads(
+    (Path(__file__).parent.parent / "custom_components" / "sun_sale" / "manifest.json").read_text(),
+)["version"]
+
+# Budget for everything ``get`` does on the event loop; the reply used to stall it ~1.1 s.
+LOOP_SIDE_BUDGET_S = 0.05
+DERIVED_SAMPLE_COUNT = 30_000
+
+
+class _FakeHass:
+    """Hass stand-in whose executor runs the job inline and records where it ran."""
+
+    def __init__(self, coordinators: dict[str, MagicMock]) -> None:
+        self.data = {DOMAIN: coordinators}
+        self.in_executor = False
+        self.jobs: list = []
+        self.loop_side_end_s: float | None = None
+
+    async def async_add_executor_job(self, func, *args):
+        self.loop_side_end_s = time.perf_counter()
+        self.jobs.append(func)
+        self.in_executor = True
+        try:
+            return func(*args)
+        finally:
+            self.in_executor = False
+
+
+def _install_ha_fakes(monkeypatch: pytest.MonkeyPatch, hass: _FakeHass, encoded: list[bool]) -> None:
+    """Fake ``homeassistant.loader`` (manifest version) and HA's JSON bytes helper."""
+    async def async_get_integration(_hass, _domain):
+        return SimpleNamespace(version=MANIFEST_VERSION)
+
+    def json_bytes(data) -> bytes:
+        encoded.append(hass.in_executor)
+        return json.dumps(data, default=str).encode()
+
+    loader = ModuleType("homeassistant.loader")
+    loader.async_get_integration = async_get_integration
+    json_helper = ModuleType("homeassistant.helpers.json")
+    json_helper.json_bytes = json_bytes
+    monkeypatch.setitem(sys.modules, "homeassistant.loader", loader)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.json", json_helper)
+    # aiohttp is a stub under test; give the reply a body and content type to read back.
+    monkeypatch.setattr(debug_view.web, "Response", SimpleNamespace)
+
+
+def _request(hass: _FakeHass) -> SimpleNamespace:
+    return SimpleNamespace(app={"hass": hass})
+
+
+async def test_get_names_the_manifest_version_in_every_entry(monkeypatch):
+    hass = _FakeHass({"a": make_coordinator(), "b": make_coordinator()})
+    _install_ha_fakes(monkeypatch, hass, [])
+
+    response = await SunSaleDebugView().get(_request(hass))
+
+    entries = json.loads(response.body)
+    assert [e["entry_id"] for e in entries] == ["a", "b"]
+    assert [e["version"] for e in entries] == [MANIFEST_VERSION, MANIFEST_VERSION]
+
+
+async def test_get_replies_with_a_json_list_body(monkeypatch):
+    hass = _FakeHass({"a": make_coordinator()})
+    _install_ha_fakes(monkeypatch, hass, [])
+
+    response = await SunSaleDebugView().get(_request(hass))
+
+    assert response.content_type == "application/json"
+    assert isinstance(json.loads(response.body), list)
+
+
+async def test_get_builds_and_encodes_the_reply_inside_the_executor_job(monkeypatch):
+    hass = _FakeHass({"a": make_coordinator()})
+    encoded: list[bool] = []
+    built: list[bool] = []
+    _install_ha_fakes(monkeypatch, hass, encoded)
+    real_build_entry = debug_view._build_entry
+
+    def build_entry_spy(capture):
+        built.append(hass.in_executor)
+        return real_build_entry(capture)
+
+    monkeypatch.setattr(debug_view, "_build_entry", build_entry_spy)
+
+    await SunSaleDebugView().get(_request(hass))
+
+    assert built == [True], "the entry was built outside hass.async_add_executor_job"
+    assert encoded == [True], "the reply was JSON-encoded outside hass.async_add_executor_job"
+
+
+async def test_get_reads_the_live_state_on_the_loop_not_in_the_executor(monkeypatch):
+    hass = _FakeHass({"a": make_coordinator()})
+    _install_ha_fakes(monkeypatch, hass, [])
+    reads_in_executor: list[bool] = []
+    coord = hass.data[DOMAIN]["a"]
+    coord.energy_alert_status.side_effect = lambda now: (
+        reads_in_executor.append(hass.in_executor) or EnergyAlertStatus()
+    )
+    coord._current_capability.side_effect = lambda: reads_in_executor.append(hass.in_executor)
+
+    await SunSaleDebugView().get(_request(hass))
+
+    assert reads_in_executor == [False, False], "a coordinator or driver read ran in the executor"
+
+
+@pytest.mark.parametrize("builder", [_build_entry, _build_reply_body])
+def test_builder_takes_no_hass_coordinator_or_driver(builder):
+    parameters = inspect.signature(builder).parameters
+    assert not {"hass", "coordinator", "driver"} & set(parameters)
+    assert "coordinator" not in str(inspect.signature(builder))
+
+
+async def test_get_holds_the_event_loop_for_less_than_the_budget_with_a_large_history(monkeypatch):
+    coord = make_coordinator()
+    coord.data["derived_power_history"] = DerivedPowerHistory(samples=tuple(
+        DerivedPowerSample(
+            timestamp=BASE + timedelta(seconds=i),
+            ac_port_kw_signed=0.1, backup_kw=0.2, grid_net_kw_signed=0.3,
+            solar_kw=0.4, battery_kw_signed=0.5,
+        )
+        for i in range(DERIVED_SAMPLE_COUNT)
+    ))
+    hass = _FakeHass({"a": coord})
+    _install_ha_fakes(monkeypatch, hass, [])
+    started_s = time.perf_counter()
+
+    await SunSaleDebugView().get(_request(hass))
+
+    assert hass.loop_side_end_s is not None
+    loop_side_s = hass.loop_side_end_s - started_s
+    assert loop_side_s < LOOP_SIDE_BUDGET_S, f"event loop held {loop_side_s:.3f} s before the executor job"
+
+
+def test_the_captured_knobs_do_not_follow_later_changes_to_the_live_knobs():
+    coord = make_coordinator(use_standby=True)
+    capture = _capture_entry("e", coord, None, NOW)
+
+    coord.knobs.use_standby = False
+
+    assert _build_entry(capture)["pipeline"]["schedule_policy"]["use_standby"] is True

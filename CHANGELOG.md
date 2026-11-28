@@ -11,6 +11,8 @@ Any behavior-affecting change bumps the `version` in
 ## [Unreleased]
 
 ### Added
+- **The debug JSON names the sunSale version in each entry.** `GET /api/sun_sale/debug`
+  entries carry `version`, the integration's manifest version.
 - **The price level sensor can read "excess" and "emergency".** Five states now, in
   this order of precedence: `emergency`, `excess`, then the cheap / normal / expensive
   class. Excess means the battery will soon have more energy than it can use:
@@ -76,6 +78,9 @@ Any behavior-affecting change bumps the `version` in
   learned capacity and the running averages); they used to stay in `.storage`.
 
 ### Fixed
+- **The debug endpoint no longer freezes Home Assistant for about a second while it
+  builds its reply.** The event loop only captures the live readings; the reply is built
+  and JSON-encoded in an executor job.
 - **The week-ahead price forecast used a solar profile shifted by the UTC offset.**
   The sun's elevation for each local hour was computed as if the clock showed UTC, so
   the solar curve sat 2 h (winter) or 3 h (summer) off in Lithuania. The learned price

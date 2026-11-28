@@ -31,18 +31,145 @@ class SunSaleDebugView(HomeAssistantView):
     async def get(self, request: web.Request) -> web.Response:
         """Handle GET /api/sun_sale/debug; return JSON snapshot of all coordinators.
 
+        Two halves, because the snapshot is large (tens of thousands of samples)
+        and building and encoding it takes about a second: the event loop only
+        captures the live reads (:func:`_capture_entry`, anything that touches
+        ``hass``, the driver or a coordinator method), and the executor builds
+        and encodes the reply from those captured values
+        (:func:`_build_reply_body`).
+
         Args:
             request: Incoming aiohttp request.
 
         Returns:
             JSON response containing a list of coordinator state dicts.
         """
+        from homeassistant.loader import async_get_integration
+
         hass = request.app["hass"]
-        entries = [
-            _coordinator_to_dict(entry_id, coordinator)
+        integration = await async_get_integration(hass, DOMAIN)
+        version = str(integration.version) if integration.version is not None else None
+        now = datetime.now(UTC)
+        captures = [
+            _capture_entry(entry_id, coordinator, version, now)
             for entry_id, coordinator in hass.data.get(DOMAIN, {}).items()
         ]
-        return self.json(entries)
+        body = await hass.async_add_executor_job(_build_reply_body, captures)
+        return web.Response(body=body, content_type="application/json")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _EntryCapture:
+    """Everything the debug reply needs from one coordinator, read on the event loop.
+
+    The builder (:func:`_build_entry`) reads only these values, so it can run in
+    an executor thread without touching ``hass``, the driver or the coordinator.
+    ``data`` is a shallow copy of the cycle's data dict (its values are replaced
+    wholesale each cycle, never edited in place); ``config`` and ``knobs`` are
+    copies because the coordinator edits them in place.
+    """
+
+    entry_id: str
+    version: str | None
+    now: datetime
+    data: dict
+    yesterday_buckets: Any
+    config: dict
+    automation_enabled: bool
+    control_path: Any
+    export_guard: Any
+    soc_floor_guard: Any
+    mode_override: str | None
+    time_zone: str
+    holiday_country: Any
+    round_trip_efficiency: Any
+    price_source: Any
+    currency: Any
+    forecast_base_entities: list
+    inverter_entity_ids: Any
+    grid_import_power_entity_id: Any
+    grid_export_power_entity_id: Any
+    pv_power_entity_id: Any
+    solar_energy_today_entity_id: Any
+    ac_port_power_entity_id: Any
+    backup_power_entity_id: Any
+    grid_status_entity_ids: list
+    grid_available: bool | None
+    tariff_config: Any
+    energy_alert: EnergyAlertStatus
+    knobs: Any
+    export_limit_w: float
+    effective_caps: dict | None
+    last_dispatched_action: Any
+    last_dispatched_at: datetime | None
+
+
+def _capture_entry(
+    entry_id: str, coordinator: Any, version: str | None, now: datetime,
+) -> _EntryCapture:
+    """Read one coordinator's live state on the event loop; never builds the reply.
+
+    Args:
+        entry_id: Config entry id the coordinator belongs to.
+        coordinator: SunSaleCoordinator instance.
+        version: sunSale version from the manifest, or None when unknown.
+        now: Capture time, also the evaluation time of the energy alert.
+
+    Returns:
+        The captured values for :func:`_build_entry`.
+    """
+    sun_sale_config = coordinator._sun_sale_config  # noqa: SLF001
+    mode_override = coordinator.mode_override
+    yesterday_store = getattr(coordinator, "_yesterday_store", None)
+    return _EntryCapture(
+        entry_id=entry_id,
+        version=version,
+        now=now,
+        data=dict(coordinator.data or {}),
+        yesterday_buckets=yesterday_store.value if yesterday_store is not None else None,
+        config=dict(coordinator._config),  # noqa: SLF001
+        automation_enabled=coordinator.automation_enabled,
+        control_path=getattr(coordinator, "control_path", None),
+        export_guard=getattr(coordinator, "export_guard_status", None),
+        soc_floor_guard=getattr(coordinator, "soc_floor_status", None),
+        mode_override=mode_override.value if mode_override is not None else None,
+        time_zone=str(getattr(sun_sale_config, "local_tz", UTC)),
+        holiday_country=getattr(sun_sale_config, "holiday_country", None),
+        round_trip_efficiency=getattr(coordinator.battery_config, "round_trip_efficiency", None),
+        price_source=getattr(sun_sale_config, "price_source", "nordpool"),
+        currency=getattr(sun_sale_config, "currency", "EUR"),
+        forecast_base_entities=list(getattr(coordinator, "_forecast_base_entities", []) or []),
+        inverter_entity_ids=getattr(coordinator, "_inverter_entity_ids", {}),
+        grid_import_power_entity_id=getattr(coordinator, "_grid_import_power_entity_id", ""),
+        grid_export_power_entity_id=getattr(coordinator, "_grid_export_power_entity_id", ""),
+        pv_power_entity_id=getattr(coordinator, "_pv_power_entity_id", ""),
+        solar_energy_today_entity_id=getattr(coordinator, "_solar_energy_today_entity_id", ""),
+        ac_port_power_entity_id=getattr(coordinator, "_ac_port_power_entity_id", ""),
+        backup_power_entity_id=getattr(coordinator, "_backup_power_entity_id", ""),
+        grid_status_entity_ids=list(coordinator.grid_status_entity_ids),
+        grid_available=coordinator.grid_available,
+        tariff_config=coordinator.tariff_config,
+        energy_alert=coordinator.energy_alert_status(now),
+        knobs=dataclasses.replace(coordinator.knobs),
+        export_limit_w=getattr(coordinator, "_export_limit_w", DEFAULT_EXPORT_LIMIT_W),
+        effective_caps=_effective_caps_block(coordinator),
+        last_dispatched_action=coordinator.last_dispatched_action,
+        last_dispatched_at=coordinator.last_dispatched_at,
+    )
+
+
+def _build_reply_body(captures: list[_EntryCapture]) -> bytes:
+    """Build every entry and JSON-encode the list; runs in an executor thread.
+
+    Args:
+        captures: One capture per coordinator, from :func:`_capture_entry`.
+
+    Returns:
+        The reply body as UTF-8 JSON bytes (HA's encoder, as ``HomeAssistantView.json`` uses).
+    """
+    from homeassistant.helpers.json import json_bytes
+
+    return json_bytes([_build_entry(capture) for capture in captures])
 
 
 def _serialize_consumption_daily_buckets(buckets: Any) -> dict | None:
@@ -70,9 +197,16 @@ def _serialize_consumption_daily_buckets(buckets: Any) -> dict | None:
     }
 
 
-def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
-    """Serialise one coordinator's full state into a JSON-safe dict."""
-    data = coordinator.data or {}
+def _build_entry(capture: _EntryCapture) -> dict:
+    """Serialise one coordinator's captured state into a JSON-safe dict.
+
+    Args:
+        capture: Values read on the event loop by :func:`_capture_entry`.
+
+    Returns:
+        The entry dict, ``version`` included.
+    """
+    data = capture.data
 
     schedule = data.get("schedule")
     battery_state = data.get("battery_state")
@@ -97,72 +231,59 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
     observed_grid = data.get("observed_grid")
     observed_consumption = data.get("observed_consumption")
     observed_losses = data.get("observed_losses")
-    yesterday_store = getattr(coordinator, "_yesterday_store", None)
-    yesterday_buckets = yesterday_store.value if yesterday_store is not None else None
-
-    cfg = coordinator._config  # noqa: SLF001
+    yesterday_buckets = capture.yesterday_buckets
+    cfg = capture.config
     return {
-        "entry_id": entry_id,
-        "timestamp": datetime.now(UTC).isoformat(),
-        "automation_enabled": coordinator.automation_enabled,
+        "entry_id": capture.entry_id,
+        "version": capture.version,
+        "timestamp": capture.now.isoformat(),
+        "automation_enabled": capture.automation_enabled,
         # Which write path the driver picked for the forced modes (Solis:
         # ``dispatch`` = Remote Dispatch block, ``rc`` = Remote-Control
         # registers). Chosen once at setup from what the install supports, so
         # without this a support question has no way to tell which control path
         # a capture came from.
-        "control_path": getattr(coordinator, "control_path", None),
+        "control_path": capture.control_path,
         # Monitor-only battery-export guard + SoC-floor watch (see
         # docs/battery_export_guard.md). ``None`` on builds without them.
-        "export_guard": getattr(coordinator, "export_guard_status", None),
-        "soc_floor_guard": getattr(coordinator, "soc_floor_status", None),
-        "mode_override": (
-            coordinator.mode_override.value
-            if coordinator.mode_override is not None
-            else None
-        ),
+        "export_guard": capture.export_guard,
+        "soc_floor_guard": capture.soc_floor_guard,
+        "mode_override": capture.mode_override,
         "config": {
             # Local timezone (IANA name) used for all day-bucketing. Lets the
             # integration check mirror the coordinator's local-date logic for
             # the profitability peak cross-check.
-            "time_zone": str(getattr(coordinator._sun_sale_config, "local_tz", UTC)),  # noqa: SLF001
+            "time_zone": capture.time_zone,
             # Country whose public holidays form the profitability HOLIDAY class
             # (None → no holidays); the check mirrors today's class with it.
-            "holiday_country": getattr(coordinator._sun_sale_config, "holiday_country", None),  # noqa: SLF001
+            "holiday_country": capture.holiday_country,
             # Battery round-trip efficiency — the check needs it to recompute
             # the schedule's terminal valuation.
-            "round_trip_efficiency": getattr(
-                coordinator.battery_config, "round_trip_efficiency", None,
-            ),
+            "round_trip_efficiency": capture.round_trip_efficiency,
             "nordpool_entity": cfg.get(CONF_NORDPOOL_ENTITY, ""),
-            "price_source": getattr(
-                coordinator._sun_sale_config, "price_source", "nordpool"  # noqa: SLF001
-            ),
+            "price_source": capture.price_source,
             # Display-only currency code; the panel reads it for axis/tooltip
             # labels. Never affects the (currency-neutral) optimisation math.
-            "currency": getattr(
-                coordinator._sun_sale_config, "currency", "EUR"  # noqa: SLF001
-            ),
+            "currency": capture.currency,
             "solar_forecast_entity": cfg.get(CONF_SOLAR_FORECAST_ENTITY, ""),
             "solar_forecast_entity_2": cfg.get(CONF_SOLAR_FORECAST_ENTITY_2, ""),
             "solar_forecast_entities": list(cfg.get(CONF_SOLAR_FORECAST_ENTITIES) or []),
             # Device-based forecast selection: chosen forecast-integration
             # config-entry IDs and the base "today" sensors they resolved to.
             "solar_forecast_device_ids": cfg.get(CONF_SOLAR_FORECAST_DEVICE_IDS, []),
-            "solar_forecast_base_entities": list(
-                getattr(coordinator, "_forecast_base_entities", []) or []
-            ),
+            "solar_forecast_base_entities": capture.forecast_base_entities,
             # Resolved entity-ID map that feeds InverterController. Useful to
             # confirm whether the Solis auto-detect path actually landed on the
             # expected entities (vs. falling through to a legacy manual mapping).
-            "inverter_entity_ids": getattr(coordinator, "_inverter_entity_ids", {}),
-            "grid_import_power_entity_id": getattr(coordinator, "_grid_import_power_entity_id", ""),
-            "grid_export_power_entity_id": getattr(coordinator, "_grid_export_power_entity_id", ""),
-            "pv_power_entity_id": getattr(coordinator, "_pv_power_entity_id", ""),
-            "solar_energy_today_entity_id": getattr(coordinator, "_solar_energy_today_entity_id", ""),
-            "ac_port_power_entity_id": getattr(coordinator, "_ac_port_power_entity_id", ""),
-            "backup_power_entity_id": getattr(coordinator, "_backup_power_entity_id", ""),
+            "inverter_entity_ids": capture.inverter_entity_ids,
+            "grid_import_power_entity_id": capture.grid_import_power_entity_id,
+            "grid_export_power_entity_id": capture.grid_export_power_entity_id,
+            "pv_power_entity_id": capture.pv_power_entity_id,
+            "solar_energy_today_entity_id": capture.solar_energy_today_entity_id,
+            "ac_port_power_entity_id": capture.ac_port_power_entity_id,
+            "backup_power_entity_id": capture.backup_power_entity_id,
             # The entity ``inputs.grid_available`` is read from ("" when none).
-            "grid_status_entity_ids": list(coordinator.grid_status_entity_ids),
+            "grid_status_entity_ids": capture.grid_status_entity_ids,
         },
         "inputs": {
             "nordpool_prices": [
@@ -181,7 +302,7 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
             "grid_power_kw": data.get("grid_power_kw"),
             # Utility grid present (True), lost (False) or unknown (None) — the
             # driver's own status, or the user's grid-status sensor when set.
-            "grid_available": coordinator.grid_available,
+            "grid_available": capture.grid_available,
             "grid_import_power_history": {
                 "sample_count": len(grid_import_power_history.samples),
                 "samples": [
@@ -218,8 +339,8 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 ],
             } if derived_power_history is not None else None,
             "tariff_config": (
-                dataclasses.asdict(coordinator.tariff_config)
-                if coordinator.tariff_config is not None else None
+                dataclasses.asdict(capture.tariff_config)
+                if capture.tariff_config is not None else None
             ),
             "yesterday_solar": {
                 "date": yesterday_buckets.yesterday_date if yesterday_buckets else None,
@@ -273,7 +394,7 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 ],
             } if pricing is not None else None,
             "price_level": _price_level_block(price_level),
-            "energy_alert": _energy_alert_block(coordinator.energy_alert_status(datetime.now(UTC))),
+            "energy_alert": _energy_alert_block(capture.energy_alert),
             "forecast": {
                 "slot_count": len(forecast.slots),
                 **forecast.daily_totals_kwh(4),
@@ -501,39 +622,38 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 ],
             } if monthly_bill is not None else None,
             "schedule_policy": {
-                "use_standby":             bool(coordinator.knobs.use_standby),
-                "allow_grid_charging":     bool(coordinator.knobs.allow_grid_charging),
-                "allow_feed_in":           bool(coordinator.knobs.allow_feed_in),
-                "allow_discharge_to_grid": bool(coordinator.knobs.allow_discharge_to_grid),
-                "load_reserve_enabled":    bool(coordinator.knobs.load_reserve_enabled),
-                "load_reserve_days":       int(coordinator.knobs.load_reserve_days),
-                "load_reserve_extra_kwh":  round(float(coordinator.knobs.load_reserve_extra_kwh), 4),
-                "discharge_gate_enabled":  bool(coordinator.knobs.discharge_gate_enabled),
-                "overfill_boost_pct":      round(float(coordinator.knobs.overfill_boost_pct), 2),
-                "feed_in_floor_enabled":   bool(coordinator.knobs.feed_in_floor_enabled),
-                "precharge_enabled":       bool(coordinator.knobs.precharge_enabled),
-                "precharge_days":          int(coordinator.knobs.precharge_days),
-                "precharge_target_soc_pct": round(float(coordinator.knobs.precharge_target_soc_pct), 2),
-                "precharge_haircut_pct":   round(float(coordinator.knobs.precharge_haircut_pct), 2),
+                "use_standby":             bool(capture.knobs.use_standby),
+                "allow_grid_charging":     bool(capture.knobs.allow_grid_charging),
+                "allow_feed_in":           bool(capture.knobs.allow_feed_in),
+                "allow_discharge_to_grid": bool(capture.knobs.allow_discharge_to_grid),
+                "load_reserve_enabled":    bool(capture.knobs.load_reserve_enabled),
+                "load_reserve_days":       int(capture.knobs.load_reserve_days),
+                "load_reserve_extra_kwh":  round(float(capture.knobs.load_reserve_extra_kwh), 4),
+                "discharge_gate_enabled":  bool(capture.knobs.discharge_gate_enabled),
+                "overfill_boost_pct":      round(float(capture.knobs.overfill_boost_pct), 2),
+                "feed_in_floor_enabled":   bool(capture.knobs.feed_in_floor_enabled),
+                "precharge_enabled":       bool(capture.knobs.precharge_enabled),
+                "precharge_days":          int(capture.knobs.precharge_days),
+                "precharge_target_soc_pct": round(float(capture.knobs.precharge_target_soc_pct), 2),
+                "precharge_haircut_pct":   round(float(capture.knobs.precharge_haircut_pct), 2),
                 "mode_change_penalty_eur_per_kwh": round(
-                    float(coordinator.knobs.mode_change_penalty_eur_per_kwh), 6,
+                    float(capture.knobs.mode_change_penalty_eur_per_kwh), 6,
                 ),
                 "profitability_tilt_alpha": round(
-                    float(coordinator.knobs.profitability_tilt_alpha), 4,
+                    float(capture.knobs.profitability_tilt_alpha), 4,
                 ),
                 "terminal_value_discount": round(
-                    float(coordinator.knobs.terminal_value_discount), 4,
+                    float(capture.knobs.terminal_value_discount), 4,
                 ),
-                "max_discharge_to_grid_kw": coordinator.knobs.max_discharge_to_grid_kw,
+                "max_discharge_to_grid_kw": capture.knobs.max_discharge_to_grid_kw,
                 "export_limit_kw": (
-                    getattr(coordinator, "_export_limit_w", DEFAULT_EXPORT_LIMIT_W)
-                    / 1000.0
+                    capture.export_limit_w / 1000.0
                 ),
                 # The caps above are as *configured*; these are what the DP
                 # actually received after the driver's live capability reduced
                 # them. A gap between the two is a hardware shortfall, not a
                 # config error — see docs/capability_seam.md.
-                "effective": _effective_caps_block(coordinator),
+                "effective": capture.effective_caps,
             },
         },
         "outputs": {
@@ -599,12 +719,12 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                     ),
                 } if schedule.feed_in_floor is not None else None,
             } if schedule is not None else None,
-            "inverter_mode": _inverter_mode_block(data, coordinator),
+            "inverter_mode": _inverter_mode_block(data, capture.automation_enabled),
         },
-        "last_dispatched_action": coordinator.last_dispatched_action,
+        "last_dispatched_action": capture.last_dispatched_action,
         "last_dispatched_at": (
-            coordinator.last_dispatched_at.isoformat()
-            if coordinator.last_dispatched_at is not None else None
+            capture.last_dispatched_at.isoformat()
+            if capture.last_dispatched_at is not None else None
         ),
     }
 
@@ -765,12 +885,12 @@ def _reduced(configured: Any, capable: float | None) -> float | None:
     return min(conf, capable)
 
 
-def _inverter_mode_block(data: dict, coordinator: Any) -> dict:
+def _inverter_mode_block(data: dict, automation_enabled: bool) -> dict:
     """Build the ``outputs.inverter_mode`` JSON block.
 
     Args:
         data: Coordinator's per-cycle data dict.
-        coordinator: SunSaleCoordinator instance (for automation flag).
+        automation_enabled: The coordinator's automation flag.
 
     Returns:
         Dict with the observed history, the current cycle's reading, the
@@ -821,5 +941,5 @@ def _inverter_mode_block(data: dict, coordinator: Any) -> dict:
         "history": history_block,
         "plan": plan_block,
         "reading": reading_block,
-        "automation_enabled": getattr(coordinator, "automation_enabled", False),
+        "automation_enabled": automation_enabled,
     }
