@@ -30,8 +30,16 @@ Scope:
          target. When the plan so far (and the sun beyond it, less the forecast
          haircut) falls short of the target, the missing energy is valued at the
          horizon end, so the cheapest slots under the running buy average fill up.
-      3. House reserve. Target: the house load of the next days does not run on
-         expensive power. Reserved, not built.
+      3. House reserve (the Load Reserve switch). Target: the house load of the
+         next days does not run on expensive power. The load the next days' sun
+         will not cover is held at the price it saves the house later: the grid
+         kWh it spares, learned per install, times the median buy, less wear.
+         When the plan so far ends under that reserve, the cheapest slots that
+         price under that value buy the rest (the DP, with the earlier stages'
+         slots pinned, never forced slots). From here on the reserve keeps that
+         price; stages 1 and 2 keep the capped price of the refill. A GridCharge
+         the solve adds in a slot dearer than that price is a trade inside the
+         horizon, not the reserve's, and is tagged 6.
       4. Buy order. Target: the stakeholder's X kWh bought within N hours.
          Reserved, not built.
       5. Sell bar (discharge gate). Target: sell stored energy only at good
@@ -62,6 +70,7 @@ from __future__ import annotations
 
 import math
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 from enum import IntEnum
@@ -84,6 +93,7 @@ from ..contract.models import (
     DischargeGate,
     FeedInFloor,
     GenerationSeries,
+    HouseReserve,
     Precharge,
     PriceSeries,
     PriceSlot,
@@ -206,15 +216,29 @@ class _Plan(NamedTuple):
     schedule: Schedule
 
 
+class LoadReserve(NamedTuple):
+    """What the house will need from the battery after the horizon.
+
+    ``storage_kwh`` is the storage the battery spends covering the load the
+    next days' sun does not cover (the house load over the cover efficiency);
+    ``house_kwh`` is the grid energy the house would buy for the same hours.
+    Their quotient is the grid kWh a stored kWh saves.
+    """
+
+    storage_kwh: float
+    house_kwh: float
+
+
 class _Stage(IntEnum):
     """The numbered planner stages that can choose a grid slot.
 
-    3 (house reserve) and 4 (buy order) are reserved, not built: the numbers are
-    fixed here so that adding them renumbers nothing.
+    4 (buy order) is reserved, not built: the number is fixed here so that
+    adding it renumbers nothing.
     """
 
     OVERFILL = 1
     STOCK_UP = 2
+    HOUSE_RESERVE = 3
     SELL_BAR = 5
     PROFIT = 6
 
@@ -229,6 +253,7 @@ class _StageState:
     overfill_gain: float
     round_trip_gain: float
     stage_of: tuple[int | None, ...]
+    house_reserve: HouseReserve | None
 
 
 @dataclass(frozen=True)
@@ -240,26 +265,44 @@ class _Stages:
     precharge: Precharge | None
     overfill_gain: float
     round_trip_gain: float
+    house_reserve: HouseReserve | None
 
 
-def _adopt(state: _StageState, plan: _Plan, stage: _Stage) -> _StageState:
+def _adopt(
+    state: _StageState, plan: _Plan, stage: _Stage,
+    claims: Callable[[int], bool] = lambda _index: True,
+) -> _StageState:
     """Return ``state`` with ``plan`` as the plan so far, tagging its new grid slots.
 
     A slot keeps the tag of the first stage whose plan gave it a grid mode; a slot
-    an earlier stage tagged is pinned in ``plan`` and keeps its tag.
+    an earlier stage tagged is pinned in ``plan`` and keeps its tag. A solve with
+    GridCharge open also trades inside the horizon, which is the profit stage's
+    business, so a stage whose target is a quantity claims only the slots that
+    serve it: ``claims`` says per slot index, and a new GridCharge slot it does
+    not claim is tagged ``_Stage.PROFIT``.
 
     Args:
         state: The stages' hand-over before this stage.
         plan: The plan this stage chose.
         stage: The stage that solved ``plan``.
+        claims: Whether the stage's target is what put a new GridCharge in slot ``index``.
 
     Returns:
         The state with ``plan`` and the updated per-slot tags.
     """
+
+    def tag_of(index: int, slot: ScheduleSlot) -> int | None:
+        if slot.mode not in _GRID_MODES:
+            return None
+        if slot.mode is StorageMode.GridCharge and not claims(index):
+            return int(_Stage.PROFIT)
+        return int(stage)
+
     stage_of = tuple(
-        old if old is not None
-        else (int(stage) if slot.mode in _GRID_MODES else None)
-        for old, slot in zip(state.stage_of, plan.schedule.slots, strict=True)
+        old if old is not None else tag_of(index, slot)
+        for index, (old, slot) in enumerate(
+            zip(state.stage_of, plan.schedule.slots, strict=True),
+        )
     )
     return replace(state, plan=plan, stage_of=stage_of)
 
@@ -312,7 +355,7 @@ def optimize_schedule(
     profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
     terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
     max_discharge_to_grid_kw: float | None = None,
-    load_reserve_kwh: float = 0.0,
+    load_reserve: LoadReserve | None = None,
     running_average: RunningSellAverage | None = None,
     discharge_gate_enabled: bool = False,
     overfill_boost: float = DEFAULT_OVERFILL_BOOST,
@@ -360,10 +403,14 @@ def optimize_schedule(
         max_discharge_to_grid_kw: Optional AC-power cap applied only to the
             Discharge-to-grid mode; ``None`` means use hardware max. Does not
             affect discharge in SelfUse/NoExport (load cover).
-        load_reserve_kwh: Storage-side kWh of end-of-horizon charge valued at
-            the load-reserve price (what buying that house load would cost)
-            instead of the flat terminal value — see
-            :func:`estimate_load_reserve_kwh`. 0 keeps the single flat value.
+        load_reserve: The house load after the horizon (see
+            :func:`estimate_load_reserve_kwh`); ``None`` while Load Reserve is
+            off. Its storage kWh of end-of-horizon charge is valued at the
+            load-reserve price (what buying that house load would cost) instead
+            of the flat terminal value — capped at the refill cost in stages 1
+            and 2, at what the reserve saves the house from stage 3 on — and
+            stage 3 buys what the plan so far leaves short of it. 0 kWh keeps
+            the single flat value. Reported on ``Schedule.house_reserve``.
         running_average: The running sell-price average for today (see
             :mod:`pipeline.discharge_gate`). Carried into ``Schedule.gate``
             whether or not the gate is on, so the caller can persist it.
@@ -454,14 +501,30 @@ def optimize_schedule(
         profitability_score, profitability_tilt_alpha,
         terminal_value_discount,
     )
+    reserve_kwh = max(0.0, load_reserve.storage_kwh) if load_reserve is not None else 0.0
     terminal = TerminalValuation(
-        reserve_kwh=max(0.0, load_reserve_kwh),
+        reserve_kwh=reserve_kwh,
         reserve_eur_kwh=_load_reserve_value_per_kwh(
             price_series, battery_config.round_trip_efficiency,
             degradation_cost, allow_grid_charging, flat_per_kwh,
         ),
         flat_eur_kwh=flat_per_kwh,
     )
+    # What a stored kWh of the reserve saves the house from stage 3 on: the grid
+    # kWh it spares times a typical buy, less the wear of the discharge leg the
+    # DP does not charge beyond the horizon.
+    house_reserve_start: HouseReserve | None = None
+    if load_reserve is not None:
+        saving_ratio = _saving_ratio(
+            load_reserve, battery_config.round_trip_efficiency,
+        )
+        house_reserve_start = HouseReserve(
+            reserve_kwh=reserve_kwh, house_kwh=max(0.0, load_reserve.house_kwh),
+            saving_ratio=saving_ratio,
+            value_eur_kwh=_house_reserve_value_per_kwh(
+                price_series, saving_ratio, degradation_cost, flat_per_kwh,
+            ),
+        )
     # Battery energy sold below the wear of cycling it loses money on every kWh,
     # whatever the forecast says about refilling for free — so Discharge is not
     # offered in such slots at all. Feed-in is unaffected: it exports solar.
@@ -641,6 +704,43 @@ def optimize_schedule(
                 ),
             ), stocked, _Stage.STOCK_UP)
 
+        def stage_3_house_reserve(state: _StageState) -> _StageState:
+            """Stage 3, house reserve. Target: the house load of the next days does not run on expensive power.
+
+            Runs with Load Reserve on and a reserve to hold. From here on the
+            reserve is priced at what it saves the house, whether or not this
+            stage buys. When the plan so far ends under the reserve and
+            GridCharge is allowed, the cheapest slots priced under that value
+            buy the rest.
+            """
+            report = house_reserve_start
+            if report is None or reserve_kwh <= 0:
+                return replace(state, house_reserve=report)
+            repriced = replace(state.terminal, reserve_eur_kwh=report.value_eur_kwh)
+            state = replace(state, terminal=repriced, house_reserve=report)
+            if state.plan is None or StorageMode.GridCharge not in actions:
+                return state
+            end_kwh = max(
+                0.0, state.plan.schedule.slots[-1].expected_soc_after - battery_config.min_soc,
+            ) * cap_kwh
+            remainder = max(0.0, reserve_kwh - end_kwh)
+            report = replace(report, end_kwh_before=end_kwh, remainder_kwh=remainder)
+            if remainder <= 0:
+                return replace(state, house_reserve=report)
+            bought = plan(
+                repriced, solar_kwh, _pins_of(state.plan.schedule),
+                frozenset({StorageMode.Discharge}), cost_blocked, feed_in_mask,
+            )
+            # The DP buys for the reserve only where the slot's buy price is under
+            # what a stored kWh is worth less the wear of the charge leg; a dearer
+            # slot is a trade inside the horizon and is not the reserve's.
+            reserve_bar = report.value_eur_kwh - degradation_cost
+            return _adopt(
+                replace(state, house_reserve=replace(report, active=True)),
+                bought, _Stage.HOUSE_RESERVE,
+                claims=lambda index: future_slots[index].buy_eur_kwh < reserve_bar,
+            )
+
         def stage_5_sell_bar(state: _StageState) -> _StageState:
             """Stage 5, sell bar. Target: sell stored energy only at good prices.
 
@@ -689,19 +789,24 @@ def optimize_schedule(
                 )
             return state
 
-        # The step list. Stages 3 (house reserve) and 4 (buy order) are reserved:
-        # they go between 2 and 5.
-        steps = (stage_1_overfill, stage_2_stock_up, stage_5_sell_bar, stage_6_profit)
+        # The step list. Stage 4 (buy order) is reserved: it goes between 3 and 5.
+        steps = (
+            stage_1_overfill, stage_2_stock_up, stage_3_house_reserve,
+            stage_5_sell_bar, stage_6_profit,
+        )
 
+        # Stage 3 compares against the plan so far, which exists only once some
+        # stage asks for one; a reserve with GridCharge open is such a stage.
+        house_reserve_armed = reserve_kwh > 0 and StorageMode.GridCharge in actions
         base: _Plan | None = None
-        if gate_active or armed:
+        if gate_active or armed or house_reserve_armed:
             base = plan(
                 terminal, solar_kwh, None, _GRID_MODES, cost_blocked, feed_in_mask,
             )
         state = _StageState(
             plan=base, terminal=terminal, precharge=idle_precharge,
             overfill_gain=0.0, round_trip_gain=0.0,
-            stage_of=(None,) * len(future_slots),
+            stage_of=(None,) * len(future_slots), house_reserve=None,
         )
         for step in steps:
             state = step(state)
@@ -709,6 +814,7 @@ def optimize_schedule(
         return _Stages(
             _tagged(state.plan.schedule, state.stage_of), state.terminal,
             state.precharge, state.overfill_gain, state.round_trip_gain,
+            state.house_reserve,
         )
 
     stages = run_stages(feed_in_blocked)
@@ -733,6 +839,7 @@ def optimize_schedule(
             round_trip_gain_eur=stages.round_trip_gain,
         ),
         precharge=stages.precharge, feed_in_floor=floor_out,
+        house_reserve=stages.house_reserve,
     )
 
 
@@ -885,6 +992,47 @@ def _load_reserve_value_per_kwh(
     return max(value, flat_per_kwh)
 
 
+def _saving_ratio(reserve: LoadReserve, eff: float) -> float:
+    """Return the grid kWh one stored kWh of the reserve saves the house later.
+
+    Args:
+        reserve: The reserve's storage kWh and the grid kWh for the same hours.
+        eff: Round-trip efficiency; the ratio when there is no reserve to learn it from.
+
+    Returns:
+        ``house_kwh / storage_kwh``, or ``eff`` when the reserve has no storage kWh.
+    """
+    if reserve.storage_kwh <= 0:
+        return eff
+    return max(0.0, reserve.house_kwh) / reserve.storage_kwh
+
+
+def _house_reserve_value_per_kwh(
+    price_series: PriceSeries, saving_ratio: float, deg_cost: float, flat_per_kwh: float,
+) -> float:
+    """Per storage-side kWh worth of charge held for the next days' house load, from stage 3 on.
+
+    A stored kWh saves ``saving_ratio`` kWh of a later house buy at a typical buy
+    price, less the wear of the discharge leg the DP does not charge beyond the
+    horizon. The DP charges every bought storage kWh its price plus the wear of
+    the charge leg, so a slot is bought exactly when its buy price plus twice
+    the wear is under ``saving_ratio × median buy``.
+
+    Args:
+        price_series: Full price series (the plannable window, as the flat value).
+        saving_ratio: Grid kWh saved per stored kWh (:func:`_saving_ratio`).
+        deg_cost: Wear cost per storage kWh per leg (EUR/kWh).
+        flat_per_kwh: The flat terminal value.
+
+    Returns:
+        EUR per storage kWh inside the reserve — never below ``flat_per_kwh``.
+    """
+    buys = [s.buy_eur_kwh for s in price_series.plannable_slots]
+    if not buys:
+        return flat_per_kwh
+    return max(saving_ratio * median(buys) - deg_cost, flat_per_kwh)
+
+
 def _precharge_value_per_kwh(
     precharge: Precharge, deg_cost: float, flat_per_kwh: float,
 ) -> float:
@@ -958,8 +1106,8 @@ def estimate_load_reserve_kwh(
     eff: float,
     days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
     extra_kwh: float = 0.0,
-) -> float:
-    """Estimate the storage kWh the house will need from the battery after the horizon.
+) -> LoadReserve:
+    """Estimate what the house will need from the battery after the horizon.
 
     Walks the ``days × 24`` hours after ``horizon_end`` and sums the household
     house load each hour that same-hour forecast solar will not cover, at the
@@ -992,13 +1140,15 @@ def estimate_load_reserve_kwh(
         extra_kwh: Extra AC kWh to reserve on top of the uncovered load.
 
     Returns:
-        Storage-side kWh (≥ 0).
+        The storage kWh the battery spends covering it and the grid kWh the
+        house would buy for the same hours (both ≥ 0).
     """
     today = now.astimezone(local_tz).date()
     totals = _daily_solar_totals(generation, today)
     shape = _hourly_solar_shape(generation, local_tz, today)
 
     shortfall_storage_kwh = 0.0
+    shortfall_house_kwh = 0.0
     for i in range(days * 24):
         t = horizon_end + timedelta(hours=i)
         local = t.astimezone(local_tz)
@@ -1009,8 +1159,12 @@ def estimate_load_reserve_kwh(
         cover_eff = base_load_profile.cover_efficiency_at(t, local_tz, eff)
         uncovered_ac = max(0.0, base_load_profile.house_load_at(t, local_tz) - solar)
         shortfall_storage_kwh += uncovered_ac / cover_eff if cover_eff > 0 else uncovered_ac
+        shortfall_house_kwh += uncovered_ac
     extra_ac = max(0.0, extra_kwh)
-    return shortfall_storage_kwh + (extra_ac / eff if eff > 0 else extra_ac)
+    return LoadReserve(
+        storage_kwh=shortfall_storage_kwh + (extra_ac / eff if eff > 0 else extra_ac),
+        house_kwh=shortfall_house_kwh + extra_ac,
+    )
 
 
 def sun_only_peak_soc(

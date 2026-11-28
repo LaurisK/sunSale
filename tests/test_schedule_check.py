@@ -112,7 +112,9 @@ def _terminal_snap(terminal: dict, *, enabled: bool = True) -> Snapshot:
     return snap
 
 
-_GOOD_TERMINAL = {"flat_eur_kwh": 0.1125, "reserve_eur_kwh": 0.14, "reserve_kwh": 40.0}
+# With a reserve to hold the reserve is priced at what it saves the house later
+# (0.9 x median buy 0.25 - wear 0.04 = 0.185), not at the capped refill price (0.14).
+_GOOD_TERMINAL = {"flat_eur_kwh": 0.1125, "reserve_eur_kwh": 0.185, "reserve_kwh": 40.0}
 
 
 def test_terminal_recompute_passes() -> None:
@@ -120,14 +122,14 @@ def test_terminal_recompute_passes() -> None:
     result = check_schedule(_terminal_snap(dict(_GOOD_TERMINAL)))
     assert result.terminal is not None
     assert result.terminal.computed_flat_eur_kwh == pytest.approx(0.1125)
-    assert result.terminal.computed_reserve_eur_kwh == pytest.approx(0.14)
+    assert result.terminal.computed_reserve_eur_kwh == pytest.approx(0.185)
     assert result.terminal.computed_reserve_kwh == pytest.approx(40.0)
     assert result.overall_ok is True
 
 
 def test_terminal_price_mismatch_flagged() -> None:
     """A wrong reserve price fails the check."""
-    result = check_schedule(_terminal_snap({**_GOOD_TERMINAL, "reserve_eur_kwh": 0.225}))
+    result = check_schedule(_terminal_snap({**_GOOD_TERMINAL, "reserve_eur_kwh": 0.14}))
     assert result.overall_ok is False
     assert "terminal" in result.mismatches
 
@@ -147,7 +149,9 @@ def test_reserve_held_with_switch_off_flagged() -> None:
 def test_switch_off_zero_reserve_passes() -> None:
     """Switch off, reserve 0: prices still checked, size not recomputed."""
     result = check_schedule(
-        _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 0.0}, enabled=False),
+        _terminal_snap(
+            {**_GOOD_TERMINAL, "reserve_kwh": 0.0, "reserve_eur_kwh": 0.14}, enabled=False,
+        ),
     )
     assert result.overall_ok is True
     assert result.terminal.computed_reserve_kwh is None
@@ -165,8 +169,12 @@ def test_terminal_recompute_honours_days_and_extra() -> None:
 
 
 def test_terminal_recompute_spends_the_drain_per_house_load_kwh() -> None:
-    """House load 0.3 kW over drain 0.5 kW: 72 h x 0.3 kWh at 0.6 per storage kWh = 36 storage kWh."""
-    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 36.0})
+    """House load 0.3 kW over drain 0.5 kW: 72 h x 0.3 kWh at 0.6 per storage kWh = 36 storage kWh.
+
+    At ratio 0.6 the house value (0.6 x 0.25 - 0.04 = 0.11) is under the flat value
+    0.1125, which is the floor, and the capped refill price 0.14 does not apply.
+    """
+    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 36.0, "reserve_eur_kwh": 0.1125})
     for slot in snap.debug["pipeline"]["base_load_profile"]["slots"]:
         slot["house_load_kw"] = 0.3
     result = check_schedule(snap)
@@ -196,6 +204,94 @@ def test_terminal_recompute_skips_days_without_forecast() -> None:
     result = check_schedule(snap)
     assert result.terminal.computed_reserve_kwh == pytest.approx(expected)
     assert result.overall_ok is True
+
+
+# ---------------------------------------------------------------------------
+# House reserve (stage 3)
+# ---------------------------------------------------------------------------
+
+# _terminal_snap's inputs: 72 h x 0.5 kW house load = 36 grid kWh for 40 storage kWh
+# (ratio 0.9), median buy 0.25, wear 0.04 -> value 0.9 x 0.25 - 0.04 = 0.185.
+_GOOD_HOUSE_RESERVE = {
+    "active": True, "reserve_kwh": 40.0, "house_kwh": 36.0, "saving_ratio": 0.9,
+    "value_eur_kwh": 0.185, "end_kwh_before": 10.0, "remainder_kwh": 30.0,
+}
+
+
+def _house_reserve_snap(block: dict | None, *, buy_of_stage_3_slot: float = 0.10,
+                        enabled: bool = True) -> Snapshot:
+    """Terminal snapshot whose one schedule slot is a stage-3 GridCharge priced ``buy_of_stage_3_slot``."""
+    snap = _terminal_snap(dict(_GOOD_TERMINAL), enabled=enabled)
+    schedule = snap.debug["outputs"]["schedule"]
+    slot = schedule["slots"][0]
+    slot.update({"mode": "grid_charge", "stage": 3})
+    schedule["house_reserve"] = block
+    snap.debug["pipeline"]["pricing"]["slots"][3].update(
+        {"start": slot["start"], "buy": buy_of_stage_3_slot},
+    )
+    return snap
+
+
+def test_house_reserve_recompute_passes() -> None:
+    result = check_schedule(_house_reserve_snap(dict(_GOOD_HOUSE_RESERVE)))
+    assert result.house_reserve is not None
+    assert result.house_reserve.computed_house_kwh == pytest.approx(36.0)
+    assert result.house_reserve.computed_saving_ratio == pytest.approx(0.9)
+    assert result.house_reserve.computed_value_eur_kwh == pytest.approx(0.185)
+    assert result.overall_ok is True
+
+
+@pytest.mark.parametrize(
+    ("field", "wrong"),
+    [("house_kwh", 20.0), ("saving_ratio", 0.5), ("value_eur_kwh", 0.30),
+     ("remainder_kwh", 5.0)],
+)
+def test_house_reserve_figure_mismatch_flagged(field, wrong) -> None:
+    result = check_schedule(_house_reserve_snap({**_GOOD_HOUSE_RESERVE, field: wrong}))
+    assert result.overall_ok is False
+    assert "house_reserve" in result.mismatches
+
+
+def test_a_stage_3_slot_buying_above_value_minus_wear_fails() -> None:
+    """Value 0.185 - wear 0.04 = 0.145: a slot at 0.20 is over the bar."""
+    result = check_schedule(_house_reserve_snap(dict(_GOOD_HOUSE_RESERVE), buy_of_stage_3_slot=0.20))
+    assert result.overall_ok is False
+    assert result.house_reserve.buys_above_value == 1
+
+
+def test_a_stage_3_slot_at_the_bar_passes() -> None:
+    result = check_schedule(_house_reserve_snap(dict(_GOOD_HOUSE_RESERVE), buy_of_stage_3_slot=0.145))
+    assert result.overall_ok is True
+
+
+def test_a_trade_priced_over_the_bar_and_tagged_6_passes() -> None:
+    """Only slots tagged 3 are held to the bar: an in-horizon trade is tagged 6."""
+    snap = _house_reserve_snap(dict(_GOOD_HOUSE_RESERVE), buy_of_stage_3_slot=0.20)
+    snap.debug["outputs"]["schedule"]["slots"][0]["stage"] = 6
+    assert check_schedule(snap).overall_ok is True
+
+
+def test_a_stage_3_slot_while_the_stage_is_inactive_fails() -> None:
+    result = check_schedule(_house_reserve_snap({**_GOOD_HOUSE_RESERVE, "active": False}))
+    assert result.overall_ok is False
+
+
+def test_a_stage_3_slot_without_a_report_fails() -> None:
+    result = check_schedule(_house_reserve_snap(None))
+    assert result.overall_ok is False
+    assert "house_reserve" in result.mismatches
+
+
+def test_a_house_reserve_report_with_load_reserve_off_fails() -> None:
+    snap = _house_reserve_snap(
+        {**_GOOD_HOUSE_RESERVE, "active": False}, enabled=False,
+    )
+    snap.debug["outputs"]["schedule"]["slots"][0].pop("stage")
+    snap.debug["outputs"]["schedule"]["slots"][0]["mode"] = "Self-Use"
+    snap.debug["outputs"]["schedule"]["terminal"] = {
+        **_GOOD_TERMINAL, "reserve_kwh": 0.0, "reserve_eur_kwh": 0.14,
+    }
+    assert check_schedule(snap).overall_ok is False
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +658,7 @@ def test_a_grid_slot_tagged_with_a_built_stage_passes(stage) -> None:
     assert result.overall_ok is True
 
 
-@pytest.mark.parametrize("stage", [..., None, 0, 3, 4, 7])
+@pytest.mark.parametrize("stage", [..., None, 0, 4, 7])
 def test_a_grid_slot_without_a_built_stage_fails(stage) -> None:
     result = check_schedule(_stage_snap(stage))
     assert result.overall_ok is False

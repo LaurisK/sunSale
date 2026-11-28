@@ -16,10 +16,11 @@ from .snapshot import Snapshot
 _SPILLOVER_TOL_KWH = 1e-3
 
 # The modes in which the battery trades with the grid, and the planner stages
-# that may choose them (1 overfill, 2 stock-up, 5 sell bar, 6 profit; 3 and 4
-# are reserved, not built).
+# that may choose them (1 overfill, 2 stock-up, 3 house reserve, 5 sell bar,
+# 6 profit; 4 is reserved, not built).
 _GRID_MODE_VALUES = frozenset({"grid_charge", "discharge"})
-_BUILT_STAGES = frozenset({1, 2, 5, 6})
+_BUILT_STAGES = frozenset({1, 2, 3, 5, 6})
+_HOUSE_RESERVE_STAGE = 3
 
 
 def _utc(iso: str) -> datetime | None:
@@ -47,6 +48,7 @@ class ScheduleCheckResult:
     gate: GateCheck | None = None
     precharge: PrechargeCheck | None = None
     feed_in_floor: FeedInFloorCheck | None = None
+    house_reserve: HouseReserveCheck | None = None
 
 
 # Tolerances for the terminal recompute. Prices reach the debug view rounded to
@@ -106,6 +108,25 @@ class PrechargeCheck:
 
 
 @dataclass
+class HouseReserveCheck:
+    """Declared stage-3 (house reserve) figures vs what the snapshot's inputs imply."""
+
+    enabled: bool = False
+    active: bool = False
+    declared_house_kwh: float = 0.0
+    computed_house_kwh: float | None = None
+    declared_saving_ratio: float = 0.0
+    computed_saving_ratio: float | None = None
+    declared_value_eur_kwh: float = 0.0
+    computed_value_eur_kwh: float | None = None
+    stage_3_slots: int = 0
+    buys_above_value: int = 0
+    problems: list[str] = field(default_factory=list)
+    skip_reason: str = ""
+    ok: bool = True
+
+
+@dataclass
 class FeedInFloorCheck:
     """Declared feed-in-floor state vs the prices and plan it implies."""
 
@@ -122,8 +143,8 @@ class FeedInFloorCheck:
 def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
     """Validate schedule slot ordering and summed profit matches the declared total.
 
-    Every GridCharge / Discharge slot must name the stage that chose it (1, 2, 5
-    or 6; 3 and 4 are reserved, not built).
+    Every GridCharge / Discharge slot must name the stage that chose it (1, 2, 3,
+    5 or 6; 4 is reserved, not built).
 
     Args:
         snap: Coordinator snapshot containing outputs.schedule.
@@ -240,6 +261,17 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
         )
         if not result.precharge.ok:
             result.mismatches.append("precharge")
+            result.overall_ok = False
+
+    house_reserve = schedule.get("house_reserve")
+    if house_reserve is not None or any(
+        row.get("stage") == _HOUSE_RESERVE_STAGE for row in slots
+    ):
+        result.house_reserve = _check_house_reserve(
+            snap, house_reserve or {}, schedule.get("terminal") or {}, slots, policy,
+        )
+        if not result.house_reserve.ok:
+            result.mismatches.append("house_reserve")
             result.overall_ok = False
 
     floor = schedule.get("feed_in_floor")
@@ -509,9 +541,13 @@ def _check_terminal(
     Mirrors ``pipeline.schedule`` independently: the flat value is the median
     positive plannable sell × efficiency × profitability tilt × discount; the
     reserve price is efficiency × median plannable buy, capped at cheapest buy
-    + wear when grid charging is allowed, never below the flat value; the
-    reserve size is the next ``load_reserve_days`` days' baseload not covered by
-    same-hour forecast solar, plus the extra kWh, divided by efficiency.
+    + wear when grid charging is allowed, never below the flat value (the price
+    stages 1 and 2 hold it at); with a reserve to hold, the declared price is
+    what the reserve saves the house instead (``_house_reserve_value``,
+    stage 3 on); the reserve size is the next
+    ``load_reserve_days`` days' house load not covered by same-hour forecast
+    solar, at the storage the battery spends per kWh of it, plus the extra kWh
+    divided by efficiency.
 
     Args:
         snap: Coordinator snapshot.
@@ -556,27 +592,160 @@ def _check_terminal(
         reserve_price = min(reserve_price, min(buys) + deg)
     tc.computed_reserve_eur_kwh = max(reserve_price, flat)
 
-    tc.ok = (
-        abs(tc.computed_flat_eur_kwh - tc.declared_flat_eur_kwh) <= _EUR_TOL
-        and abs(tc.computed_reserve_eur_kwh - tc.declared_reserve_eur_kwh) <= _EUR_TOL
-    )
+    reserve_ok = True
     if tc.enabled:
-        tc.computed_reserve_kwh = _recompute_reserve_kwh(
+        reserve = _recompute_reserve(
             snap, slots, eff,
             days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
             extra_kwh=policy.get("load_reserve_extra_kwh") or 0.0,
         )
-        if tc.computed_reserve_kwh is None:
+        if reserve is None:
             tc.skip_reason = "reserve size not recomputable (forecast/baseload missing)"
-        elif abs(tc.computed_reserve_kwh - tc.declared_reserve_kwh) > _KWH_TOL:
-            tc.ok = False
+        else:
+            tc.computed_reserve_kwh = reserve[0]
+            reserve_ok = abs(reserve[0] - tc.declared_reserve_kwh) <= _KWH_TOL
+            if reserve[0] > 0:
+                tc.computed_reserve_eur_kwh = _house_reserve_value(
+                    reserve, eff, buys,
+                    snap.pipeline.get("degradation_cost_per_kwh") or 0.0, flat,
+                )
+
+    tc.ok = (
+        abs(tc.computed_flat_eur_kwh - tc.declared_flat_eur_kwh) <= _EUR_TOL
+        and abs(tc.computed_reserve_eur_kwh - tc.declared_reserve_eur_kwh) <= _EUR_TOL
+        and reserve_ok
+    )
     return tc
 
 
-def _recompute_reserve_kwh(
+def _house_reserve_value(
+    reserve: tuple[float, float], eff: float, buys: list[float], wear: float, flat: float,
+) -> float:
+    """Return what a stored kWh of the reserve is worth from stage 3 on.
+
+    Mirrors ``pipeline.schedule``: the grid kWh a stored kWh saves (house kWh
+    over storage kWh, ``eff`` with no reserve) times the median plannable buy,
+    less the discharge-leg wear, never below the flat value.
+
+    Args:
+        reserve: The reserve's (storage kWh, grid kWh for the same hours).
+        eff: Round-trip efficiency.
+        buys: Plannable buy prices.
+        wear: Wear cost per storage kWh per leg (EUR/kWh).
+        flat: The flat terminal value.
+
+    Returns:
+        EUR per storage kWh.
+    """
+    ratio = reserve[1] / reserve[0] if reserve[0] > 0 else eff
+    return max(ratio * median(buys) - wear, flat)
+
+
+def _check_house_reserve(
+    snap: Snapshot, house_reserve: dict, terminal: dict, slots: list[dict], policy: dict,
+) -> HouseReserveCheck:
+    """Cross-check stage 3's declared figures against the snapshot's inputs.
+
+    Recomputes the reserve's grid kWh, the saving ratio (grid kWh per storage
+    kWh) and the value ``max(ratio × median plannable buy − wear, flat)`` from
+    the base-load profile, the forecast and the prices, and holds the plan to
+    what the stage promises: every slot tagged 3 is a GridCharge priced at or
+    under ``value − wear`` (the planner tags a GridCharge dearer than that 6, an
+    in-horizon trade), and none is tagged 3 unless the stage was active.
+
+    Args:
+        snap: Coordinator snapshot.
+        house_reserve: ``outputs.schedule.house_reserve`` block (empty when absent).
+        terminal: ``outputs.schedule.terminal`` block.
+        slots: ``outputs.schedule.slots`` rows.
+        policy: ``pipeline.schedule_policy`` block.
+
+    Returns:
+        HouseReserveCheck with the declared and recomputed figures and any broken invariant.
+    """
+    hc = HouseReserveCheck(
+        enabled=bool(policy.get("load_reserve_enabled")),
+        active=bool(house_reserve.get("active")),
+        declared_house_kwh=house_reserve.get("house_kwh") or 0.0,
+        declared_saving_ratio=house_reserve.get("saving_ratio") or 0.0,
+        declared_value_eur_kwh=house_reserve.get("value_eur_kwh") or 0.0,
+    )
+    stage_rows = [r for r in slots if r.get("stage") == _HOUSE_RESERVE_STAGE]
+    hc.stage_3_slots = len(stage_rows)
+    if not house_reserve:
+        hc.problems.append(f"{hc.stage_3_slots} stage-3 slot(s) with no house reserve reported")
+        hc.ok = False
+        return hc
+    if not hc.enabled:
+        hc.problems.append("house reserve reported while Load Reserve is off")
+    if stage_rows and not hc.active:
+        hc.problems.append(f"{hc.stage_3_slots} stage-3 slot(s) while the stage is inactive")
+    if any(r.get("mode") != "grid_charge" for r in stage_rows):
+        hc.problems.append("a stage-3 slot is not a GridCharge")
+
+    reserve_kwh = house_reserve.get("reserve_kwh") or 0.0
+    end_before = house_reserve.get("end_kwh_before")
+    if end_before is not None and abs(
+        (house_reserve.get("remainder_kwh") or 0.0) - max(0.0, reserve_kwh - end_before),
+    ) > _KWH_TOL:
+        hc.problems.append("remainder is not the reserve less the energy the plan ends with")
+
+    eff = snap.config.get("round_trip_efficiency")
+    pricing = snap.pipeline.get("pricing") or {}
+    rows = [r for r in pricing.get("slots") or [] if r.get("priced") or r.get("forecast")]
+    reserve = (
+        _recompute_reserve(
+            snap, slots, eff,
+            days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
+            extra_kwh=policy.get("load_reserve_extra_kwh") or 0.0,
+        ) if eff is not None else None
+    )
+    if reserve is None or eff is None or not rows:
+        hc.skip_reason = "reserve not recomputable (efficiency, prices, forecast or base load missing)"
+        hc.ok = not hc.problems
+        return hc
+
+    wear = snap.pipeline.get("degradation_cost_per_kwh") or 0.0
+    hc.computed_house_kwh = reserve[1]
+    hc.computed_saving_ratio = reserve[1] / reserve[0] if reserve[0] > 0 else eff
+    hc.computed_value_eur_kwh = _house_reserve_value(
+        reserve, eff, [r["buy"] for r in rows], wear, terminal.get("flat_eur_kwh") or 0.0,
+    )
+    if abs(hc.computed_house_kwh - hc.declared_house_kwh) > _KWH_TOL:
+        hc.problems.append(
+            f"house kWh {hc.declared_house_kwh:.3f}, recomputed {hc.computed_house_kwh:.3f}",
+        )
+    if abs(hc.computed_saving_ratio - hc.declared_saving_ratio) > _EUR_TOL:
+        hc.problems.append(
+            f"saving ratio {hc.declared_saving_ratio:.4f}, recomputed "
+            f"{hc.computed_saving_ratio:.4f}",
+        )
+    if abs(hc.computed_value_eur_kwh - hc.declared_value_eur_kwh) > _EUR_TOL:
+        hc.problems.append(
+            f"value {hc.declared_value_eur_kwh:.4f}, recomputed {hc.computed_value_eur_kwh:.4f}",
+        )
+
+    buy_at = {
+        _utc(r["start"]): r["buy"] for r in pricing.get("slots") or []
+        if r.get("start") is not None and r.get("buy") is not None
+    }
+    for row in stage_rows:
+        buy = buy_at.get(_utc(row["start"]))
+        if buy is not None and buy > hc.computed_value_eur_kwh - wear + _EUR_TOL:
+            hc.buys_above_value += 1
+    if hc.buys_above_value:
+        hc.problems.append(
+            f"{hc.buys_above_value} stage-3 slot(s) buy above value - wear "
+            f"{hc.computed_value_eur_kwh - wear:.4f}",
+        )
+    hc.ok = not hc.problems
+    return hc
+
+
+def _recompute_reserve(
     snap: Snapshot, slots: list[dict], eff: float, *, days: int, extra_kwh: float,
-) -> float | None:
-    """Recompute the load-reserve size from the snapshot's forecast and baseload.
+) -> tuple[float, float] | None:
+    """Recompute the load reserve from the snapshot's forecast and base load.
 
     Args:
         snap: Coordinator snapshot.
@@ -586,7 +755,8 @@ def _recompute_reserve_kwh(
         extra_kwh: Extra AC kWh reserved on top of the house load.
 
     Returns:
-        Storage-side kWh, or None when an input is missing.
+        The storage kWh and the grid kWh the house would buy for the same hours,
+        or None when an input is missing.
     """
     forecast = snap.pipeline.get("forecast")
     base_load = snap.pipeline.get("base_load_profile")
@@ -620,6 +790,7 @@ def _recompute_reserve_kwh(
 
     horizon_end = datetime.fromisoformat(slots[-1]["end"])
     shortfall_storage = 0.0
+    shortfall_house = 0.0
     for i in range(days * 24):
         local = (horizon_end + timedelta(hours=i)).astimezone(tz)
         total = totals.get(local.date(), 0.0)
@@ -628,7 +799,11 @@ def _recompute_reserve_kwh(
         solar = shape[local.hour] * total
         load_kw, cover = load_by_hour.get(local.hour, (0.0, eff))
         shortfall_storage += max(0.0, load_kw - solar) / cover
-    return shortfall_storage + max(0.0, extra_kwh) / eff
+        shortfall_house += max(0.0, load_kw - solar)
+    return (
+        shortfall_storage + max(0.0, extra_kwh) / eff,
+        shortfall_house + max(0.0, extra_kwh),
+    )
 
 
 class ScheduleSlotsTable(Static):
@@ -835,6 +1010,27 @@ class ScheduleCheckWidget(Static):
                     f"  precharge: [{p_style}]{p_state}[/{p_style}]"
                     + (f"  ({'; '.join(pre.problems)})" if pre.problems else "")
                     + (f"  ({pre.skip_reason})" if pre.skip_reason else ""),
+                    markup=True,
+                )
+            hr = sc.house_reserve
+            if hr is not None:
+                h_style = "green" if hr.ok else "red"
+                if not hr.enabled:
+                    h_state = "load reserve off"
+                elif hr.active:
+                    h_state = (
+                        f"value {hr.declared_value_eur_kwh:.4f}€, ratio "
+                        f"{hr.declared_saving_ratio:.2f}, {hr.stage_3_slots} slot(s) bought"
+                    )
+                else:
+                    h_state = (
+                        f"value {hr.declared_value_eur_kwh:.4f}€, ratio "
+                        f"{hr.declared_saving_ratio:.2f}, nothing to buy"
+                    )
+                yield Static(
+                    f"  house reserve: [{h_style}]{h_state}[/{h_style}]"
+                    + (f"  ({'; '.join(hr.problems)})" if hr.problems else "")
+                    + (f"  ({hr.skip_reason})" if hr.skip_reason else ""),
                     markup=True,
                 )
             yield _SocSparkline(soc_values)

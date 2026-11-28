@@ -22,7 +22,7 @@ from custom_components.sun_sale.inbound.pricing import build_price_series
 from custom_components.sun_sale.pipeline import schedule as schedule_module
 from custom_components.sun_sale.pipeline.battery import degradation_cost_per_kwh
 from custom_components.sun_sale.pipeline.calculation import calculate
-from custom_components.sun_sale.pipeline.schedule import optimize_schedule
+from custom_components.sun_sale.pipeline.schedule import LoadReserve, optimize_schedule
 from tests.conftest import (
     BASE_DT,
     default_battery_config,
@@ -93,7 +93,8 @@ _POLICIES = {
     },
     "floor_guard_reruns_stages": {
         "running_average": SELL_AVERAGE, "feed_in_floor_enabled": True,
-        "discharge_gate_enabled": True, "precharge": _PRECHARGE, "load_reserve_kwh": 2.0,
+        "discharge_gate_enabled": True, "precharge": _PRECHARGE,
+        "load_reserve": LoadReserve(storage_kwh=2.0, house_kwh=1.8),
     },
 }
 

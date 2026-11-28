@@ -27,6 +27,7 @@ from custom_components.sun_sale.inbound.pricing import build_price_series
 from custom_components.sun_sale.pipeline.battery import degradation_cost_per_kwh
 from custom_components.sun_sale.pipeline.calculation import calculate
 from custom_components.sun_sale.pipeline.schedule import (
+    LoadReserve,
     _load_reserve_value_per_kwh,
     estimate_load_reserve_kwh,
     optimize_schedule,
@@ -987,7 +988,7 @@ def _run_reserve(prices, load_reserve_kwh, *, soc=0.90, allow_grid_charging=Fals
     return optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         allow_grid_charging=allow_grid_charging,
-        load_reserve_kwh=load_reserve_kwh,
+        load_reserve=LoadReserve(storage_kwh=load_reserve_kwh, house_kwh=0.9 * load_reserve_kwh),
     )
 
 
@@ -1021,11 +1022,15 @@ def test_load_reserve_holds_the_reserve_and_sells_only_the_rest():
 
 
 def test_cheap_grid_refill_keeps_the_evening_sale():
-    """Grid charging on + a cheap night caps the reserve at the refill cost."""
+    """Grid charging on + a cheap night caps the stage 1-2 reserve price at the refill cost."""
     prices = _evening_peak_prices(night_spot=0.0)
+    series = build_price_series(prices, default_tariff_config(), now=NOW)
+    assert (
+        _load_reserve_value_per_kwh(series, 0.9, 0.04, True, 0.0)
+        < _load_reserve_value_per_kwh(series, 0.9, 0.04, False, 0.0)
+    )
     held = _run_reserve(prices, 8.0, allow_grid_charging=False)
     sold = _run_reserve(prices, 8.0, allow_grid_charging=True)
-    assert sold.terminal.reserve_eur_kwh < held.terminal.reserve_eur_kwh
     evening = [s for s in sold.slots if 13 <= s.start.hour <= 20]
     assert any(s.mode is StorageMode.Discharge for s in evening)
     assert sold.slots[-1].expected_soc_after < held.slots[-1].expected_soc_after
@@ -1063,7 +1068,7 @@ def test_estimate_load_reserve_hand_computed_two_days():
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
         now=NOW, local_tz=UTC, eff=0.9, days=2,
-    )
+    ).storage_kwh
     # d2: 4 sunny hours at 0.1 kW → 20×0.5 + 4×0.4 = 11.6
     # d3: 4 sunny hours at 0.2 kW → 20×0.5 + 4×0.3 = 11.2
     assert reserve == pytest.approx((11.6 + 11.2) / 0.9)
@@ -1075,7 +1080,7 @@ def test_reserve_of_dark_hours_is_the_drain_when_the_load_is_below_it():
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(0.30, house_load_kw=0.18), horizon_end=NOW + timedelta(days=2),
         now=NOW, local_tz=UTC, eff=0.9, days=1,
-    )
+    ).storage_kwh
     assert reserve == pytest.approx(20 * 0.30)
 
 
@@ -1086,7 +1091,7 @@ def test_big_solar_next_days_reserve_only_the_nights():
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
         now=NOW, local_tz=UTC, eff=0.9,
-    )
+    ).storage_kwh
     assert reserve == pytest.approx(3 * 20 * 0.5 / 0.9)
 
 
@@ -1096,7 +1101,7 @@ def test_missing_day_totals_are_skipped_not_guessed():
     reserve = estimate_load_reserve_kwh(
         short, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
         now=NOW, local_tz=UTC, eff=0.9,
-    )
+    ).storage_kwh
     # Only d2 counts: 20 dark hours × 0.5 kW.
     assert reserve == pytest.approx(20 * 0.5 / 0.9)
 
@@ -1107,7 +1112,7 @@ def test_no_forecast_at_all_reserves_only_the_extra():
         GenerationSeries(slots=()), _flat_baseload(0.5),
         horizon_end=NOW + timedelta(days=1), now=NOW, local_tz=UTC, eff=1.0,
         extra_kwh=7.0,
-    )
+    ).storage_kwh
     assert reserve == pytest.approx(7.0)
 
 
@@ -1115,8 +1120,8 @@ def test_extra_kwh_adds_on_top_of_the_uncovered_load():
     """Extra AC kWh (an EV charge) converts to storage kWh like the load."""
     gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0)
     kwargs = dict(horizon_end=NOW + timedelta(days=2), now=NOW, local_tz=UTC, eff=0.9)
-    base = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), **kwargs)
-    with_ev = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), extra_kwh=18.0, **kwargs)
+    base = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), **kwargs).storage_kwh
+    with_ev = estimate_load_reserve_kwh(gen, _flat_baseload(0.5), extra_kwh=18.0, **kwargs).storage_kwh
     assert with_ev - base == pytest.approx(18.0 / 0.9)
 
 
@@ -1127,7 +1132,7 @@ def test_days_beyond_the_forecast_are_skipped():
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
         now=NOW, local_tz=UTC, eff=0.9, days=6,
-    )
+    ).storage_kwh
     # d2–d6: 4 sunny hours fully covered, 20 dark hours at 0.5 kW; d7 skipped.
     assert reserve == pytest.approx(5 * 20 * 0.5 / 0.9)
 
@@ -1205,7 +1210,7 @@ def test_load_reserve_across_a_clock_change_covers_each_real_hour_once(horizon_e
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(_RESERVE_LOAD_KW), horizon_end=horizon_end_utc, now=now,
         local_tz=_VILNIUS, eff=1.0, days=days,
-    )
+    ).storage_kwh
     assert reserve == pytest.approx(days * 24 * _RESERVE_LOAD_KW)
 
 

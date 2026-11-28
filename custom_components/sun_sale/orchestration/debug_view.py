@@ -716,6 +716,18 @@ def _build_entry(capture: _EntryCapture) -> dict:
                         if schedule.precharge.average is not None else None
                     ),
                 } if schedule.precharge is not None else None,
+                "house_reserve": {
+                    "active": schedule.house_reserve.active,
+                    "reserve_kwh": round(schedule.house_reserve.reserve_kwh, 4),
+                    "house_kwh": round(schedule.house_reserve.house_kwh, 4),
+                    "saving_ratio": round(schedule.house_reserve.saving_ratio, 4),
+                    "value_eur_kwh": round(schedule.house_reserve.value_eur_kwh, 6),
+                    "end_kwh_before": (
+                        round(schedule.house_reserve.end_kwh_before, 4)
+                        if schedule.house_reserve.end_kwh_before is not None else None
+                    ),
+                    "remainder_kwh": round(schedule.house_reserve.remainder_kwh, 4),
+                } if schedule.house_reserve is not None else None,
                 "feed_in_floor": {
                     "active": schedule.feed_in_floor.active,
                     "overfill": schedule.feed_in_floor.overfill,

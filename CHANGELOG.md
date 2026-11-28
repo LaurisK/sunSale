@@ -21,6 +21,13 @@ Any behavior-affecting change bumps the `version` in
   plan schedules no discharge until it reports more. The debug view shows the limits
   and the battery legs the last plan used under `pipeline.schedule_policy.effective`,
   and the capability deep check verifies the plan's legs against the BMS limits.
+- **With Load Reserve on, the planner buys the energy the next days' house load needs
+  whenever a slot is cheaper than what that energy saves the house later.** The saving
+  is learned per install: it is lower than the battery's efficiency, because the
+  inverter draws its own ~0.1 kW only while it supplies the house. It no longer sells
+  that reserve for less than that saving. The debug view shows the stage under
+  `outputs.schedule.house_reserve`, tags the slots it chose with stage 3, and the
+  schedule deep check recomputes it.
 - **The debug JSON names the sunSale version in each entry.** `GET /api/sun_sale/debug`
   entries carry `version`, the integration's manifest version.
 - **The price level sensor can read "excess" and "emergency".** Five states now, in
@@ -55,7 +62,7 @@ Any behavior-affecting change bumps the `version` in
   timeout.** Both can be set by hand when the entities are not auto-detected.
 - **The debug view names, for every charge-from-grid and discharge-to-grid slot, the
   stage that chose it.** `outputs.schedule.slots[].stage` is 1 (overfill), 2 (stock-up),
-  5 (sell bar) or 6 (profit), and `null` for every other slot. The schedule deep check
+  3 (house reserve), 5 (sell bar) or 6 (profit), and `null` for every other slot. The schedule deep check
   fails a grid slot that carries none of them.
 
 ### Changed

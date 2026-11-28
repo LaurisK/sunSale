@@ -30,6 +30,7 @@ from custom_components.sun_sale.contract.models import (
     ExcessTrigger,
     FeedInFloor,
     GenerationSeries,
+    HouseReserve,
     Precharge,
     PriceSeries,
     RunningBuyAverage,
@@ -112,6 +113,7 @@ def make_coordinator(
     gate: DischargeGate | None = None,
     precharge: Precharge | None = None,
     feed_in_floor: FeedInFloor | None = None,
+    house_reserve: HouseReserve | None = None,
     feed_in_floor_enabled: bool = False,
     grid_available: bool | None = None,
     grid_status_entity_ids: tuple[str, ...] = (),
@@ -157,6 +159,7 @@ def make_coordinator(
         gate=gate,
         precharge=precharge,
         feed_in_floor=feed_in_floor,
+        house_reserve=house_reserve,
     ) if include_schedule else None
 
     ps = _make_price_series()
@@ -449,6 +452,27 @@ def test_schedule_feed_in_floor_none_while_switched_off():
     result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["feed_in_floor"] is None
     assert result["pipeline"]["schedule_policy"]["feed_in_floor_enabled"] is False
+
+
+def test_schedule_house_reserve_serialised():
+    """Stage 3's reserve, saving ratio, value and what it bought for reach outputs.schedule."""
+    coord = make_coordinator(
+        load_reserve_enabled=True,
+        house_reserve=HouseReserve(
+            reserve_kwh=6.00004, house_kwh=3.6, saving_ratio=0.6, value_eur_kwh=0.1234567,
+            end_kwh_before=2.5, remainder_kwh=3.50004, active=True,
+        ),
+    )
+    result = _entry_dict("e", coord)
+    assert result["outputs"]["schedule"]["house_reserve"] == {
+        "active": True, "reserve_kwh": 6.0, "house_kwh": 3.6, "saving_ratio": 0.6,
+        "value_eur_kwh": 0.123457, "end_kwh_before": 2.5, "remainder_kwh": 3.5,
+    }
+
+
+def test_schedule_house_reserve_none_while_load_reserve_is_off():
+    result = _entry_dict("e", make_coordinator())
+    assert result["outputs"]["schedule"]["house_reserve"] is None
 
 
 def test_schedule_precharge_serialised():

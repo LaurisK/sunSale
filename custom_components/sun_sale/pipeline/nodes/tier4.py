@@ -160,7 +160,7 @@ class ScheduleNode(DagNode):
         # Charge the house will need after the horizon, valued at buy price
         # (see estimate_load_reserve_kwh). The horizon ends where the DP's slots
         # do: the last slot the calculation priced.
-        load_reserve = 0.0
+        load_reserve: schedule_module.LoadReserve | None = None
         if policy.load_reserve_enabled and calc.slots:
             load_reserve = schedule_module.estimate_load_reserve_kwh(
                 generation, base_load_profile,
@@ -197,7 +197,7 @@ class ScheduleNode(DagNode):
             terminal_value_discount=policy.terminal_value_discount,
             max_discharge_to_grid_kw=policy.max_discharge_to_grid_kw,
             export_limit_kw=policy.export_limit_kw,
-            load_reserve_kwh=load_reserve,
+            load_reserve=load_reserve,
             running_average=running_average,
             discharge_gate_enabled=policy.discharge_gate_enabled,
             overfill_boost=policy.overfill_boost,

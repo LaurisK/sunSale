@@ -269,8 +269,8 @@ class ScheduleSlot:
     ``slot_physics.spillover_kwh``; it is reported only and no dispatch code reads it.
 
     ``stage`` names the planner stage (see ``pipeline/schedule.py``) that chose a
-    GridCharge or Discharge slot: 1 overfill, 2 stock-up, 5 sell bar, 6 profit
-    (3 and 4 are reserved, not built). ``None`` for every solar-routing slot. It
+    GridCharge or Discharge slot: 1 overfill, 2 stock-up, 3 house reserve,
+    5 sell bar, 6 profit (4 is reserved, not built). ``None`` for every solar-routing slot. It
     is reported only and no dispatch code reads it.
     """
     start: datetime
@@ -358,6 +358,29 @@ class FeedInFloor:
 
 
 @dataclass(frozen=True)
+class HouseReserve:
+    """What stage 3 (house reserve) did to a plan (``SchedulePolicy.load_reserve_enabled``).
+
+    ``reserve_kwh`` is the storage kWh the next days' house load needs beyond the
+    horizon and ``house_kwh`` the grid kWh the house would buy for the same hours.
+    ``saving_ratio`` is their quotient: the grid kWh one stored kWh saves later,
+    learned per install (the round-trip efficiency when nothing is learned).
+    ``value_eur_kwh`` is the price a stored kWh of the reserve is worth from this
+    stage on. ``end_kwh_before`` is the energy above the floor the plan so far
+    ends with (``None`` when the stage did not look at a plan: grid charging not
+    allowed, or no plan to compare); ``remainder_kwh`` is what that leaves of
+    the reserve. ``active`` says the stage solved a plan that buys the remainder.
+    """
+    reserve_kwh: float
+    house_kwh: float
+    saving_ratio: float
+    value_eur_kwh: float
+    end_kwh_before: float | None = None
+    remainder_kwh: float = 0.0
+    active: bool = False
+
+
+@dataclass(frozen=True)
 class RunningBuyAverage:
     """Persisted primary: the running buy-price average, as of one local day.
 
@@ -413,6 +436,8 @@ class Schedule:
     # None unless the feed-in floor is switched on (and the plan got past the
     # degenerate early returns).
     feed_in_floor: FeedInFloor | None = None
+    # None while Load Reserve is off.
+    house_reserve: HouseReserve | None = None
 
 
 @dataclass(frozen=True)

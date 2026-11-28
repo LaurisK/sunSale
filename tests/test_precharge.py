@@ -40,6 +40,7 @@ from custom_components.sun_sale.pipeline.dag_engine import NodeContext
 from custom_components.sun_sale.pipeline.discharge_gate import fold_running
 from custom_components.sun_sale.pipeline.nodes.tier4 import ScheduleNode
 from custom_components.sun_sale.pipeline.schedule import (
+    LoadReserve,
     _terminal_value,
     optimize_schedule,
     sun_only_peak_soc,
@@ -598,7 +599,7 @@ def test_a_target_below_the_planning_floor_holds_nothing():
 
 
 def test_the_precharge_stacks_with_the_load_reserve_without_losing_either():
-    got = plan(_prices(), precharge=_active(), load_reserve_kwh=3.0)
+    got = plan(_prices(), precharge=_active(), load_reserve=LoadReserve(storage_kwh=3.0, house_kwh=2.7))
     assert got.terminal.reserve_kwh == pytest.approx(3.0)
     assert got.terminal.precharge_kwh == pytest.approx(7.0)
     assert got.slots[-1].expected_soc_after == pytest.approx(0.8, abs=0.03)
