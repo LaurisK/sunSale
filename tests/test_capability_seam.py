@@ -94,13 +94,21 @@ def _actuator(states: dict[str, _State] | None = None) -> EntityActuator:
     return EntityActuator(_Hass(states), _ROLES)
 
 
-def _driver(limits: dict[str, Limit] | None = None) -> tuple[SolisDriver, MagicMock]:
-    """Return a SolisDriver whose inverter advertises ``limits`` per role."""
+def _driver(
+    limits: dict[str, Limit] | None = None, **bms_amps: float | None,
+) -> tuple[SolisDriver, MagicMock]:
+    """Return a SolisDriver whose inverter advertises ``limits`` per role.
+
+    ``bms_amps`` (``charge=`` / ``discharge=``) is what the BMS current limitation
+    sensors read; absent means the sensor is unmapped or unavailable (``None``).
+    """
     inv = MagicMock()
     inv.apply_mode = AsyncMock()
     inv.refresh_rc = AsyncMock()
     resolved = limits or {}
     inv.limit_for = MagicMock(side_effect=lambda role: resolved.get(role, UNKNOWN_LIMIT))
+    inv.get_battery_charge_limit_a = MagicMock(return_value=bms_amps.get("charge"))
+    inv.get_battery_discharge_limit_a = MagicMock(return_value=bms_amps.get("discharge"))
     # Readbacks default to None (unreadable) unless a test wires them.
     for getter in (
         "get_storage_control_word", "get_charge_current_a", "get_discharge_current_a",
@@ -444,6 +452,8 @@ def test_planner_caps_track_a_moving_bound() -> None:
     hass = _Hass({_ROLES["rc_setpoint"]: state})
     inv = MagicMock()
     inv.limit_for = EntityActuator(hass, _ROLES).limit_for
+    inv.get_battery_charge_limit_a = MagicMock(return_value=None)
+    inv.get_battery_discharge_limit_a = MagicMock(return_value=None)
     driver = SolisDriver(inv, _battery_config(), 10_000, 10_000)
     coord = _KnobCoordinator(driver, 15.0, 20_000)
 
@@ -537,3 +547,201 @@ def test_capped_battery_never_raises_a_lower_configured_limit() -> None:
     ))
     assert capped.max_charge_power_kw == 5.0
     assert capped.max_discharge_power_kw == 5.0
+
+
+# --- The battery's live acceptance (BMS current limitation) ----------------- #
+#
+# The BMS limits are a planner-only bound: ``capability()`` reports them in kW,
+# ``read_schedule_knobs`` folds them into the battery legs, and the commanded
+# target (``spec_for``) never sees them.
+
+_REGISTER_LEGS = {
+    "battery_max_charge_current": Limit(0.0, 200.0, True),
+    "battery_max_discharge_current": Limit(0.0, 200.0, True),
+}
+
+
+def test_bms_charge_limit_is_amps_times_bus_voltage_and_leaves_the_register_leg_alone() -> None:
+    driver, _ = _driver(_REGISTER_LEGS, charge=60.0)
+    cap = driver.capability(NOW)
+    # 60 A x 51.2 V = 3.072 kW
+    assert cap.battery_charge_limit_kw == pytest.approx(3.072)
+    assert cap.max_battery_charge_kw == pytest.approx(_CEILING_KW)
+
+
+def test_bms_limit_never_changes_the_commanded_charge_current() -> None:
+    limited, _ = _driver(_REGISTER_LEGS, charge=60.0)
+    unlimited, _ = _driver(_REGISTER_LEGS)
+    assert (
+        limited.spec_for(StorageMode.GridCharge).charge_a
+        == unlimited.spec_for(StorageMode.GridCharge).charge_a
+    )
+
+
+def test_bms_limits_are_none_when_unreadable_and_never_degrade_a_control_point() -> None:
+    driver, _ = _driver(_REGISTER_LEGS | {
+        "rc_setpoint": Limit(-10_000.0, 10_000.0, True),
+        "backflow_power": Limit(0.0, 20_000.0, True),
+    })
+    cap = driver.capability(NOW)
+    assert cap.battery_charge_limit_kw is None
+    assert cap.battery_discharge_limit_kw is None
+    assert cap.degraded == ()
+
+
+def test_a_zero_amp_bms_limit_is_zero_kw_not_unknown() -> None:
+    driver, _ = _driver(_REGISTER_LEGS, discharge=0.0)
+    cap = driver.capability(NOW)
+    assert cap.battery_discharge_limit_kw == 0.0
+
+
+def test_the_bms_limit_is_reported_on_the_remote_dispatch_path_too() -> None:
+    from custom_components.sun_sale.outbound.solis_dispatch_driver import SolisDispatchDriver
+
+    base, _ = _driver(_REGISTER_LEGS, charge=60.0, discharge=100.0)
+    cap = SolisDispatchDriver(base, MagicMock(), {}, 0).capability(NOW)
+    assert cap.battery_charge_limit_kw == pytest.approx(3.072)
+    assert cap.battery_discharge_limit_kw == pytest.approx(5.12)
+
+
+def test_planner_battery_legs_are_the_smaller_of_register_and_bms_leg() -> None:
+    driver, _ = _driver(_REGISTER_LEGS, charge=60.0, discharge=500.0)
+    knobs = _KnobCoordinator(driver, 15.0, 20_000).read_schedule_knobs()
+    assert knobs.max_battery_charge_kw == pytest.approx(3.072)
+    # 500 A x 51.2 V = 25.6 kW is above the 10.24 kW register leg: register binds.
+    assert knobs.max_battery_discharge_kw == pytest.approx(_CEILING_KW)
+
+
+def test_planner_battery_legs_are_the_register_leg_when_the_bms_sensor_is_unavailable() -> None:
+    driver, _ = _driver(_REGISTER_LEGS)
+    knobs = _KnobCoordinator(driver, 15.0, 20_000).read_schedule_knobs()
+    assert knobs.max_battery_charge_kw == pytest.approx(_CEILING_KW)
+    assert knobs.max_battery_discharge_kw == pytest.approx(_CEILING_KW)
+
+
+def test_planner_battery_legs_follow_the_bms_limit_with_no_register_leg() -> None:
+    driver, _ = _driver({}, charge=60.0)
+    knobs = _KnobCoordinator(driver, 15.0, 20_000).read_schedule_knobs()
+    assert knobs.max_battery_charge_kw == pytest.approx(3.072)
+    assert knobs.max_battery_discharge_kw is None
+
+
+def test_planner_battery_legs_move_with_the_bms_limit_between_cycles() -> None:
+    driver, inv = _driver(_REGISTER_LEGS, charge=60.0)
+    coord = _KnobCoordinator(driver, 15.0, 20_000)
+    assert coord.read_schedule_knobs().max_battery_charge_kw == pytest.approx(3.072)
+    inv.get_battery_charge_limit_a = MagicMock(return_value=100.0)
+    assert coord.read_schedule_knobs().max_battery_charge_kw == pytest.approx(5.12)
+
+
+# --- End to end: the plan honours the legs the knobs carry ------------------ #
+
+_PLAN_NOW = datetime(2024, 1, 15, 0, 0, tzinfo=UTC)
+
+
+def _plan_with_policy(policy, *, soc: float):
+    """Run ``ScheduleNode`` over a cheap-night, dear-evening horizon under ``policy``."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from custom_components.sun_sale.contract.models import (
+        BaseLoadProfile,
+        BaseLoadSlot,
+        BatteryState,
+        CalculationResult,
+        DegradationCost,
+        GenerationSeries,
+        PriceSeries,
+    )
+    from custom_components.sun_sale.inbound.pricing import build_price_series
+    from custom_components.sun_sale.pipeline.battery import degradation_cost_per_kwh
+    from custom_components.sun_sale.pipeline.calculation import calculate
+    from custom_components.sun_sale.pipeline.dag_engine import NodeContext
+    from custom_components.sun_sale.pipeline.nodes.tier4 import ScheduleNode
+    from tests.conftest import (
+        default_battery_config,
+        default_battery_state,
+        default_tariff_config,
+        make_price,
+    )
+
+    cheap_hours = range(0, 6)
+    dear_hours = range(17, 21)
+    spots = {h: 0.02 for h in cheap_hours} | {h: 0.40 for h in dear_hours}
+    rows = [make_price(h, spots.get(h, 0.12), _PLAN_NOW) for h in range(24)]
+    series = build_price_series(rows, default_tariff_config(), now=_PLAN_NOW)
+    config_battery = replace(
+        default_battery_config(),
+        max_charge_power_kw=10.0, max_discharge_power_kw=10.0, nominal_capacity_kwh=20.0,
+    )
+    state = BatteryState(soc=soc, estimated_capacity_kwh=20.0)
+    generation = GenerationSeries(slots=())
+    primary = {
+        PriceSeries: series,
+        CalculationResult: calculate(series, generation, _PLAN_NOW),
+        BatteryState: state,
+        DegradationCost: DegradationCost(
+            value_kwh=degradation_cost_per_kwh(config_battery, default_battery_state(soc)),
+        ),
+        BaseLoadProfile: BaseLoadProfile(
+            slots=tuple(
+                BaseLoadSlot(hour=h, baseload_kw=0.3, sample_count=0, is_fallback=True)
+                for h in range(24)
+            ),
+            fallback_kw=0.3, overall_p10_kw=0.3, overall_median_kw=0.3,
+            confidence=None, sample_count=0, distinct_days=0, computed_at=_PLAN_NOW,
+        ),
+        GenerationSeries: generation,
+        type(policy): policy,
+    }
+    config = SimpleNamespace(local_tz=UTC, battery=config_battery)
+    ctx = NodeContext(primary=primary, secondary={}, config=config, now=_PLAN_NOW)
+    return asyncio.run(ScheduleNode()._compute(ctx))
+
+
+def test_plan_charges_from_the_grid_faster_than_3_kw_without_a_bms_limit() -> None:
+    """Control: the fixture really wants more than 3 kW of grid charge per slot."""
+    from custom_components.sun_sale.contract.models import SchedulePolicy
+
+    schedule = _plan_with_policy(SchedulePolicy(), soc=0.2)
+    charged = [s.power_kw for s in schedule.slots if s.mode == StorageMode.GridCharge]
+    assert charged and max(charged) > 3.0 + 1e-6
+
+
+def test_plan_never_grid_charges_above_the_bms_charge_limit() -> None:
+    from custom_components.sun_sale.contract.models import SchedulePolicy
+
+    limit_kw = 3.0
+    schedule = _plan_with_policy(SchedulePolicy(max_battery_charge_kw=limit_kw), soc=0.2)
+    slot_hours = 1.0
+    charged = [s for s in schedule.slots if s.mode == StorageMode.GridCharge]
+    assert charged, "the cheap night should still buy something at 3 kW"
+    assert all(s.power_kw <= limit_kw * slot_hours + 1e-6 for s in charged)
+
+
+def test_plan_has_no_battery_discharge_while_the_bms_reports_zero_discharge() -> None:
+    from custom_components.sun_sale.contract.models import SchedulePolicy
+
+    start_soc = 0.9
+    control = _plan_with_policy(SchedulePolicy(), soc=start_soc)
+    assert any(s.mode == StorageMode.Discharge for s in control.slots), "fixture control"
+
+    schedule = _plan_with_policy(SchedulePolicy(max_battery_discharge_kw=0.0), soc=start_soc)
+    assert all(s.mode != StorageMode.Discharge for s in schedule.slots)
+    soc_before = start_soc
+    for slot in schedule.slots:
+        assert slot.expected_soc_after >= soc_before - 1e-9, (
+            f"battery discharged in the slot at {slot.start}"
+        )
+        soc_before = slot.expected_soc_after
+
+
+def test_plan_has_no_battery_charge_while_the_bms_reports_zero_charge() -> None:
+    from custom_components.sun_sale.contract.models import SchedulePolicy
+
+    schedule = _plan_with_policy(SchedulePolicy(max_battery_charge_kw=0.0), soc=0.2)
+    assert all(s.mode != StorageMode.GridCharge for s in schedule.slots)
+    soc_before = 0.2
+    for slot in schedule.slots:
+        assert slot.expected_soc_after <= soc_before + 1e-9
+        soc_before = slot.expected_soc_after

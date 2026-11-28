@@ -116,5 +116,13 @@ def collect(client: HAClient) -> list[Snapshot]:
                 if d_eid:
                     snap.raw_entities[d_eid] = client.state(d_eid)
 
+        # The battery's live BMS limits, so check_capability can recompute the
+        # exposed kW from the raw amps.
+        effective = (snap.pipeline.get("schedule_policy") or {}).get("effective") or {}
+        for key in ("battery_charge_limit_entity", "battery_discharge_limit_entity"):
+            eid = effective.get(key)
+            if eid:
+                snap.raw_entities[eid] = client.state(eid)
+
         snapshots.append(snap)
     return snapshots

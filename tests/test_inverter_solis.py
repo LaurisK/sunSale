@@ -768,3 +768,41 @@ async def test_apply_mode_continues_past_a_rejected_bit_switch():
     assert toggled[SOLIS_ENTITY_IDS["self_use_switch"]] == "turn_off"    # attempted
     assert toggled[SOLIS_ENTITY_IDS["feed_in_priority_switch"]] == "turn_on"
     assert _numbers_written(hass)[SOLIS_ENTITY_IDS["rc_setpoint"]] == 9500.0
+
+
+# ---------------------------------------------------------------------------
+# The BMS's live current limitation (planner input)
+# ---------------------------------------------------------------------------
+
+_BMS_IDS = {
+    **SOLIS_ENTITY_IDS,
+    "battery_charge_limit_bms": "sensor.solis_battery_charge_current_limitation_bms",
+    "battery_discharge_limit_bms": "sensor.solis_battery_discharge_current_limitation_bms",
+}
+
+
+def test_bms_limits_read_the_sensors_in_amps():
+    controller, _ = make_controller(
+        {
+            _BMS_IDS["battery_charge_limit_bms"]: _State("60.5", "A"),
+            _BMS_IDS["battery_discharge_limit_bms"]: _State("0.0", "A"),
+        },
+        entity_ids=_BMS_IDS,
+    )
+    assert controller.get_battery_charge_limit_a() == 60.5
+    # 0 A is a reading, not an absence.
+    assert controller.get_battery_discharge_limit_a() == 0.0
+
+
+@pytest.mark.parametrize("raw", ["unavailable", "unknown", "not a number"])
+def test_bms_limits_are_none_for_an_unusable_state(raw):
+    controller, _ = make_controller(
+        {_BMS_IDS["battery_charge_limit_bms"]: _State(raw)}, entity_ids=_BMS_IDS,
+    )
+    assert controller.get_battery_charge_limit_a() is None
+
+
+def test_bms_limits_are_none_for_a_manual_mapping_without_the_roles():
+    controller, _ = make_controller()
+    assert controller.get_battery_charge_limit_a() is None
+    assert controller.get_battery_discharge_limit_a() is None

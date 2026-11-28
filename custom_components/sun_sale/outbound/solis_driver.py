@@ -311,6 +311,11 @@ class SolisDriver:
     ) -> InverterCapability:
         """Resolve every leg, optionally excluding the RC active-power ceiling.
 
+        The BMS limits are the live current limitation sensors times the
+        configured nominal voltage, ``None`` when the sensor is unmapped (manual
+        Solis mapping) or unavailable. They are not control points, so they never
+        enter ``degraded`` and never reach :meth:`spec_for`.
+
         Args:
             now: Cycle timestamp recorded as ``resolved_at``.
             include_rc_leg: Whether the RC setpoint's advertised bound
@@ -351,6 +356,12 @@ class SolisDriver:
             max_grid_discharge_kw=grid_discharge_kw,
             resolved_at=now,
             degraded=degraded,
+            battery_charge_limit_kw=_amps_to_kw(
+                self._inverter.get_battery_charge_limit_a(), v,
+            ),
+            battery_discharge_limit_kw=_amps_to_kw(
+                self._inverter.get_battery_discharge_limit_a(), v,
+            ),
         )
 
     @staticmethod

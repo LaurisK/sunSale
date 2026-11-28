@@ -11,6 +11,16 @@ Any behavior-affecting change bumps the `version` in
 ## [Unreleased]
 
 ### Added
+- **The planner plans charging and discharging at what the battery accepts right now,
+  re-read every cycle.** Solis reads the BMS charge and discharge current limits
+  (amps times the nominal voltage) and the plan never budgets more than the smaller of
+  that, the inverter's own ceiling and the configured power. The inverter is still
+  commanded at the configured power. Other brands keep the configured power until their
+  limit can be read; a manually mapped Solis has no such sensor and does the same.
+  While the battery reports it accepts no discharge (0 A, typically near empty), the
+  plan schedules no discharge until it reports more. The debug view shows the limits
+  and the battery legs the last plan used under `pipeline.schedule_policy.effective`,
+  and the capability deep check verifies the plan's legs against the BMS limits.
 - **The debug JSON names the sunSale version in each entry.** `GET /api/sun_sale/debug`
   entries carry `version`, the integration's manifest version.
 - **The price level sensor can read "excess" and "emergency".** Five states now, in

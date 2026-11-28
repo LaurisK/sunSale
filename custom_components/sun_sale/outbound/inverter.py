@@ -112,6 +112,9 @@ class InverterController:
         ``rc_timeout``                     (RC deadman timeout, min — reg 43282)
         ``backflow_power``                 (export cap, W)
 
+      Optional live BMS limits (sensors, amps, planner input only):
+        ``battery_charge_limit_bms``, ``battery_discharge_limit_bms``
+
       Select entities:
         ``rc_grid_adjustment_select``      (RC function selector — reg 43132)
 
@@ -225,6 +228,27 @@ class InverterController:
             Cumulative discharge energy in kWh, or None when unavailable.
         """
         return read_energy_kwh(self._hass, self._entity_ids.get("battery_discharge_energy_today", ""))
+
+    def get_battery_charge_limit_a(self) -> float | None:
+        """Return the BMS's live charge current limitation in amps, or ``None``.
+
+        Read-only, planner input only (``InverterCapability.battery_charge_limit_kw``);
+        the commanded charge current is the ``battery_max_charge_current`` number.
+
+        Returns:
+            Amps (``0.0`` is a real reading), or ``None`` when the role is
+            unmapped, unavailable or unparseable.
+        """
+        return self._read_optional_float("battery_charge_limit_bms")
+
+    def get_battery_discharge_limit_a(self) -> float | None:
+        """Return the BMS's live discharge current limitation in amps, or ``None``.
+
+        Returns:
+            Amps (``0.0`` is a real reading), or ``None`` when the role is
+            unmapped, unavailable or unparseable.
+        """
+        return self._read_optional_float("battery_discharge_limit_bms")
 
     def get_grid_power(self) -> float:
         """Return grid power in kW (positive = importing). 0.0 when unavailable.

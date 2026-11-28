@@ -42,7 +42,9 @@ def _capped_battery(
     current numbers at 200 A, which at a 51.2 V bus is ~10.24 kW against a
     configured 15 kW — planning against the configured value budgets transfers
     the hardware cannot perform. The policy carries the already-reduced legs
-    (see ``InverterCapability``); this substitutes them in.
+    (see ``InverterCapability``, which includes the battery's live BMS limit, so
+    a leg may be ``0.0``: no battery flow in that direction); this substitutes
+    them in.
 
     Args:
         battery: The configured battery limits.

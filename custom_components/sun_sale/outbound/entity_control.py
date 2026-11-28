@@ -884,7 +884,8 @@ class EntityControlDriver:
     def capability(self, now: datetime) -> InverterCapability:
         """Return an unconstrained capability — entity platforms don't map roles to legs yet.
 
-        Every field is ``None`` (nothing resolved), which leaves the planner on
+        Every field, the live battery limits included, is ``None`` (nothing
+        resolved), which leaves the planner on
         its configured caps: exactly the behaviour these platforms had before the
         capability seam existed, so nothing changes for them.
 

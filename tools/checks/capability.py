@@ -9,6 +9,7 @@ bound — the check asserts the arithmetic, not the absence of a shortfall.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from textual.app import ComposeResult
 from textual.widgets import Collapsible, DataTable, Static
@@ -30,6 +31,8 @@ class CapabilityCheckResult:
     max_battery_discharge_kw: float | None = None
     max_export_kw: float | None = None
     max_grid_discharge_kw: float | None = None
+    battery_charge_limit_kw: float | None = None
+    battery_discharge_limit_kw: float | None = None
     configured_max_discharge_to_grid_kw: float | None = None
     configured_export_limit_kw: float | None = None
     planned_max_discharge_to_grid_kw: float | None = None
@@ -56,6 +59,16 @@ def _agrees(expected: float | None, actual: float | None) -> bool:
     if expected is None or actual is None:
         return expected is actual or expected == actual
     return abs(expected - actual) <= _CAP_TOL_KW
+
+
+def _parse_time(value: object) -> datetime | None:
+    """Return an ISO-8601 string as a datetime, or ``None`` when absent or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def check_capability(snap: Snapshot) -> CapabilityCheckResult:
@@ -92,6 +105,8 @@ def check_capability(snap: Snapshot) -> CapabilityCheckResult:
     result.max_battery_discharge_kw = effective.get("max_battery_discharge_kw")
     result.max_export_kw = effective.get("max_export_kw")
     result.max_grid_discharge_kw = effective.get("max_grid_discharge_kw")
+    result.battery_charge_limit_kw = effective.get("battery_charge_limit_kw")
+    result.battery_discharge_limit_kw = effective.get("battery_discharge_limit_kw")
     result.degraded = list(effective.get("degraded") or [])
     result.configured_max_discharge_to_grid_kw = policy.get("max_discharge_to_grid_kw")
     result.configured_export_limit_kw = policy.get("export_limit_kw")
@@ -139,16 +154,57 @@ def check_capability(snap: Snapshot) -> CapabilityCheckResult:
         if binding is not None:
             result.binding_leg = binding[1]
 
-    # 4. The battery legs the DP planned against must not exceed capability.
-    #    (They may be lower — a configured limit below the hardware ceiling.)
-    for label, planned, capable in (
+    # 4. The battery legs the cycle's plan used must not exceed capability or the
+    #    battery's BMS limit (they may be lower - a configured limit below the
+    #    hardware ceiling). The planned legs are the plan's own; the BMS limit is
+    #    read now, so a BMS entity updated after the plan was computed is skipped:
+    #    it legitimately moved in between.
+    raw_entities = getattr(snap, "raw_entities", None) or {}
+    planned_at = _parse_time(effective.get("planned_at"))
+    for label, planned, capable, bms, entity_key in (
         ("battery_charge", result.planned_max_battery_charge_kw,
-         result.max_battery_charge_kw),
+         result.max_battery_charge_kw, result.battery_charge_limit_kw,
+         "battery_charge_limit_entity"),
         ("battery_discharge", result.planned_max_battery_discharge_kw,
-         result.max_battery_discharge_kw),
+         result.max_battery_discharge_kw, result.battery_discharge_limit_kw,
+         "battery_discharge_limit_entity"),
     ):
         if planned is not None and capable is not None and planned > capable + _CAP_TOL_KW:
             result.mismatches.append(f"planned_{label}_exceeds_capability")
+            result.overall_ok = False
+        state = raw_entities.get(effective.get(entity_key) or "")
+        updated = _parse_time(state.get("last_updated")) if state else None
+        moved_since_plan = (
+            planned_at is not None and updated is not None and updated > planned_at
+        )
+        if (planned is not None and bms is not None and not moved_since_plan
+                and planned > bms + _CAP_TOL_KW):
+            result.mismatches.append(f"planned_{label}_exceeds_bms_limit")
+            result.overall_ok = False
+
+    # 4b. The exposed BMS limits must equal the raw entity's amps x the nominal
+    #     voltage. A raw state updated after the plan's capability was resolved
+    #     is skipped: the value legitimately moved in between.
+    voltage_v = effective.get("battery_nominal_voltage_v")
+    resolved_at = _parse_time(effective.get("resolved_at"))
+    for label, entity_key, exposed in (
+        ("battery_charge", "battery_charge_limit_entity", result.battery_charge_limit_kw),
+        ("battery_discharge", "battery_discharge_limit_entity",
+         result.battery_discharge_limit_kw),
+    ):
+        entity_id = effective.get(entity_key)
+        state = raw_entities.get(entity_id) if entity_id else None
+        if state is None or voltage_v is None or voltage_v <= 0:
+            continue
+        updated = _parse_time(state.get("last_updated"))
+        if resolved_at is not None and updated is not None and updated > resolved_at:
+            continue
+        try:
+            raw_kw = float(state.get("state")) * voltage_v / 1000.0
+        except (TypeError, ValueError):
+            raw_kw = None
+        if not _agrees(raw_kw, exposed):
+            result.mismatches.append(f"{label}_limit_kw_vs_entity")
             result.overall_ok = False
 
     # 5. Non-negative sanity on every resolved leg.
@@ -157,6 +213,8 @@ def check_capability(snap: Snapshot) -> CapabilityCheckResult:
         ("max_battery_discharge_kw", result.max_battery_discharge_kw),
         ("max_export_kw", result.max_export_kw),
         ("max_grid_discharge_kw", result.max_grid_discharge_kw),
+        ("battery_charge_limit_kw", result.battery_charge_limit_kw),
+        ("battery_discharge_limit_kw", result.battery_discharge_limit_kw),
     ):
         if value is not None and value < 0:
             result.mismatches.append(f"negative_{name}")
@@ -208,6 +266,8 @@ class CapabilityCheckWidget(Static):
             for name, value in (
                 ("battery charge",    cc.max_battery_charge_kw),
                 ("battery discharge", cc.max_battery_discharge_kw),
+                ("BMS charge now",    cc.battery_charge_limit_kw),
+                ("BMS discharge now", cc.battery_discharge_limit_kw),
                 ("export",            cc.max_export_kw),
                 ("grid discharge",    cc.max_grid_discharge_kw),
             ):

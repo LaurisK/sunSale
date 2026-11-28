@@ -116,6 +116,15 @@ def test_conforms_to_control_driver_protocol(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", list(_FACTORIES))
+def test_capability_exposes_no_live_battery_limit(name: str) -> None:
+    """No entity platform maps a BMS limit: the planner stays on configured power."""
+    drv, _ = _driver(name)
+    cap = drv.capability(datetime(2026, 11, 28, 12, 0, tzinfo=UTC))
+    assert cap.battery_charge_limit_kw is None
+    assert cap.battery_discharge_limit_kw is None
+
+
+@pytest.mark.parametrize("name", list(_FACTORIES))
 def test_covers_every_dispatchable_mode(name: str) -> None:
     drv, _ = _driver(name)
     for mode in DISPATCHABLE_MODES:

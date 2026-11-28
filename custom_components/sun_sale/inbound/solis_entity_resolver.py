@@ -150,6 +150,18 @@ _SENSOR_SUFFIXES: dict[str, tuple[str, str]] = {
         "solis_modbus_inverter_battery_max_discharge_current",
         "battery_max_discharge_current",
     ),
+    # Live BMS acceptance (amps, read-only sensors): what the battery will take
+    # in each direction right now. The planner reduces its battery legs by these
+    # (``InverterController.get_battery_*_limit_a``); commanded currents are
+    # untouched. Entity ids carry the ``_2`` dup-suffix on second instances.
+    "battery_charge_limit_bms":    (
+        "solis_modbus_inverter_battery_charge_current_limitation_bms",
+        "battery_charge_current_limitation_bms",
+    ),
+    "battery_discharge_limit_bms":  (
+        "solis_modbus_inverter_battery_discharge_current_limitation_bms",
+        "battery_discharge_current_limitation_bms",
+    ),
     # Remote-Control AC active-power setpoint (register 43128, S16 signed W).
     "rc_setpoint":                 (
         "solis_modbus_inverter_rc_inverter_ac_grid_active_power",
@@ -275,6 +287,9 @@ _OPTIONAL_ROLES: frozenset[str] = frozenset({
     # (the estimator falls back to nominal); dispatch + telemetry still work.
     "battery_charge_energy_today",
     "battery_discharge_energy_today",
+    # BMS live limits only refine the plan; absent, the configured power applies.
+    "battery_charge_limit_bms",
+    "battery_discharge_limit_bms",
     # RC function entities only exist on solis_modbus v4+. Without them the
     # RC-backed modes (GridCharge / Discharge) cannot engage — apply_mode
     # logs a WARNING at dispatch time, which is the actionable signal.

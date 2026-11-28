@@ -120,12 +120,13 @@ def _capture_entry(
     """
     sun_sale_config = coordinator._sun_sale_config  # noqa: SLF001
     mode_override = coordinator.mode_override
+    data = dict(coordinator.data or {})
     yesterday_store = getattr(coordinator, "_yesterday_store", None)
     return _EntryCapture(
         entry_id=entry_id,
         version=version,
         now=now,
-        data=dict(coordinator.data or {}),
+        data=data,
         yesterday_buckets=yesterday_store.value if yesterday_store is not None else None,
         config=dict(coordinator._config),  # noqa: SLF001
         automation_enabled=coordinator.automation_enabled,
@@ -152,7 +153,7 @@ def _capture_entry(
         energy_alert=coordinator.energy_alert_status(now),
         knobs=dataclasses.replace(coordinator.knobs),
         export_limit_w=getattr(coordinator, "_export_limit_w", DEFAULT_EXPORT_LIMIT_W),
-        effective_caps=_effective_caps_block(coordinator),
+        effective_caps=_effective_caps_block(coordinator, data),
         last_dispatched_action=coordinator.last_dispatched_action,
         last_dispatched_at=coordinator.last_dispatched_at,
     )
@@ -825,16 +826,18 @@ def _energy_alert_block(status: EnergyAlertStatus) -> dict:
     }
 
 
-def _effective_caps_block(coordinator: Any) -> dict | None:
+def _effective_caps_block(coordinator: Any, data: dict) -> dict | None:
     """Build the ``schedule_policy.effective`` capability sub-block.
 
-    Exposes the driver's live per-leg ceilings alongside the caps the DP was
-    actually handed, so the integration check can assert that
-    ``effective == min(configured, capable)`` and an operator can see at a glance
-    which leg is binding.
+    Exposes the driver's live per-leg ceilings (read now) alongside the caps the
+    DP was actually handed. The battery legs come from the cycle's own
+    ``SchedulePolicy`` (``data["schedule_policy"]``), not from a fresh capability
+    read, so the integration check compares what the plan used against what the
+    battery reports now and an operator can see which leg is binding.
 
     Args:
         coordinator: SunSaleCoordinator instance.
+        data: The cycle's data dict, captured on the event loop.
 
     Returns:
         The capability dict, or ``None`` when no driver is set up yet or its
@@ -844,25 +847,48 @@ def _effective_caps_block(coordinator: Any) -> dict | None:
     if capability is None:
         return None
     knobs = coordinator.read_schedule_knobs()
+    cycle_policy = data.get("schedule_policy")
+    schedule = data.get("schedule")
+    entity_ids = getattr(coordinator, "_inverter_entity_ids", None) or {}
     return {
         "max_battery_charge_kw":  capability.max_battery_charge_kw,
         "max_battery_discharge_kw": capability.max_battery_discharge_kw,
         "max_export_kw":          capability.max_export_kw,
         "max_grid_discharge_kw":  capability.max_grid_discharge_kw,
+        # The battery's live acceptance (BMS current limitation x nominal
+        # voltage), planner-only; None where the platform does not expose it.
+        "battery_charge_limit_kw":    capability.battery_charge_limit_kw,
+        "battery_discharge_limit_kw": capability.battery_discharge_limit_kw,
+        "battery_charge_limit_entity": entity_ids.get("battery_charge_limit_bms") or None,
+        "battery_discharge_limit_entity": (
+            entity_ids.get("battery_discharge_limit_bms") or None
+        ),
+        "battery_nominal_voltage_v": _as_float(
+            getattr(coordinator.battery_config, "nominal_voltage_v", None),
+        ),
         "resolved_at":            capability.resolved_at.isoformat(),
         "degraded":               list(capability.degraded),
         # What the DP received, i.e. post-reduction.
         "planned_max_discharge_to_grid_kw": knobs.max_discharge_to_grid_kw,
         "planned_export_limit_kw":          knobs.export_limit_kw,
-        # The battery legs are reduced against BatteryConfig inside ScheduleNode,
-        # so what the DP saw is min(configured, capable).
-        "planned_max_battery_charge_kw": _reduced(
-            getattr(coordinator.battery_config, "max_charge_power_kw", None),
-            capability.max_battery_charge_kw,
+        # What the schedule node planned with this cycle: the policy's battery
+        # legs (hardware ceiling x the BMS limit read at plan time) reduced
+        # against BatteryConfig, as ScheduleNode does. None before the first
+        # plan, or when the cycle had no policy.
+        "planned_at": (
+            schedule.computed_at.isoformat() if schedule is not None else None
         ),
-        "planned_max_battery_discharge_kw": _reduced(
-            getattr(coordinator.battery_config, "max_discharge_power_kw", None),
-            capability.max_battery_discharge_kw,
+        "planned_max_battery_charge_kw": (
+            _reduced(
+                getattr(coordinator.battery_config, "max_charge_power_kw", None),
+                cycle_policy.max_battery_charge_kw,
+            ) if cycle_policy is not None else None
+        ),
+        "planned_max_battery_discharge_kw": (
+            _reduced(
+                getattr(coordinator.battery_config, "max_discharge_power_kw", None),
+                cycle_policy.max_battery_discharge_kw,
+            ) if cycle_policy is not None else None
         ),
     }
 

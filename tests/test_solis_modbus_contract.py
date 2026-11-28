@@ -49,6 +49,9 @@ _SENSOR_SLUGS = frozenset({
     "solis_modbus_inverter_dispatch_control_mode",
     "solis_modbus_inverter_dispatch_power_target",
     "solis_modbus_inverter_dispatch_failsafe_interval",
+    # The battery's live acceptance, read by the planner (amps).
+    "solis_modbus_inverter_battery_charge_current_limitation_bms",
+    "solis_modbus_inverter_battery_discharge_current_limitation_bms",
 })
 
 _DEFAULT_PATH = Path.home() / "Projects" / "HomeAssistant" / "solis_modbus"

@@ -740,3 +740,114 @@ def test_the_captured_knobs_do_not_follow_later_changes_to_the_live_knobs():
     coord.knobs.use_standby = False
 
     assert _build_entry(capture)["pipeline"]["schedule_policy"]["use_standby"] is True
+
+
+# ---------------------------------------------------------------------------
+# Capability block — the battery's live acceptance and what the DP was given.
+# ---------------------------------------------------------------------------
+
+
+def _caps_coordinator(*, register_leg_kw, bms_charge_kw, configured_kw=10.0):
+    """Return a coordinator stand-in whose capability carries the given legs."""
+    from custom_components.sun_sale.contract.models import (
+        BatteryConfig,
+        InverterCapability,
+    )
+
+    capability = InverterCapability(
+        max_battery_charge_kw=register_leg_kw,
+        max_battery_discharge_kw=register_leg_kw,
+        max_export_kw=None,
+        max_grid_discharge_kw=None,
+        resolved_at=BASE,
+        battery_charge_limit_kw=bms_charge_kw,
+        battery_discharge_limit_kw=0.0,
+    )
+    battery = BatteryConfig(
+        nominal_capacity_kwh=20.0, purchase_price_eur=5000.0, rated_cycle_life=6000,
+        max_charge_power_kw=configured_kw, max_discharge_power_kw=configured_kw,
+        min_soc=0.1, max_soc=0.95, round_trip_efficiency=0.9, nominal_voltage_v=51.2,
+    )
+    return SimpleNamespace(
+        _current_capability=lambda: capability,
+        read_schedule_knobs=lambda: ScheduleKnobs(),
+        battery_config=battery,
+        _inverter_entity_ids={
+            "battery_charge_limit_bms": "sensor.inv_battery_charge_current_limitation_bms",
+        },
+    )
+
+
+def _cycle_data(*, charge_kw, discharge_kw):
+    """Return the cycle data the schedule node's policy and plan would leave."""
+    from custom_components.sun_sale.contract.models import Schedule, SchedulePolicy
+
+    return {
+        "schedule_policy": SchedulePolicy(
+            max_battery_charge_kw=charge_kw, max_battery_discharge_kw=discharge_kw,
+        ),
+        "schedule": Schedule(
+            slots=[], total_expected_profit_eur=0.0, degradation_cost_per_kwh=0.0,
+            computed_at=BASE,
+        ),
+    }
+
+
+def test_capability_block_exposes_the_bms_limits_and_their_entities():
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072), {},
+    )
+    assert block["battery_charge_limit_kw"] == pytest.approx(3.072)
+    # A 0 A reading stays 0.0 in the JSON, never null.
+    assert block["battery_discharge_limit_kw"] == 0.0
+    assert block["battery_charge_limit_entity"] == (
+        "sensor.inv_battery_charge_current_limitation_bms"
+    )
+    assert block["battery_discharge_limit_entity"] is None
+    assert block["battery_nominal_voltage_v"] == pytest.approx(51.2)
+
+
+def test_capability_block_plans_the_cycles_policy_legs_reduced_by_the_configured_power():
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072),
+        _cycle_data(charge_kw=3.072, discharge_kw=0.0),
+    )
+    assert block["planned_max_battery_charge_kw"] == pytest.approx(3.072)
+    assert block["planned_max_battery_discharge_kw"] == 0.0
+    assert block["planned_at"] == BASE.isoformat()
+
+
+def test_capability_block_plans_the_configured_leg_when_the_policy_leg_is_higher():
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=25.0, configured_kw=5.0),
+        _cycle_data(charge_kw=10.24, discharge_kw=10.24),
+    )
+    assert block["planned_max_battery_charge_kw"] == pytest.approx(5.0)
+
+
+def test_capability_block_planned_legs_ignore_a_bms_limit_that_moved_since_the_plan():
+    """The BMS now reports 3.072 kW, but the plan was made on 8 kW: report the plan's."""
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072),
+        _cycle_data(charge_kw=8.0, discharge_kw=8.0),
+    )
+    assert block["battery_charge_limit_kw"] == pytest.approx(3.072)
+    assert block["planned_max_battery_charge_kw"] == pytest.approx(8.0)
+    assert block["planned_max_battery_discharge_kw"] == pytest.approx(8.0)
+
+
+def test_capability_block_plans_the_configured_power_when_the_policy_leaves_a_leg_unset():
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072, configured_kw=7.0),
+        _cycle_data(charge_kw=None, discharge_kw=None),
+    )
+    assert block["planned_max_battery_charge_kw"] == pytest.approx(7.0)
+
+
+def test_capability_block_reports_no_planned_legs_before_the_first_cycle():
+    block = debug_view._effective_caps_block(
+        _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072), {},
+    )
+    assert block["planned_max_battery_charge_kw"] is None
+    assert block["planned_max_battery_discharge_kw"] is None
+    assert block["planned_at"] is None

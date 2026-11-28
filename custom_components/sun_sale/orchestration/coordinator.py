@@ -132,6 +132,7 @@ from ..contract.models import (
     RunningBuyAverage,
     RunningSellAverage,
     Schedule,
+    SchedulePolicy,
     StorageMode,
     SunSaleConfig,
     TariffConfig,
@@ -1323,10 +1324,15 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 capability.max_export_kw if capability else None,
             ),
             # Battery legs are reduced against the configured limits in
-            # ``ScheduleNode._capped_battery``; pass the raw hardware ceilings.
-            max_battery_charge_kw=capability.max_battery_charge_kw if capability else None,
-            max_battery_discharge_kw=(
-                capability.max_battery_discharge_kw if capability else None
+            # ``ScheduleNode._capped_battery``; pass the hardware ceiling already
+            # reduced by the battery's live acceptance (a 0 A limit is 0 kW).
+            max_battery_charge_kw=InverterCapability.reduce(
+                capability.max_battery_charge_kw if capability else None,
+                capability.battery_charge_limit_kw if capability else None,
+            ),
+            max_battery_discharge_kw=InverterCapability.reduce(
+                capability.max_battery_discharge_kw if capability else None,
+                capability.battery_discharge_limit_kw if capability else None,
             ),
         )
 
@@ -2018,6 +2024,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             "forecast_error": secondary.get(ForecastErrorSeries),
             "calculation": secondary.get(CalculationResult),
             "schedule": secondary.get(Schedule),
+            # The policy the schedule node planned with this cycle, so the debug
+            # view reports the battery legs the DP received, not a later read.
+            "schedule_policy": primary.get(SchedulePolicy),
             "battery_state": secondary.get(BatteryState),
             "battery_status": secondary.get(BatteryStatus),
             "degradation_cost": deg.value_kwh if deg else 0.0,

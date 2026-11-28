@@ -277,6 +277,11 @@ class InverterControlDriver(InverterDriver, Protocol):
         that cannot resolve a bound report ``None`` for that field and name the
         control point in ``degraded``.
 
+        ``battery_charge_limit_kw`` / ``battery_discharge_limit_kw`` carry the
+        battery's live acceptance where the platform can read it (``None`` where
+        it cannot). They bound the planner only, never a commanded target, and a
+        reading of 0 is reported as ``0.0``.
+
         Args:
             now: Cycle timestamp, recorded as ``resolved_at``.
         """

@@ -33,6 +33,8 @@ def _inverter() -> MagicMock:
     ):
         setattr(inv, getter, MagicMock(return_value=None))
     inv.is_rc_engaged = MagicMock(return_value=None)
+    inv.get_battery_charge_limit_a = MagicMock(return_value=None)
+    inv.get_battery_discharge_limit_a = MagicMock(return_value=None)
     # No advertised bounds: ``effective_spec`` must leave the composed spec
     # untouched. A bare MagicMock here would turn every reduced target into a
     # stray mock — including ``rc_setpoint_w``, making even a passive mode

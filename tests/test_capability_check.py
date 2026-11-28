@@ -146,3 +146,112 @@ def test_passes_when_planned_battery_leg_below_capability() -> None:
         planned_max_battery_discharge_kw=5.0,
     )))
     assert result.overall_ok
+
+
+# --- Live BMS limits -------------------------------------------------------- #
+
+_BMS_EFFECTIVE = {
+    "battery_charge_limit_kw": 3.072,
+    "battery_discharge_limit_kw": 5.12,
+    "battery_charge_limit_entity": "sensor.inv_charge_limit",
+    "battery_discharge_limit_entity": "sensor.inv_discharge_limit",
+    "battery_nominal_voltage_v": 51.2,
+    "planned_max_battery_charge_kw": 3.072,
+    "planned_max_battery_discharge_kw": 5.12,
+    "planned_at": "2026-08-03T11:55:00+00:00",
+}
+
+
+class _RawSnap(_Snap):
+    """Snapshot stub that also carries the raw BMS entity states."""
+
+    def __init__(self, policy: dict, raw_entities: dict) -> None:
+        super().__init__(policy)
+        self.raw_entities = raw_entities
+
+
+def test_passes_on_a_consistent_bms_snapshot() -> None:
+    raw = {
+        "sensor.inv_charge_limit": {"state": "60", "last_updated": "2026-08-03T11:59:00+00:00"},
+        "sensor.inv_discharge_limit": {"state": "100", "last_updated": "2026-08-03T11:59:00+00:00"},
+    }
+    result = check_capability(_RawSnap(_policy(**_BMS_EFFECTIVE), raw))
+    assert result.overall_ok, result.mismatches
+
+
+def test_fails_when_the_planned_charge_leg_exceeds_the_bms_leg() -> None:
+    result = check_capability(_Snap(_policy(
+        **{**_BMS_EFFECTIVE, "planned_max_battery_charge_kw": 5.0},
+    )))
+    assert not result.overall_ok
+    assert "planned_battery_charge_exceeds_bms_limit" in result.mismatches
+
+
+def test_passes_when_the_bms_entity_dropped_after_the_plan_was_made() -> None:
+    """The plan used 5 kW; the BMS then cut its limit to 3.072 kW: not a defect."""
+    raw = {
+        "sensor.inv_charge_limit": {"state": "60", "last_updated": "2026-08-03T11:58:00+00:00"},
+        "sensor.inv_discharge_limit": {"state": "100", "last_updated": "2026-08-03T11:54:00+00:00"},
+    }
+    result = check_capability(_RawSnap(
+        _policy(**{**_BMS_EFFECTIVE, "planned_max_battery_charge_kw": 5.0}), raw,
+    ))
+    assert result.overall_ok, result.mismatches
+
+
+def test_fails_when_the_plan_exceeded_a_bms_limit_that_was_set_before_the_plan() -> None:
+    raw = {
+        "sensor.inv_charge_limit": {"state": "60", "last_updated": "2026-08-03T11:50:00+00:00"},
+        "sensor.inv_discharge_limit": {"state": "100", "last_updated": "2026-08-03T11:50:00+00:00"},
+    }
+    result = check_capability(_RawSnap(
+        _policy(**{**_BMS_EFFECTIVE, "planned_max_battery_charge_kw": 5.0}), raw,
+    ))
+    assert not result.overall_ok
+    assert "planned_battery_charge_exceeds_bms_limit" in result.mismatches
+
+
+def test_fails_when_the_planned_discharge_leg_exceeds_a_zero_bms_leg() -> None:
+    result = check_capability(_Snap(_policy(
+        **{**_BMS_EFFECTIVE, "battery_discharge_limit_kw": 0.0,
+           "planned_max_battery_discharge_kw": 5.12},
+    )))
+    assert not result.overall_ok
+    assert "planned_battery_discharge_exceeds_bms_limit" in result.mismatches
+
+
+def test_fails_when_the_exposed_bms_limit_disagrees_with_the_entity() -> None:
+    raw = {
+        "sensor.inv_charge_limit": {"state": "90", "last_updated": "2026-08-03T11:59:00+00:00"},
+    }
+    result = check_capability(_RawSnap(_policy(**_BMS_EFFECTIVE), raw))
+    assert not result.overall_ok
+    assert "battery_charge_limit_kw_vs_entity" in result.mismatches
+
+
+def test_skips_the_entity_cross_check_when_the_entity_moved_after_the_plan() -> None:
+    raw = {
+        "sensor.inv_charge_limit": {"state": "90", "last_updated": "2026-08-03T12:00:30+00:00"},
+    }
+    result = check_capability(_RawSnap(_policy(**_BMS_EFFECTIVE), raw))
+    assert result.overall_ok, result.mismatches
+
+
+def test_an_unavailable_bms_entity_agrees_with_an_unexposed_limit() -> None:
+    raw = {
+        "sensor.inv_charge_limit": {"state": "unavailable", "last_updated": "2026-08-03T11:59:00+00:00"},
+    }
+    result = check_capability(_RawSnap(
+        _policy(**{**_BMS_EFFECTIVE, "battery_charge_limit_kw": None,
+                   "planned_max_battery_charge_kw": 10.0}),
+        raw,
+    ))
+    assert result.overall_ok, result.mismatches
+
+
+def test_fails_on_a_negative_bms_limit() -> None:
+    result = check_capability(_Snap(_policy(
+        **{**_BMS_EFFECTIVE, "battery_charge_limit_kw": -1.0,
+           "planned_max_battery_charge_kw": None},
+    )))
+    assert "negative_battery_charge_limit_kw" in result.mismatches

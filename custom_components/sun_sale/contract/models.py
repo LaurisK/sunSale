@@ -187,6 +187,13 @@ class InverterCapability:
     unconstrained or unreadable; ``degraded`` names the control points whose
     bound could not be read, so the panel and the integration check can tell
     those two apart.
+
+    ``battery_charge_limit_kw`` / ``battery_discharge_limit_kw`` are a different
+    kind of bound: what the battery (its BMS) accepts *right now*, read live,
+    not a control-point ceiling. They only reduce the planner's battery legs;
+    commanded power never sees them. ``None`` = the platform does not expose the
+    limit or it is unreadable. ``0.0`` is a real reading and is taken literally
+    (the battery accepts nothing in that direction at the moment).
     """
     max_battery_charge_kw: float | None
     max_battery_discharge_kw: float | None
@@ -194,6 +201,8 @@ class InverterCapability:
     max_grid_discharge_kw: float | None
     resolved_at: datetime
     degraded: tuple[str, ...] = ()
+    battery_charge_limit_kw: float | None = None
+    battery_discharge_limit_kw: float | None = None
 
     @staticmethod
     def reduce(configured: float | None, capable: float | None) -> float | None:

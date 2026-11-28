@@ -229,3 +229,60 @@ def test_missing_grid_fault_bits_are_optional(registry_scan, caplog):
     assert "grid_fault_status_bits" not in result
     warnings = [rec.message for rec in caplog.records if rec.levelname == "WARNING"]
     assert not any("grid_fault_status_bits" in m for m in warnings)
+
+
+def test_bms_limit_roles_resolve_from_the_unique_id_slug(registry_scan):
+    registry_scan.extend([
+        _Entry(
+            "solis_modbus_SN123_solis_modbus_inverter_battery_charge_current_limitation_bms",
+            "sensor.namai_inv_battery_charge_current_limitation_bms",
+        ),
+        _Entry(
+            "solis_modbus_SN123_solis_modbus_inverter_battery_discharge_current_limitation_bms",
+            "sensor.namai_inv_battery_discharge_current_limitation_bms",
+        ),
+    ])
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["battery_charge_limit_bms"] == (
+        "sensor.namai_inv_battery_charge_current_limitation_bms"
+    )
+    assert result["battery_discharge_limit_bms"] == (
+        "sensor.namai_inv_battery_discharge_current_limitation_bms"
+    )
+
+
+def test_bms_limit_roles_resolve_with_the_dup_suffix_tail(registry_scan):
+    # A second instance carries "_2" on the entity id and an unrecognisable uid.
+    registry_scan.extend([
+        _Entry("orphan-1", "sensor.namai_inv_battery_charge_current_limitation_bms_2"),
+        _Entry("orphan-2", "sensor.namai_inv_battery_discharge_current_limitation_bms_2"),
+    ])
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["battery_charge_limit_bms"] == (
+        "sensor.namai_inv_battery_charge_current_limitation_bms_2"
+    )
+    assert result["battery_discharge_limit_bms"] == (
+        "sensor.namai_inv_battery_discharge_current_limitation_bms_2"
+    )
+
+
+def test_bms_limit_roles_do_not_take_the_writable_max_current_entities(registry_scan):
+    registry_scan.append(_Entry(
+        "solis_modbus_SN123_solis_modbus_inverter_battery_max_charge_current",
+        "number.namai_inv_battery_max_charge_current_2",
+    ))
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert "battery_charge_limit_bms" not in result
+    assert "battery_max_charge_current" in result
+
+
+def test_missing_bms_limit_roles_are_optional(registry_scan, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        r.resolve_solis_entities(MagicMock(), "entry")
+    assert not [
+        rec for rec in caplog.records
+        if "battery_charge_limit_bms" in rec.getMessage()
+        or "battery_discharge_limit_bms" in rec.getMessage()
+    ]
