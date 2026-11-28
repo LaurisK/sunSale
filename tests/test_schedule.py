@@ -337,10 +337,13 @@ def test_dump_allowed_outside_negative_sell_window():
 # ---------------------------------------------------------------------------
 
 
-def _flat_baseload(kw: float) -> BaseLoadProfile:
-    """Build a BaseLoadProfile that returns the same baseload kW every hour."""
+def _flat_baseload(kw: float, house_load_kw: float | None = None) -> BaseLoadProfile:
+    """Build a BaseLoadProfile with the same drain (and house load) every hour."""
     slots = tuple(
-        BaseLoadSlot(hour=h, baseload_kw=kw, sample_count=100, is_fallback=False)
+        BaseLoadSlot(
+            hour=h, baseload_kw=kw, sample_count=100, is_fallback=False,
+            house_load_kw=house_load_kw,
+        )
         for h in range(24)
     )
     return BaseLoadProfile(
@@ -378,6 +381,46 @@ def test_baseload_increases_grid_import_when_battery_empty():
     assert all(s.expected_profit_eur < 0 for s in result.slots), (
         "Every slot should incur baseload import cost"
     )
+
+
+def test_grid_supplied_house_pays_the_house_load_not_the_drain():
+    """At min SoC the grid supplies the house: a slot costs the meter's 0.18 kW, not the 0.30 kW drain."""
+    bc = default_battery_config()
+    tc = default_tariff_config()
+    state = default_battery_state(bc.min_soc)
+    deg = degradation_cost_per_kwh(bc, state)
+    ps = build_price_series([make_price(h, 0.05) for h in range(4)], tc, now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+
+    result = optimize_schedule(
+        ps, calc, bc, state, deg, NOW,
+        base_load_profile=_flat_baseload(0.30, house_load_kw=0.18), local_tz=UTC,
+        allow_grid_charging=False, allow_discharge_to_grid=False, allow_feed_in=False,
+    )
+
+    for slot in result.slots:
+        buy = ps.slots[0].buy_eur_kwh
+        assert slot.expected_profit_eur == pytest.approx(-0.18 * buy), slot
+
+
+def test_battery_supplied_house_drains_the_storage_the_drain_names_per_slot():
+    """From 80 % with nothing else to do, every slot drains the 0.30 kWh drain, not 0.18 / 0.9."""
+    bc = default_battery_config()
+    tc = default_tariff_config()
+    state = default_battery_state(0.80)
+    deg = degradation_cost_per_kwh(bc, state)
+    ps = build_price_series([make_price(h, 0.05) for h in range(3)], tc, now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+
+    result = optimize_schedule(
+        ps, calc, bc, state, deg, NOW,
+        base_load_profile=_flat_baseload(0.30, house_load_kw=0.18), local_tz=UTC,
+        allow_grid_charging=False, allow_discharge_to_grid=False, allow_feed_in=False,
+    )
+
+    socs = [0.80] + [s.expected_soc_after for s in result.slots]
+    for before, after in zip(socs, socs[1:], strict=False):
+        assert before - after == pytest.approx(0.30 / state.estimated_capacity_kwh)
 
 
 def test_baseload_does_not_change_pure_arbitrage_decision():
@@ -1026,6 +1069,16 @@ def test_estimate_load_reserve_hand_computed_two_days():
     assert reserve == pytest.approx((11.6 + 11.2) / 0.9)
 
 
+def test_reserve_of_dark_hours_is_the_drain_when_the_load_is_below_it():
+    """House load 0.18 kW, drain 0.30 kW, 20 dark hours: 20 x 0.30 storage kWh."""
+    gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0)
+    reserve = estimate_load_reserve_kwh(
+        gen, _flat_baseload(0.30, house_load_kw=0.18), horizon_end=NOW + timedelta(days=2),
+        now=NOW, local_tz=UTC, eff=0.9, days=1,
+    )
+    assert reserve == pytest.approx(20 * 0.30)
+
+
 def test_big_solar_next_days_reserve_only_the_nights():
     """Solar covering every sunny hour leaves only the dark hours' load."""
     gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0, total_d3_kwh=20.0,
@@ -1289,7 +1342,7 @@ def test_spillover_below_one_watt_hour_is_reported_as_zero():
     outcome = SlotOutcome(
         soc_out=0.95, grid_in_kwh=0.0, grid_out_kwh=0.0, batt_charge_kwh=1.0,
         curtailed_kwh=SPILLOVER_EPS_KWH / 2, reward_eur=0.0,
-        batt_discharge_kwh=0.0,
+        batt_discharge_kwh=0.0, storage_drained_kwh=0.0,
     )
     assert spillover_kwh(outcome, mode=StorageMode.NoExport, sell_eur_kwh=0.10) == 0.0
 
@@ -1298,7 +1351,7 @@ def test_spillover_above_one_watt_hour_is_reported_as_it_is():
     outcome = SlotOutcome(
         soc_out=0.95, grid_in_kwh=0.0, grid_out_kwh=0.0, batt_charge_kwh=1.0,
         curtailed_kwh=SPILLOVER_EPS_KWH * 2, reward_eur=0.0,
-        batt_discharge_kwh=0.0,
+        batt_discharge_kwh=0.0, storage_drained_kwh=0.0,
     )
     assert spillover_kwh(outcome, mode=StorageMode.NoExport, sell_eur_kwh=0.10) == pytest.approx(
         SPILLOVER_EPS_KWH * 2,

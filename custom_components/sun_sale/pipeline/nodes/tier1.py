@@ -99,13 +99,13 @@ class BatteryStatusNode(DagNode):
 
 
 class BaseLoadProfileNode(DagNode):
-    """24h hour-of-day P15 baseload profile from per-day consumption rollups."""
+    """24h hour-of-day mean house-drain profile from per-day house-drain rollups."""
 
     output_type = BaseLoadProfile
     consumes = [ConsumptionDailyBuckets]
 
     async def _compute(self, ctx: NodeContext) -> BaseLoadProfile:
-        """Build 24-bucket P15 profile from the rolling daily-bucket history."""
+        """Build the 24-bucket mean profile from the rolling daily-bucket history."""
         buckets = ctx.require(ConsumptionDailyBuckets)
         profile = base_load_module.build_base_load_profile(
             buckets, ctx.config.local_tz, now=ctx.now,

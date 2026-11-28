@@ -74,38 +74,6 @@ def _timestamp_of(sample: Any) -> datetime:
     return sample.timestamp  # type: ignore[no-any-return]
 
 
-def _held_mean_kw(
-    in_slot: Sequence[Any],
-    extract: Callable[[Any], float],
-    *,
-    carried_in: Any | None,
-    slot_start: datetime,
-    slot_end: datetime,
-) -> float:
-    """Return the time-weighted mean power of one slot, each sample held to the next.
-
-    Args:
-        in_slot: The slot's samples, time-sorted and non-empty.
-        extract: Sample → power in kW.
-        carried_in: The newest sample before the slot, or None. It holds from
-            ``slot_start`` to the first sample in the slot.
-        slot_start: Slot start (UTC).
-        slot_end: Slot end, clamped by the caller to the window end (UTC).
-
-    Returns:
-        Mean power in kW over the covered span: the whole slot with a
-        carried-in sample, otherwise from the first sample in the slot on.
-    """
-    points = [(slot_start, extract(carried_in))] if carried_in is not None else []
-    points.extend((sample.timestamp, extract(sample)) for sample in in_slot)
-    ends = [t for t, _ in points[1:]]
-    ends.append(slot_end)
-    weighted_kw_s = sum(
-        kw * (end - start).total_seconds() for (start, kw), end in zip(points, ends, strict=True)
-    )
-    return weighted_kw_s / (slot_end - points[0][0]).total_seconds()
-
-
 class HeldMean(NamedTuple):
     """Time-weighted mean power of one window, and how much of the window it covers."""
 
@@ -113,10 +81,53 @@ class HeldMean(NamedTuple):
     covered_s: float
 
 
+def _held_mean_kw(
+    in_slot: Sequence[Any],
+    extract: Callable[[Any], float | None],
+    *,
+    carried_in: Any | None,
+    slot_start: datetime,
+    slot_end: datetime,
+) -> HeldMean | None:
+    """Return the time-weighted mean power of one slot, each sample held to the next.
+
+    Args:
+        in_slot: The slot's samples, time-sorted and non-empty.
+        extract: Sample → power in kW, or None for a sample that carries no
+            value: the span it would hold is uncovered, not held over from the
+            sample before it.
+        carried_in: The newest sample before the slot, or None. It holds from
+            ``slot_start`` to the first sample in the slot.
+        slot_start: Slot start (UTC).
+        slot_end: Slot end, clamped by the caller to the window end (UTC).
+
+    Returns:
+        Mean power in kW over the covered span and the covered seconds: the
+        whole slot with a carried-in sample, otherwise from the first sample in
+        the slot on, less the spans of samples with no value. None when no span
+        is covered.
+    """
+    points = [(slot_start, extract(carried_in))] if carried_in is not None else []
+    points.extend((sample.timestamp, extract(sample)) for sample in in_slot)
+    ends = [t for t, _ in points[1:]]
+    ends.append(slot_end)
+    weighted_kw_s = 0.0
+    covered_s = 0.0
+    for (start, kw), end in zip(points, ends, strict=True):
+        if kw is None:
+            continue
+        span_s = (end - start).total_seconds()
+        weighted_kw_s += kw * span_s
+        covered_s += span_s
+    if covered_s <= 0.0:
+        return None
+    return HeldMean(weighted_kw_s / covered_s, covered_s)
+
+
 def held_mean_over_window(
     ordered: Sequence[Any],
     stamps: Sequence[datetime],
-    extract: Callable[[Any], float],
+    extract: Callable[[Any], float | None],
     *,
     window_start: datetime,
     window_end: datetime,
@@ -132,7 +143,8 @@ def held_mean_over_window(
     Args:
         ordered: All the stream's samples, sorted by timestamp.
         stamps: ``ordered``'s timestamps, in the same order (the bisect key).
-        extract: Sample → power in kW.
+        extract: Sample → power in kW, or None for a sample that carries no
+            value; the span it would hold counts as uncovered.
         window_start: Inclusive window start (UTC).
         window_end: Exclusive window end (UTC). It is not clamped to where the
             data stops: the last sample in the window holds to this end.
@@ -141,7 +153,8 @@ def held_mean_over_window(
 
     Returns:
         The mean power over the covered span and the covered seconds, or None
-        when no sample lies inside the window.
+        when no sample lies inside the window or none of the covered span has
+        a value.
     """
     first = bisect_left(stamps, window_start)
     stop = bisect_left(stamps, window_end)
@@ -150,12 +163,10 @@ def held_mean_over_window(
     carried_in = ordered[first - 1] if first > 0 else None
     if carried_in is not None and carried_in.timestamp < window_start - carry_limit:
         carried_in = None
-    mean_kw = _held_mean_kw(
+    return _held_mean_kw(
         ordered[first:stop], extract,
         carried_in=carried_in, slot_start=window_start, slot_end=window_end,
     )
-    covered_from = window_start if carried_in is not None else ordered[first].timestamp
-    return HeldMean(mean_kw, (window_end - covered_from).total_seconds())
 
 
 class ObservedSeriesEngine:

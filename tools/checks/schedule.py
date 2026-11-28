@@ -580,7 +580,13 @@ def _recompute_reserve_kwh(
     if not forecast or not base_load or not slots or not computed_at or eff <= 0:
         return None
     tz = ZoneInfo(snap.config.get("time_zone") or "UTC")
-    load_by_hour = {s["hour"]: s["baseload_kw"] for s in base_load.get("slots") or []}
+    # Per hour: the house load H and the storage kWh spent per kWh of it, r = min(eff, H / D).
+    load_by_hour: dict[int, tuple[float, float]] = {}
+    for s in base_load.get("slots") or []:
+        drain_kw = s["baseload_kw"]
+        load_kw = drain_kw if s.get("house_load_kw") is None else s["house_load_kw"]
+        cover = min(eff, load_kw / drain_kw) if drain_kw > 0 and load_kw > 0 else eff
+        load_by_hour[s["hour"]] = (load_kw, cover)
 
     today = datetime.fromisoformat(computed_at).astimezone(tz).date()
     keys = ("total_today_kwh", "total_tomorrow_kwh", "total_d2_kwh", "total_d3_kwh",
@@ -599,15 +605,16 @@ def _recompute_reserve_kwh(
             break
 
     horizon_end = datetime.fromisoformat(slots[-1]["end"])
-    shortfall = 0.0
+    shortfall_storage = 0.0
     for i in range(days * 24):
         local = (horizon_end + timedelta(hours=i)).astimezone(tz)
         total = totals.get(local.date(), 0.0)
         if total <= 0:
             continue  # no forecast for this day — skipped, as in the pipeline
         solar = shape[local.hour] * total
-        shortfall += max(0.0, load_by_hour.get(local.hour, 0.0) - solar)
-    return (shortfall + max(0.0, extra_kwh)) / eff
+        load_kw, cover = load_by_hour.get(local.hour, (0.0, eff))
+        shortfall_storage += max(0.0, load_kw - solar) / cover
+    return shortfall_storage + max(0.0, extra_kwh) / eff
 
 
 class ScheduleSlotsTable(Static):

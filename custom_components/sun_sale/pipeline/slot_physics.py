@@ -16,12 +16,15 @@ Conventions:
     charge leg; the round-trip loss sits on the discharge leg). The
     storage-side SoC gain is ``batt_charge_kwh / est_capacity_kwh``.
   - ``batt_discharge_kwh`` is AC energy delivered by the battery; the
-    underlying storage drain is ``batt_discharge_kwh / round_trip_efficiency``.
+    underlying storage drain is ``batt_discharge_kwh / round_trip_efficiency``
+    for energy exported to the grid, and ``/ load_cover_eff`` for the part that
+    covers the house (the inverter's own draw runs only while it supplies the
+    house, so a kWh of house load costs more storage than a kWh exported).
   - ``curtailed_kwh`` is solar generation that the mode neither used,
     stored, nor exported.
   - ``reward_eur`` = ``grid_out * sell − grid_in * buy − throughput * deg``,
     where throughput is the storage-side battery energy moved (charge AC +
-    discharge AC / efficiency), so a full charge-discharge cycle pays the
+    the storage drain above), so a full charge-discharge cycle pays the
     wear twice (``deg × 2`` per kWh round trip).
 
 slot_physics never "second-guesses" a mode: FeedIn/SelfUse will export
@@ -49,6 +52,7 @@ class SlotOutcome:
     grid_out_kwh: float           # AC kWh exported to grid (>=0)
     batt_charge_kwh: float        # AC kWh charged into battery (>=0)
     batt_discharge_kwh: float     # AC kWh delivered from battery (>=0)
+    storage_drained_kwh: float    # storage kWh the discharge drained (>=0)
     curtailed_kwh: float          # solar kWh neither used, stored, nor exported (>=0)
     reward_eur: float             # net reward for the slot (revenue − cost − deg)
 
@@ -72,6 +76,7 @@ def simulate_slot(
     deg_cost_eur_kwh: float,
     export_limit_kw: float | None = None,
     max_discharge_to_grid_kw: float | None = None,
+    load_cover_eff: float | None = None,
 ) -> SlotOutcome:
     """Compute the outcome of applying ``mode`` for one slot.
 
@@ -79,7 +84,8 @@ def simulate_slot(
         soc_in: Battery state-of-charge at the start of the slot (0..1).
         mode: Inverter StorageMode to apply for the whole slot.
         solar_kwh: Expected solar generation during the slot (>=0).
-        baseload_kwh: Expected household baseload draw during the slot (>=0).
+        baseload_kwh: Expected house load during the slot (>=0): what the grid
+            supplies when the battery does not.
         buy_eur_kwh: Effective grid buy price (already includes tariff fees).
         sell_eur_kwh: Effective grid sell price; may be zero or negative.
         slot_hours: Slot duration in hours (e.g. 0.25 for 15-min slots).
@@ -95,12 +101,18 @@ def simulate_slot(
             Discharge-to-grid mode; ``None`` means uncapped (hardware limit
             from ``battery_cfg.max_discharge_power_kw`` applies). Does not
             affect battery discharge in SelfUse/NoExport (load cover).
+        load_cover_eff: AC kWh of house load delivered per storage kWh drained
+            while the battery supplies the house (the house load over the
+            house drain, at most ``round_trip_efficiency``); ``None`` means
+            ``round_trip_efficiency``. Export legs always use
+            ``round_trip_efficiency``.
 
     Returns:
         SlotOutcome describing every energy flow and the resulting reward.
     """
     cap_kwh = max(0.0, est_capacity_kwh)
     eff = battery_cfg.round_trip_efficiency
+    cover_eff = eff if load_cover_eff is None else load_cover_eff
     max_charge_kwh = max(0.0, battery_cfg.max_charge_power_kw * slot_hours)
     max_discharge_kwh = max(0.0, battery_cfg.max_discharge_power_kw * slot_hours)
     headroom_kwh = max(0.0, (battery_cfg.max_soc - soc_in) * cap_kwh)
@@ -120,19 +132,19 @@ def simulate_slot(
         # Hold: charge from surplus allowed, discharge barred, export disabled.
         flows = _simulate_self_use(
             solar_kwh, baseload_kwh, headroom_kwh,
-            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh=0.0, eff=eff,
+            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh=0.0, cover_eff=cover_eff,
             export_cap_kwh=0.0,
         )
     elif mode == StorageMode.SelfUse:
         flows = _simulate_self_use(
             solar_kwh, baseload_kwh, headroom_kwh,
-            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, eff,
+            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, cover_eff,
             export_cap_kwh=export_cap_kwh,
         )
     elif mode == StorageMode.NoExport:
         flows = _simulate_self_use(
             solar_kwh, baseload_kwh, headroom_kwh,
-            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, eff,
+            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, cover_eff,
             export_cap_kwh=0.0,
         )
     elif mode == StorageMode.GridCharge:
@@ -148,12 +160,12 @@ def simulate_slot(
             effective_discharge_storage_kwh = max_discharge_storage_kwh
         flows = _simulate_discharge(
             solar_kwh, baseload_kwh, drawdown_storage_kwh,
-            effective_discharge_storage_kwh, eff, export_cap_kwh,
+            effective_discharge_storage_kwh, eff, cover_eff, export_cap_kwh,
         )
     elif mode == StorageMode.FeedIn:
         flows = _simulate_feed_in(
             solar_kwh, baseload_kwh, headroom_kwh,
-            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, eff,
+            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh, cover_eff,
             export_cap_kwh,
         )
     else:
@@ -162,15 +174,14 @@ def simulate_slot(
             solar_kwh, baseload_kwh, export_cap_kwh=0.0,
         )
 
-    soc_out = _new_soc(soc_in, flows.batt_charge, flows.batt_discharge, cap_kwh, eff)
+    storage_drained = _storage_drained(flows, eff=eff, cover_eff=cover_eff)
+    soc_out = _new_soc(soc_in, flows.batt_charge, storage_drained, cap_kwh)
     # A battery already below min_soc (an inverter over-discharge) is lifted only
     # by the energy actually charged — clamping to min_soc would report a free
     # refill to the floor and hide the deficit from the planner.
     soc_out = _clamp(soc_out, min(battery_cfg.min_soc, soc_in), battery_cfg.max_soc)
 
-    throughput_storage = flows.batt_charge + (
-        flows.batt_discharge / eff if eff > 0 else 0.0
-    )
+    throughput_storage = flows.batt_charge + storage_drained
     reward = (
         flows.grid_out * sell_eur_kwh
         - flows.grid_in * buy_eur_kwh
@@ -183,6 +194,7 @@ def simulate_slot(
         grid_out_kwh=flows.grid_out,
         batt_charge_kwh=flows.batt_charge,
         batt_discharge_kwh=flows.batt_discharge,
+        storage_drained_kwh=storage_drained,
         curtailed_kwh=flows.curtailed,
         reward_eur=reward,
     )
@@ -240,6 +252,7 @@ class _Flows:
     batt_charge: float
     batt_discharge: float
     curtailed: float
+    batt_to_house: float = 0.0  # part of batt_discharge that covers the house load
 
 
 def _simulate_idle(
@@ -282,7 +295,7 @@ def _simulate_self_use(
     drawdown_storage_kwh: float,
     max_charge_kwh: float,
     max_discharge_kwh: float,
-    eff: float,
+    cover_eff: float,
     export_cap_kwh: float,
 ) -> _Flows:
     """Self-use family (SelfUse / NoExport): battery balances solar vs load.
@@ -298,7 +311,7 @@ def _simulate_self_use(
         drawdown_storage_kwh: Storage-side energy available for discharge.
         max_charge_kwh: Max AC charge energy this slot.
         max_discharge_kwh: Max AC discharge energy this slot.
-        eff: Round-trip efficiency (used to translate storage drawdown to AC).
+        cover_eff: AC house load delivered per storage kWh drained.
         export_cap_kwh: Export cap (0 disables export entirely).
 
     Returns:
@@ -307,8 +320,8 @@ def _simulate_self_use(
     deficit, surplus = _solar_vs_load(solar_kwh, baseload_kwh)
 
     # Battery covers as much of the AC deficit as physics permits.
-    # Storage drawdown × eff is the AC energy the storage can deliver this slot.
-    max_ac_discharge = min(max_discharge_kwh, drawdown_storage_kwh * eff)
+    # Storage drawdown × cover_eff is the AC load the storage can cover this slot.
+    max_ac_discharge = min(max_discharge_kwh, drawdown_storage_kwh * cover_eff)
     batt_discharge = min(deficit, max_ac_discharge)
     grid_in = deficit - batt_discharge
 
@@ -324,6 +337,7 @@ def _simulate_self_use(
         batt_charge=batt_charge,
         batt_discharge=batt_discharge,
         curtailed=curtailed,
+        batt_to_house=batt_discharge,
     )
 
 
@@ -389,6 +403,7 @@ def _simulate_discharge(
     drawdown_storage_kwh: float,
     max_discharge_storage_kwh: float,
     eff: float,
+    cover_eff: float,
     export_cap_kwh: float,
 ) -> _Flows:
     """Discharge: force battery discharge; total export capped like the hardware.
@@ -408,7 +423,8 @@ def _simulate_discharge(
         drawdown_storage_kwh: Storage-side energy available for discharge.
         max_discharge_storage_kwh: Max storage drain this slot
             (=max_discharge_kwh / eff).
-        eff: Round-trip efficiency applied on the discharge leg.
+        eff: Round-trip efficiency applied on the export leg.
+        cover_eff: AC house load delivered per storage kWh drained (the house leg).
         export_cap_kwh: Export cap in kWh (``inf`` when uncapped).
 
     Returns:
@@ -423,12 +439,15 @@ def _simulate_discharge(
     # Battery serves the load deficit first, then exports into the budget the
     # solar left. Drain only what load + export can absorb — the backflow
     # limit throttles the discharge itself, not just the export.
-    batt_ac_max = min(drawdown_storage_kwh, max_discharge_storage_kwh) * eff
-    batt_for_load = min(baseload_deficit, batt_ac_max)
+    # The house leg spends 1 / cover_eff storage per AC kWh, the export leg
+    # 1 / eff; the house leg takes its share of the storage first.
+    usable_storage_kwh = min(drawdown_storage_kwh, max_discharge_storage_kwh)
+    batt_ac_max = usable_storage_kwh * eff
+    batt_for_load = min(baseload_deficit, usable_storage_kwh * cover_eff)
     grid_in = baseload_deficit - batt_for_load
-    batt_for_export = min(
-        batt_ac_max - batt_for_load, export_cap_kwh - solar_export,
-    )
+    house_leg_ac_equivalent = batt_for_load * (eff / cover_eff) if cover_eff > 0 else 0.0
+    export_room_ac = max(0.0, batt_ac_max - house_leg_ac_equivalent)
+    batt_for_export = min(export_room_ac, export_cap_kwh - solar_export)
     batt_discharge_ac = batt_for_load + batt_for_export
 
     return _Flows(
@@ -437,6 +456,7 @@ def _simulate_discharge(
         batt_charge=0.0,
         batt_discharge=batt_discharge_ac,
         curtailed=curtailed,
+        batt_to_house=batt_for_load,
     )
 
 
@@ -447,7 +467,7 @@ def _simulate_feed_in(
     drawdown_storage_kwh: float,
     max_charge_kwh: float,
     max_discharge_kwh: float,
-    eff: float,
+    cover_eff: float,
     export_cap_kwh: float,
 ) -> _Flows:
     """FeedIn: export-priority for surplus PV; battery still covers load deficit.
@@ -466,7 +486,7 @@ def _simulate_feed_in(
         drawdown_storage_kwh: Storage-side energy available for discharge.
         max_charge_kwh: Max AC charge energy this slot.
         max_discharge_kwh: Max AC discharge energy this slot.
-        eff: Round-trip efficiency (translates storage drawdown to AC).
+        cover_eff: AC house load delivered per storage kWh drained.
         export_cap_kwh: Export cap in kWh.
 
     Returns:
@@ -478,7 +498,7 @@ def _simulate_feed_in(
 
     # A slot has either a deficit or a surplus, so the discharge branch here and
     # the charge branch below never both fire.
-    max_ac_discharge = min(max_discharge_kwh, drawdown_storage_kwh * eff)
+    max_ac_discharge = min(max_discharge_kwh, drawdown_storage_kwh * cover_eff)
     batt_discharge = min(baseload_deficit, max_ac_discharge)
     grid_in = baseload_deficit - batt_discharge
 
@@ -493,6 +513,7 @@ def _simulate_feed_in(
         batt_charge=batt_charge,
         batt_discharge=batt_discharge,
         curtailed=curtailed,
+        batt_to_house=batt_discharge,
     )
 
 
@@ -542,33 +563,52 @@ def _export_or_curtail(
     return exported, surplus_kwh - exported
 
 
+def _storage_drained(flows: _Flows, *, eff: float, cover_eff: float) -> float:
+    """Return the storage kWh a slot's battery discharge drains.
+
+    The part delivered to the house costs ``1 / cover_eff`` storage per AC kWh
+    (the inverter's own draw runs while it supplies the house), the part
+    exported to the grid ``1 / eff``.
+
+    Args:
+        flows: The slot's AC flows.
+        eff: Round-trip efficiency (export leg).
+        cover_eff: AC house load delivered per storage kWh drained (house leg).
+
+    Returns:
+        Storage kWh drained (>= 0); a leg with a non-positive efficiency drains 0.
+    """
+    to_house = flows.batt_to_house
+    to_grid = flows.batt_discharge - to_house
+    return (
+        (to_house / cover_eff if cover_eff > 0 else 0.0)
+        + (to_grid / eff if eff > 0 else 0.0)
+    )
+
+
 def _new_soc(
     soc_in: float,
     batt_charge_ac: float,
-    batt_discharge_ac: float,
+    storage_drained_kwh: float,
     capacity_kwh: float,
-    eff: float,
 ) -> float:
-    """Compute end-of-slot SoC from AC flow magnitudes.
+    """Compute end-of-slot SoC from the charge and the storage drain.
 
     Charge is loss-free on the storage side (1 kWh AC in → 1 kWh stored);
-    discharge applies the full round-trip efficiency loss on the AC side
-    (1 kWh stored → eff kWh AC out).
+    the discharge losses are already in ``storage_drained_kwh``.
 
     Args:
         soc_in: SoC at the start of the slot.
         batt_charge_ac: AC kWh charged into the battery.
-        batt_discharge_ac: AC kWh delivered from the battery.
+        storage_drained_kwh: Storage kWh drained (``_storage_drained``).
         capacity_kwh: Usable battery capacity.
-        eff: Round-trip efficiency.
 
     Returns:
         SoC at the end of the slot (unclamped).
     """
     if capacity_kwh <= 0:
         return soc_in
-    storage_drained = batt_discharge_ac / eff if eff > 0 else 0.0
-    return soc_in + (batt_charge_ac - storage_drained) / capacity_kwh
+    return soc_in + (batt_charge_ac - storage_drained_kwh) / capacity_kwh
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:

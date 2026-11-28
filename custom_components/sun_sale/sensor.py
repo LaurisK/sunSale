@@ -1125,7 +1125,7 @@ class _BaseloadSensor(_BaseSensor):
 
 
 class CurrentBaseloadSensor(_BaseloadSensor):
-    """Sensor reporting the estimated household base load at the current time slot."""
+    """Sensor reporting the planner's mean house drain at the current time slot."""
 
     _attr_name = "sunSale Current Baseload"
     _attr_native_unit_of_measurement = "kW"
@@ -1138,7 +1138,7 @@ class CurrentBaseloadSensor(_BaseloadSensor):
 
     @property
     def native_value(self) -> float | None:
-        """Return estimated household base load for the current hour in kW.
+        """Return the mean house drain the planner uses for the current hour in kW.
 
         Returns:
             Base load kW rounded to 3 dp, or None when the profile is unavailable.
@@ -1154,7 +1154,7 @@ class CurrentBaseloadSensor(_BaseloadSensor):
         """Return full baseload profile statistics and hourly slot data.
 
         Returns:
-            Dict with fallback_kw, percentiles, confidence, sample counts, and hourly slots.
+            Dict with fallback_kw, diagnostic percentiles, confidence, sample counts, and hourly slots.
         """
         profile = self._profile
         if profile is None:

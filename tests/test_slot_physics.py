@@ -36,6 +36,7 @@ def _sim(
     est_capacity_kwh: float = 10.0,
     deg_cost_eur_kwh: float = 0.04,
     export_limit_kw: float | None = None,
+    load_cover_eff: float | None = None,
 ) -> SlotOutcome:
     """Convenience wrapper for simulate_slot with sensible defaults."""
     return simulate_slot(
@@ -50,6 +51,7 @@ def _sim(
         est_capacity_kwh=est_capacity_kwh,
         deg_cost_eur_kwh=deg_cost_eur_kwh,
         export_limit_kw=export_limit_kw,
+        load_cover_eff=load_cover_eff,
     )
 
 
@@ -539,3 +541,90 @@ def test_mass_balance_holds_for_every_mode(mode, scenario):
     )
     # SoC must be inside bounds.
     assert cfg.min_soc - 1e-9 <= out.soc_out <= cfg.max_soc + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# House load H against house drain D (load_cover_eff = H / D)
+#
+# House load 0.18 kWh a slot, drain 0.30 kWh: a storage kWh covers 0.6 kWh of
+# house load. Battery 10 kWh, SoC 0.50, one-hour slots, no sun.
+# ---------------------------------------------------------------------------
+
+_HOUSE_KWH = 0.18
+_COVER_EFF = 0.6            # H / D = 0.18 / 0.30
+_DRAIN_KWH = 0.30           # storage kWh to cover the house load
+
+
+def test_self_use_battery_supplying_the_house_drains_the_storage_the_drain_names():
+    out = _sim(
+        mode=StorageMode.SelfUse, baseload_kwh=_HOUSE_KWH, load_cover_eff=_COVER_EFF,
+    )
+
+    assert out.grid_in_kwh == 0.0
+    assert out.batt_discharge_kwh == pytest.approx(_HOUSE_KWH)
+    assert out.soc_out == pytest.approx(0.50 - _DRAIN_KWH / 10.0)
+
+
+def test_wear_of_a_battery_supplied_house_is_charged_on_the_storage_drained():
+    out = _sim(
+        mode=StorageMode.SelfUse, baseload_kwh=_HOUSE_KWH, load_cover_eff=_COVER_EFF,
+        deg_cost_eur_kwh=0.04,
+    )
+
+    assert out.reward_eur == pytest.approx(-_DRAIN_KWH * 0.04)
+
+
+def test_standby_house_on_the_grid_buys_the_house_load_only():
+    out = _sim(
+        mode=StorageMode.StandBy, baseload_kwh=_HOUSE_KWH, load_cover_eff=_COVER_EFF,
+        buy_eur_kwh=0.20,
+    )
+
+    assert out.grid_in_kwh == pytest.approx(_HOUSE_KWH)
+    assert out.soc_out == pytest.approx(0.50)
+    assert out.reward_eur == pytest.approx(-_HOUSE_KWH * 0.20)
+
+
+def test_self_use_at_min_soc_buys_the_house_load_only():
+    cfg = default_battery_config()
+    out = _sim(
+        mode=StorageMode.SelfUse, soc_in=cfg.min_soc, baseload_kwh=_HOUSE_KWH,
+        load_cover_eff=_COVER_EFF,
+    )
+
+    assert out.grid_in_kwh == pytest.approx(_HOUSE_KWH)
+    assert out.batt_discharge_kwh == 0.0
+
+
+def test_discharge_drains_the_house_part_at_the_cover_efficiency_and_the_export_at_round_trip():
+    eff = default_battery_config().round_trip_efficiency
+    out = _sim(
+        mode=StorageMode.Discharge, baseload_kwh=_HOUSE_KWH, load_cover_eff=_COVER_EFF,
+        export_limit_kw=1.0,
+    )
+
+    assert out.grid_in_kwh == 0.0
+    assert out.grid_out_kwh == pytest.approx(1.0)
+    assert out.batt_discharge_kwh == pytest.approx(_HOUSE_KWH + 1.0)
+    assert out.soc_out == pytest.approx(0.50 - (_DRAIN_KWH + 1.0 / eff) / 10.0)
+
+
+def test_discharge_never_drains_below_the_floor_when_the_house_leg_costs_more_storage():
+    cfg = default_battery_config()
+    out = _sim(
+        mode=StorageMode.Discharge, soc_in=cfg.min_soc + 0.05, baseload_kwh=_HOUSE_KWH,
+        load_cover_eff=_COVER_EFF,
+    )
+
+    assert out.soc_out == pytest.approx(cfg.min_soc)
+    assert out.batt_discharge_kwh == pytest.approx(
+        _HOUSE_KWH + (0.5 - _DRAIN_KWH) * cfg.round_trip_efficiency,
+    )
+
+
+@pytest.mark.parametrize("mode", [StorageMode.SelfUse, StorageMode.NoExport, StorageMode.FeedIn, StorageMode.Discharge])
+def test_a_cover_efficiency_equal_to_the_round_trip_efficiency_changes_nothing(mode):
+    eff = default_battery_config().round_trip_efficiency
+    kwargs = {"mode": mode, "solar_kwh": 0.1, "baseload_kwh": 0.5}
+
+    assert _sim(**kwargs, load_cover_eff=eff) == _sim(**kwargs)

@@ -1222,7 +1222,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # Backfill the consumption-daily store from any complete local days
         # already present in the derived-power history. With the standard
         # 2-day derived retention this seeds 1–2 records (typically
-        # yesterday + day-before-yesterday) so the per-hour P15 builder has
+        # yesterday + day-before-yesterday) so the per-hour mean builder has
         # something to chew on before the regular per-cycle finalise hook
         # accumulates fresh days. Idempotent — skipped for dates already
         # recorded.

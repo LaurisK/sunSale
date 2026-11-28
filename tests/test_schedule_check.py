@@ -164,6 +164,24 @@ def test_terminal_recompute_honours_days_and_extra() -> None:
     assert result.overall_ok is True
 
 
+def test_terminal_recompute_spends_the_drain_per_house_load_kwh() -> None:
+    """House load 0.3 kW over drain 0.5 kW: 72 h x 0.3 kWh at 0.6 per storage kWh = 36 storage kWh."""
+    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 36.0})
+    for slot in snap.debug["pipeline"]["base_load_profile"]["slots"]:
+        slot["house_load_kw"] = 0.3
+    result = check_schedule(snap)
+    assert result.terminal.computed_reserve_kwh == pytest.approx(36.0)
+    assert result.overall_ok is True
+
+
+def test_terminal_recompute_flags_a_reserve_sized_on_the_house_load_alone() -> None:
+    """A reserve that ignores the inverter overhead (72 x 0.3 / 0.9 = 24) fails the check."""
+    snap = _terminal_snap({**_GOOD_TERMINAL, "reserve_kwh": 24.0})
+    for slot in snap.debug["pipeline"]["base_load_profile"]["slots"]:
+        slot["house_load_kw"] = 0.3
+    assert check_schedule(snap).overall_ok is False
+
+
 def test_terminal_recompute_skips_days_without_forecast() -> None:
     """Days the forecast has no total for add nothing, as in the pipeline.
 

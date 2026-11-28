@@ -15,8 +15,12 @@ import pytest
 
 from custom_components.sun_sale.contract.const import DOMAIN
 from custom_components.sun_sale.contract.models import (
+    BaseLoadProfile,
+    BaseLoadSlot,
     BatteryState,
     CalculationResult,
+    ConsumptionDailyBuckets,
+    ConsumptionDayRecord,
     DerivedPowerHistory,
     DerivedPowerSample,
     DischargeGate,
@@ -473,6 +477,33 @@ def test_schedule_precharge_none_for_a_hand_built_schedule():
     """A schedule built without the precharge block reports None."""
     result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["precharge"] is None
+
+
+def test_base_load_profile_and_day_records_expose_the_house_load_beside_the_drain():
+    """The deep check reads both means from the debug data."""
+    coord = make_coordinator()
+    coord.data["base_load_profile"] = BaseLoadProfile(
+        slots=tuple(
+            BaseLoadSlot(
+                hour=h, baseload_kw=0.30, sample_count=9, is_fallback=False, house_load_kw=0.18,
+            )
+            for h in range(24)
+        ),
+        fallback_kw=0.3, overall_p10_kw=0.3, overall_median_kw=0.3,
+        confidence=1.0, sample_count=216, distinct_days=9, computed_at=NOW,
+    )
+    coord.data["consumption_daily_buckets"] = ConsumptionDailyBuckets(records=(
+        ConsumptionDayRecord(
+            local_date=date(2024, 1, 14), hour_kwh=(0.3,) * 24, hour_load_kwh=(0.18,) * 24,
+            hour_completeness=(1.0,) * 24, finalised_at=NOW,
+        ),
+    ))
+
+    entry = _entry_dict("e", coord)
+
+    assert entry["pipeline"]["base_load_profile"]["slots"][5]["house_load_kw"] == 0.18
+    record = entry["inputs"]["consumption_daily_buckets"]["records"][0]
+    assert record["hour_load_kwh"] == [0.18] * 24
 
 
 def test_inputs_yesterday_solar_carries_the_stored_yesterday_bucket():

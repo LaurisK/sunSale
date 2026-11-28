@@ -15,8 +15,10 @@ from custom_components.sun_sale.inbound.observer.engine import (
     BAKE_STATUS_SKIPPED_NO_SOURCE,
     BAKE_STATUS_SKIPPED_OUT_OF_RANGE,
     BAKE_STATUS_SKIPPED_ZERO_SUM,
+    HeldMean,
     ObservedSeriesEngine,
     Side,
+    held_mean_over_window,
 )
 from tests.conftest import BASE_DT
 
@@ -501,3 +503,60 @@ def test_bake_in_missing_side_in_counter_dict_treated_as_no_source() -> None:
     )
     assert out["grid_import"][1] == BAKE_STATUS_OK
     assert out["grid_export"][1] == BAKE_STATUS_SKIPPED_NO_SOURCE
+
+
+# ---------------------------------------------------------------------------
+# held_mean_over_window — samples that carry no value
+# ---------------------------------------------------------------------------
+
+
+def _held_hour(samples: list[_PowerSample], *, valueless_kw: float | None = None) -> HeldMean | None:
+    """Return the held mean of the hour starting at NOW; ``valueless_kw`` marks no-value samples."""
+    ordered = sorted(samples, key=lambda s: s.timestamp)
+    return held_mean_over_window(
+        ordered, [s.timestamp for s in ordered],
+        lambda s: None if s.kw == valueless_kw else s.kw,
+        window_start=NOW, window_end=NOW + timedelta(hours=1),
+        carry_limit=timedelta(hours=1),
+    )
+
+
+def test_held_mean_valueless_sample_span_is_uncovered_not_held_over() -> None:
+    """2 kW from :00, a no-value sample at :30: the mean is 2 kW over 30 min, not 60."""
+    held = _held_hour(
+        [_PowerSample(NOW, kw=2.0), _PowerSample(NOW + timedelta(minutes=30), kw=-1.0)],
+        valueless_kw=-1.0,
+    )
+
+    assert held == pytest.approx(HeldMean(2.0, 1800.0))
+
+
+def test_held_mean_valueless_sample_in_the_middle_is_skipped_over() -> None:
+    """2 kW for 20 min, nothing for 20 min, 4 kW for 20 min: mean 3 kW over 40 min."""
+    held = _held_hour(
+        [
+            _PowerSample(NOW, kw=2.0),
+            _PowerSample(NOW + timedelta(minutes=20), kw=-1.0),
+            _PowerSample(NOW + timedelta(minutes=40), kw=4.0),
+        ],
+        valueless_kw=-1.0,
+    )
+
+    assert held == pytest.approx(HeldMean(3.0, 2400.0))
+
+
+def test_held_mean_valueless_carried_in_sample_leaves_the_head_uncovered() -> None:
+    """A no-value sample carried into the window covers nothing before the first real one."""
+    held = _held_hour(
+        [_PowerSample(NOW - timedelta(minutes=10), kw=-1.0), _PowerSample(NOW + timedelta(minutes=30), kw=5.0)],
+        valueless_kw=-1.0,
+    )
+
+    assert held == pytest.approx(HeldMean(5.0, 1800.0))
+
+
+def test_held_mean_window_of_only_valueless_samples_has_no_mean() -> None:
+    """No covered span at all is None, like a window without samples."""
+    held = _held_hour([_PowerSample(NOW, kw=-1.0)], valueless_kw=-1.0)
+
+    assert held is None

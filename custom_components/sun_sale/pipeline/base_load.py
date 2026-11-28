@@ -5,7 +5,8 @@ Pure Python — no Home Assistant imports, no third-party deps.
 Two public functions:
 
   - `build_base_load_profile(buckets, local_tz, ...)` — per local hour-of-day
-    P15 floor across a rolling window of finalised daily hour-bucket rollups
+    mean house drain (and house load) across a rolling window of finalised daily
+    hour-bucket rollups
     (one ``ConsumptionDayRecord`` per local date, populated by
     ``inbound/consumption_daily.try_finalise_yesterday_consumption``).
   - `estimate_battery_runtime(status, config, profile, ...)` —
@@ -16,16 +17,22 @@ Two public functions:
 
 Design decisions:
 
-  - **P15 over per-day hour-bucket sums**: each day contributes one value
-    per hour bucket (the day's mean consumption_kw × 1 hour). P15 across
-    20–30 days picks roughly the 3rd-quietest day, rejecting EV / oven /
-    laundry spikes while staying robust against a single anomalously quiet
-    day. Higher percentile than the classic P10 to avoid being anchored to
-    one outlier early in the rolling window.
+  - **Mean of the per-day hour values, every hour**: each day contributes one
+    value per hour bucket — the day's mean house drain (consumption plus
+    inverter losses, ``derived.house_drain_kw``) over the samples where the
+    battery or the sun supplies the house, times 1 hour, and the day's mean
+    house load (``derived.consumption_kw``) over the same samples. The two
+    figures are the drain D and the house load H: the battery spends D of
+    storage to supply H, a grid-supplied house buys only H. The mean, not a
+    floor: the planner needs what the battery really drains, and the earlier
+    quiet-days floor ran 2-4x below it. Daytime hours are averaged too; heavy
+    loads enter the plan on purpose.
   - **Per-hour completeness gate**: a day's contribution to a particular
     hour bucket is dropped when the held derived samples cover less than 80%
     of that hour (each sample holds its value until the next). Prevents
-    inverter outages from artificially depressing the floor.
+    inverter outages from artificially depressing the mean. Spans of grid
+    trade and of an idle inverter on the grid are uncovered by construction
+    (see ``inbound/consumption_daily``).
   - All bucket keys are computed in local time; persistent records key on
     ``date`` so DST and timezone changes are unambiguous.
   - Runtime estimate ignores forecast solar and the schedule.
@@ -55,19 +62,10 @@ MIN_HISTORY_DAYS = 7
 # each contribution here is already a higher-quality whole-hour aggregate.
 MIN_BUCKET_DAYS = 5
 
-# Floor percentile per bucket. P15 instead of the historical P10 to reduce
-# the single-quiet-day anchor effect — the window can be as small as 7 days
-# during bootstrap, and P10 of 7 collapses to "min of 7" which is volatile.
-DEFAULT_PERCENTILE = 0.15
-
 # Rolling window of finalised days considered. Aligned with
 # ``CONSUMPTION_DAILY_WINDOW_DAYS`` in const.py; passed explicitly to keep
 # this module free of any storage-layer coupling.
 DEFAULT_WINDOW_DAYS = 30
-
-# Cross-bucket fallback percentile — wider than the per-bucket P15 since the
-# sample pool spans every hour (less signal per hour kept).
-DEFAULT_FALLBACK_PERCENTILE = 0.20
 
 # Last-resort default when there is no qualified history at all (fresh install).
 # Matches `inbound/battery._DEFAULT_HOUSEHOLD_LOAD_KW`.
@@ -90,16 +88,16 @@ def build_base_load_profile(
     local_tz: tzinfo,
     now: datetime | None = None,
     window_days: int = DEFAULT_WINDOW_DAYS,
-    percentile: float = DEFAULT_PERCENTILE,
     min_hour_completeness: float = CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS,
 ) -> BaseLoadProfile:
-    """Build a 24-bucket (local hour) P15-floor baseload profile from daily rollups.
+    """Build a 24-bucket (local hour) mean house-load profile from daily rollups.
 
     Each input ``ConsumptionDayRecord`` contributes its 24 ``hour_kwh``
-    values to the corresponding hour buckets, gated by per-hour
-    completeness. The per-hour ``baseload_kw`` is the configured
-    percentile (default P15) across the qualified contributions; bucket
-    duration is 1 hour so ``kwh == kw`` per slot.
+    and ``hour_load_kwh`` values to the corresponding hour buckets, gated by
+    per-hour completeness. The per-hour ``baseload_kw`` (drain) and
+    ``house_load_kw`` are the means of the qualified contributions; the
+    cross-hour fallbacks are the means of all of them. Bucket duration is
+    1 hour so ``kwh == kw`` per slot.
 
     Args:
         buckets: Rolling history of finalised per-day hour-bucket rollups.
@@ -109,7 +107,6 @@ def build_base_load_profile(
             ``estimate_battery_runtime``.
         now: Reference time for the rolling window; defaults to UTC now.
         window_days: How many recent finalised days to include.
-        percentile: Per-bucket percentile (default 0.15). 0 ≤ p ≤ 1.
         min_hour_completeness: Per-day per-hour minimum share of the hour
             covered by held samples (0..1) for that day's contribution to qualify.
 
@@ -135,7 +132,10 @@ def build_base_load_profile(
         window_records, min_hour_completeness,
     )
     all_qualified_values = [
-        v for hour_values in qualified_per_hour for v in hour_values
+        v for hour_values in qualified_per_hour for v, _ in hour_values
+    ]
+    all_qualified_loads = [
+        load for hour_values in qualified_per_hour for _, load in hour_values
     ]
 
     overall_p10 = (
@@ -151,16 +151,18 @@ def build_base_load_profile(
 
     if distinct_days < MIN_HISTORY_DAYS:
         fallback = (
-            _percentile(all_qualified_values, DEFAULT_FALLBACK_PERCENTILE)
+            _mean(all_qualified_values)
             if all_qualified_values
             else DEFAULT_STUB_KW
         )
+        fallback_load = _mean(all_qualified_loads) if all_qualified_loads else None
         slots = tuple(
             BaseLoadSlot(
                 hour=h,
                 baseload_kw=fallback,
                 sample_count=0,
                 is_fallback=True,
+                house_load_kw=fallback_load,
             )
             for h in range(24)
         )
@@ -175,7 +177,8 @@ def build_base_load_profile(
             computed_at=now,
         )
 
-    fallback_kw = _percentile(all_qualified_values, DEFAULT_FALLBACK_PERCENTILE)
+    fallback_kw = _mean(all_qualified_values)
+    fallback_load_kw = _mean(all_qualified_loads) if all_qualified_loads else None
 
     slots_list: list[BaseLoadSlot] = []
     for h in range(24):
@@ -186,13 +189,15 @@ def build_base_load_profile(
                 baseload_kw=fallback_kw,
                 sample_count=len(values),
                 is_fallback=True,
+                house_load_kw=fallback_load_kw,
             ))
         else:
             slots_list.append(BaseLoadSlot(
                 hour=h,
-                baseload_kw=_percentile(values, percentile),
+                baseload_kw=_mean(v for v, _ in values),
                 sample_count=len(values),
                 is_fallback=False,
+                house_load_kw=_mean(load for _, load in values),
             ))
 
     return BaseLoadProfile(
@@ -232,8 +237,8 @@ def _records_in_window(
 def _qualified_values_per_hour(
     records: Iterable[ConsumptionDayRecord],
     min_hour_completeness: float,
-) -> list[list[float]]:
-    """Collect per-hour kWh contributions that clear the completeness gate.
+) -> list[list[tuple[float, float]]]:
+    """Collect per-hour (drain, load) kWh contributions that clear the completeness gate.
 
     Args:
         records: Day records inside the rolling window.
@@ -241,14 +246,15 @@ def _qualified_values_per_hour(
             record's contribution to count.
 
     Returns:
-        Length-24 list. Element ``h`` is the list of qualified ``hour_kwh[h]``
-        values across the input records, in input order.
+        Length-24 list. Element ``h`` is the list of qualified
+        ``(hour_kwh[h], hour_load_kwh[h])`` pairs across the input records, in
+        input order.
     """
-    per_hour: list[list[float]] = [[] for _ in range(24)]
+    per_hour: list[list[tuple[float, float]]] = [[] for _ in range(24)]
     for r in records:
         for h in range(24):
             if r.hour_completeness[h] >= min_hour_completeness:
-                per_hour[h].append(r.hour_kwh[h])
+                per_hour[h].append((r.hour_kwh[h], r.hour_load_kwh[h]))
     return per_hour
 
 

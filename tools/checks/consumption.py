@@ -28,18 +28,13 @@ class BaseLoadCheckResult:
     overall_ok: bool = True
 
 
-# P15 floor percentile — must match pipeline/base_load.DEFAULT_PERCENTILE.
-
-
-_BASE_LOAD_PERCENTILE = 0.15
-
 # Per-day per-hour completeness gate — must match
 # CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS in contract/const.py.
 
 
 _BASE_LOAD_MIN_HOUR_COMPLETENESS = 0.8
 
-# Tolerance (kW) for the per-hour P15 cross-check against the daily buckets.
+# Tolerance (kW) for the per-hour mean cross-check against the daily buckets.
 # Tighter than the typical floor magnitude so a mismatch is unambiguous.
 
 
@@ -47,11 +42,11 @@ _BASE_LOAD_KW_TOL = 1e-3
 
 
 def check_base_load(snap: Snapshot) -> BaseLoadCheckResult:
-    """Verify the base-load profile shape and cross-check P15 against daily buckets.
+    """Verify the base-load profile shape and cross-check the mean against daily buckets.
 
-    Per-hour ``baseload_kw`` is recomputed from
-    ``inputs.consumption_daily_buckets`` by replaying the P15 over the same
-    qualified bucket-days and compared against the reported value. Reports
+    Per-hour ``baseload_kw`` (the house drain) and ``house_load_kw`` (the house
+    load) are recomputed from ``inputs.consumption_daily_buckets`` as the mean
+    of the same qualified bucket-days and compared against the reported values. Reports
     a mismatch when the difference exceeds ``_BASE_LOAD_KW_TOL``. Buckets
     flagged ``is_fallback=True`` are skipped from the cross-check (their
     value comes from a different path).
@@ -91,14 +86,17 @@ def check_base_load(snap: Snapshot) -> BaseLoadCheckResult:
     buckets = (snap.inputs.get("consumption_daily_buckets") or {})
     records = buckets.get("records") or []
     qualified_per_hour: list[list[float]] = [[] for _ in range(24)]
+    qualified_load_per_hour: list[list[float]] = [[] for _ in range(24)]
     for r in records:
         kwh_list = r.get("hour_kwh") or []
+        load_list = r.get("hour_load_kwh") or []
         cov_list = r.get("hour_completeness") or []
-        if len(kwh_list) != 24 or len(cov_list) != 24:
+        if len(kwh_list) != 24 or len(load_list) != 24 or len(cov_list) != 24:
             continue
         for h in range(24):
             if float(cov_list[h]) >= _BASE_LOAD_MIN_HOUR_COMPLETENESS:
                 qualified_per_hour[h].append(float(kwh_list[h]))
+                qualified_load_per_hour[h].append(float(load_list[h]))
 
     record_count = len(records)
     if result.distinct_days != record_count:
@@ -119,11 +117,24 @@ def check_base_load(snap: Snapshot) -> BaseLoadCheckResult:
         if not is_fallback:
             values = qualified_per_hour[hour] if 0 <= hour < 24 else []
             if values:
-                expected = _percentile(values, _BASE_LOAD_PERCENTILE)
+                expected = sum(values) / len(values)
                 if abs(expected - kw) > _BASE_LOAD_KW_TOL:
                     result.mismatches.append(
-                        f"p15_mismatch_h{hour}: reported={kw:.4f} "
+                        f"mean_mismatch_h{hour}: reported={kw:.4f} "
                         f"expected={expected:.4f} (n={len(values)})"
+                    )
+                    result.overall_ok = False
+            load_kw = s.get("house_load_kw")
+            load_values = qualified_load_per_hour[hour] if 0 <= hour < 24 else []
+            if load_values:
+                expected_load = sum(load_values) / len(load_values)
+                if load_kw is None:
+                    result.mismatches.append(f"house_load_missing_h{hour}")
+                    result.overall_ok = False
+                elif abs(expected_load - load_kw) > _BASE_LOAD_KW_TOL:
+                    result.mismatches.append(
+                        f"load_mean_mismatch_h{hour}: reported={load_kw:.4f} "
+                        f"expected={expected_load:.4f} (n={len(load_values)})"
                     )
                     result.overall_ok = False
         result.slot_rows.append({
@@ -131,34 +142,11 @@ def check_base_load(snap: Snapshot) -> BaseLoadCheckResult:
             "baseload_kw": kw,
             "sample_count": s.get("sample_count", 0),
             "is_fallback": is_fallback,
-            "expected_p15": expected,
+            "expected_mean": expected,
             "ok": ok,
         })
 
     return result
-
-
-def _percentile(values: list[float], p: float) -> float:
-    """Linear-interpolation percentile (matches pipeline/base_load._percentile).
-
-    Args:
-        values: Non-empty list of floats.
-        p: Percentile in [0, 1].
-
-    Returns:
-        Interpolated percentile value, or 0.0 for empty input.
-    """
-    if not values:
-        return 0.0
-    if len(values) == 1:
-        return values[0]
-    sorted_v = sorted(values)
-    n = len(sorted_v)
-    rank = p * (n - 1)
-    lo = int(rank)
-    hi = min(lo + 1, n - 1)
-    frac = rank - lo
-    return sorted_v[lo] + (sorted_v[hi] - sorted_v[lo]) * frac
 
 
 class BaseLoadSlotsTable(Static):

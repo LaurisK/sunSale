@@ -109,15 +109,17 @@ def _rep_history(spec) -> list:
 def _rep_consumption_daily() -> ConsumptionDailyBuckets:
     """Return a two-day consumption rollup with full 24-hour tuples."""
     kwh = tuple(float(h) * 0.1 for h in range(24))
+    load = tuple(float(h) * 0.06 for h in range(24))
     cov = tuple(1.0 for _ in range(24))
     zero_cov = tuple(0.0 for _ in range(24))
     return ConsumptionDailyBuckets(records=(
         ConsumptionDayRecord(
-            local_date=date(2026, 7, 9), hour_kwh=kwh,
+            local_date=date(2026, 7, 9), hour_kwh=kwh, hour_load_kwh=load,
             hour_completeness=cov, finalised_at=_T0,
         ),
         ConsumptionDayRecord(
             local_date=date(2026, 7, 10), hour_kwh=tuple(0.0 for _ in range(24)),
+            hour_load_kwh=tuple(0.0 for _ in range(24)),
             hour_completeness=zero_cov, finalised_at=_T2,
         ),
     ))
@@ -396,3 +398,47 @@ def test_price_curve_history_with_curves_round_trips_without_the_retired_keys():
 
     assert set(payload["records"][0]) == {"day", "wind", "temp", "cloud", "curve", "pcurve"}
     assert spec.deserialize(payload) == history
+
+
+def test_consumption_daily_payload_without_basis_loads_as_empty_buckets():
+    """A payload from before the house-drain basis held consumption-only values: dropped.
+
+    Mixing those into the house-drain mean would bias the learned profile low for
+    30 days, so the old history is discarded once and the backfill refills it.
+    """
+    spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == STORAGE_KEY_CONSUMPTION_DAILY)
+    payload = json.loads((FIXTURE_DIR / "consumption_daily_consumption_basis.json").read_text())
+    assert "basis" not in payload
+    assert payload["records"]
+
+    assert spec.deserialize(payload) == ConsumptionDailyBuckets(records=())
+
+
+def test_consumption_daily_payload_with_another_basis_loads_as_empty_buckets():
+    """Only the current basis marker is accepted."""
+    spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == STORAGE_KEY_CONSUMPTION_DAILY)
+    payload = json.loads((FIXTURE_DIR / "sun_sale_consumption_daily.json").read_text())
+    payload["basis"] = "consumption"
+
+    assert spec.deserialize(payload) == ConsumptionDailyBuckets(records=())
+
+
+def test_consumption_daily_payload_of_the_drain_only_basis_loads_as_empty_buckets():
+    """Records that hold the drain without the house load are dropped, not read with a missing load."""
+    spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == STORAGE_KEY_CONSUMPTION_DAILY)
+    payload = json.loads((FIXTURE_DIR / "sun_sale_consumption_daily.json").read_text())
+    payload["basis"] = "house_drain"
+    for record in payload["records"]:
+        del record["load"]
+
+    assert spec.deserialize(payload) == ConsumptionDailyBuckets(records=())
+
+
+def test_consumption_daily_record_without_the_house_load_series_is_skipped():
+    spec = next(sp for sp in SINGLETON_STORE_SPECS if sp.storage_key == STORAGE_KEY_CONSUMPTION_DAILY)
+    payload = json.loads((FIXTURE_DIR / "sun_sale_consumption_daily.json").read_text())
+    del payload["records"][0]["load"]
+
+    restored = spec.deserialize(payload)
+
+    assert [r.local_date for r in restored.records] == [date(2026, 7, 10)]

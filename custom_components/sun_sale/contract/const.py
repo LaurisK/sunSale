@@ -333,12 +333,12 @@ BAKE_IN_HARD_CUTOFF_LOCAL = (6, 0)
 # ((start_hour, start_minute), (end_hour, end_minute)) in local time.
 SNAPSHOT_WINDOW_LOCAL = ((23, 30), (23, 59))
 
-# Rolling per-day consumption-bucket retention (days). One ConsumptionDayRecord
+# Rolling per-day house-drain-bucket retention (days). One ConsumptionDayRecord
 # per local date, each holding 24 hour-bucket sums in kWh. Sized to give a
-# full 30 finalised days of input to the per-hour P15 baseload profile.
+# full 30 finalised days of input to the per-hour mean house-load profile.
 CONSUMPTION_DAILY_WINDOW_DAYS = 30
 
-# Per-day per-hour completeness gate. A day's hour bucket only feeds the P15
+# Per-day per-hour completeness gate. A day's hour bucket only feeds the mean
 # profile when at least this fraction of the hour is covered by derived samples
 # (each held until the next) — drops days where the inverter was offline for part
 # of the hour and the mean would otherwise rest on too little of it.

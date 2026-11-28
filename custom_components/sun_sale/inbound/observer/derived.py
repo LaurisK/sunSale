@@ -25,6 +25,10 @@ Formulas (in codebase sign conventions, clamped ≥ 0):
       paths (AC port + backup) sum to the AC delivered; the leftover
       is conversion + cabling loss.
 
+  * **house_drain_kw** = ``consumption_kw + losses_kw`` — what the house and
+    the inverter together draw; the quantity the planner's base-load profile
+    learns (see ``is_house_drain_sample`` for the samples it leaves out).
+
 Bake-in: not wired for either side in this phase. Today and yesterday
 are both raw averaged; ``baked_history`` is accepted but currently
 ignored. The hook is kept so a future phase can plug a household-
@@ -57,6 +61,7 @@ from ..telemetry import (
     TelemetrySignal,
     resolve_bindings,
 )
+from .battery_trade import bought_kw, sold_kw
 from .engine import ObservedSeriesEngine, Side, day_start_utc
 
 # Side identifiers for the derived-power engine instance. Stable across the
@@ -65,6 +70,18 @@ from .engine import ObservedSeriesEngine, Side, day_start_utc
 CONSUMPTION_SIDE_ID = "consumption"
 LOSSES_SIDE_ID = "losses"
 
+
+# A sample is a grid trade above this battery-to-grid / grid-to-battery power:
+# the power form of ``battery_trade.MIN_SLOT_KWH`` (0.05 kWh per 15-minute slot),
+# so house load drawn from the grid during a solar charge is not a trade.
+TRADE_KW = 0.2
+
+# Thresholds of "inverter idling, house on the grid" (an empty battery):
+# battery power magnitude and PV power below these, with any grid import at all:
+# an idle inverter feeds the house from the grid whatever the house load, and a
+# supplying battery (0.15 kW or more) never reads under IDLE_BATTERY_KW.
+IDLE_BATTERY_KW = 0.05
+IDLE_SOLAR_KW = 0.05
 
 # Maximum age (seconds) for a power-source state to be considered fresh.
 # Mirrors the grid-power observer guard against silently-frozen meter chains.
@@ -113,6 +130,51 @@ def losses_kw(s: DerivedPowerSample) -> float:
         - s.ac_port_kw_signed
         - s.backup_kw,
     )
+
+
+def house_drain_kw(s: DerivedPowerSample) -> float:
+    """Return the kW the house and the inverter together draw in one sample.
+
+    Formula:
+        ``consumption_kw + losses_kw``
+
+    Args:
+        s: Cycle-synchronised derived-power sample.
+
+    Returns:
+        Instantaneous house drain in kW (≥ 0).
+    """
+    return consumption_kw(s) + losses_kw(s)
+
+
+def is_house_drain_sample(s: DerivedPowerSample) -> bool:
+    """Return whether one sample shows the house being supplied by the battery or sun.
+
+    Two regimes do not show the house's own drain and are left out:
+
+      * **grid trade** — the battery charges from or discharges to the grid at
+        more than ``TRADE_KW`` (the ``battery_trade`` rule). The losses then mix
+        the trade's conversion with the inverter's own overhead and cannot be
+        split; the planner already charges the trade legs their efficiency.
+      * **inverter idling, house on the grid** — the battery is empty: it neither
+        charges nor discharges, there is no sun, and the grid carries the house.
+        The drain is then the standby draw, far below what a supplying battery
+        drains. Classified from power alone because the sample carries no SoC.
+
+    Args:
+        s: Cycle-synchronised derived-power sample.
+
+    Returns:
+        True when the sample counts towards the house-drain profile.
+    """
+    if bought_kw(s) > TRADE_KW or sold_kw(s) > TRADE_KW:
+        return False
+    idle_on_grid = (
+        abs(s.battery_kw_signed) < IDLE_BATTERY_KW
+        and s.grid_net_kw_signed > 0.0
+        and s.solar_kw < IDLE_SOLAR_KW
+    )
+    return not idle_on_grid
 
 
 def _consumption_side() -> Side:

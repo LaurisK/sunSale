@@ -190,6 +190,7 @@ def _serialize_consumption_daily_buckets(buckets: Any) -> dict | None:
                 "local_date":         r.local_date.isoformat(),
                 "finalised_at":       r.finalised_at.isoformat(),
                 "hour_kwh":           [round(v, 4) for v in r.hour_kwh],
+                "hour_load_kwh":      [round(v, 4) for v in r.hour_load_kwh],
                 "hour_completeness":  [round(v, 3) for v in r.hour_completeness],
             }
             for r in buckets.records
@@ -555,6 +556,9 @@ def _build_entry(capture: _EntryCapture) -> dict:
                     {
                         "hour": s.hour,
                         "baseload_kw": round(s.baseload_kw, 4),
+                        "house_load_kw": (
+                            round(s.house_load_kw, 4) if s.house_load_kw is not None else None
+                        ),
                         "sample_count": s.sample_count,
                         "is_fallback": s.is_fallback,
                     }

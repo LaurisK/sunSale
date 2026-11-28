@@ -182,6 +182,28 @@ def _peak(gen: GenerationSeries, *, load_kw: float = 0.0, soc: float = 0.30, day
     )
 
 
+def test_the_sun_walk_drains_the_drain_in_every_dark_hour():
+    """00:00-08:00 dark with house load 0.18 / drain 0.30 kW, then 8 kWh of sun: net of the drain."""
+    profile = BaseLoadProfile(
+        slots=tuple(
+            BaseLoadSlot(
+                hour=h, baseload_kw=0.30, sample_count=0, is_fallback=True, house_load_kw=0.18,
+            )
+            for h in range(24)
+        ),
+        fallback_kw=0.30, overall_p10_kw=0.30, overall_median_kw=0.30,
+        confidence=None, sample_count=0, distinct_days=0, computed_at=NOW,
+    )
+
+    got = sun_only_peak_soc(
+        _sun(today=8.0), profile, default_battery_config(), default_battery_state(0.50),
+        NOW, UTC, 1,
+    )
+
+    # 8 dark hours drain 8 x 0.30 = 2.4 kWh; 8 sunny hours add (1.0 - 0.18) x sqrt(0.9) each.
+    assert got == pytest.approx(0.50 + (-2.4 + 8 * 0.82 * 0.9 ** 0.5) / 10.0)
+
+
 def test_no_forecast_total_gives_no_basis():
     assert _peak(_sun()) is None
 

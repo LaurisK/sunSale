@@ -21,11 +21,14 @@ from custom_components.sun_sale.contract.models import (
 from custom_components.sun_sale.inbound.observer.derived import (
     CONSUMPTION_SIDE_ID,
     LOSSES_SIDE_ID,
+    TRADE_KW,
     build_derived_engine,
     build_derived_power_sample,
     build_observed_consumption_series,
     build_observed_losses_series,
     consumption_kw,
+    house_drain_kw,
+    is_house_drain_sample,
     losses_kw,
 )
 from custom_components.sun_sale.inbound.pricing import build_price_series
@@ -370,3 +373,72 @@ def test_consumption_series_weighs_a_held_load_by_how_long_it_was_held():
     )
     slot = next(s for s in series.slots if s.start == hour)
     assert slot.consumed_kwh == pytest.approx((10.0 * 50 + 0.5 * 10) / 60, abs=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# house_drain_kw / is_house_drain_sample
+# ---------------------------------------------------------------------------
+
+
+def test_house_drain_is_consumption_plus_losses() -> None:
+    """Battery supplying 0.18 kW of which the house takes 0.1 kW: the drain is the whole 0.18."""
+    s = _sample(NOW, ac=0.1, bat=-0.18)
+
+    assert house_drain_kw(s) == pytest.approx(consumption_kw(s) + losses_kw(s))
+    assert house_drain_kw(s) == pytest.approx(0.18)
+
+
+def test_house_drain_sample_battery_supplying_the_house_counts() -> None:
+    assert is_house_drain_sample(_sample(NOW, ac=0.1, bat=-0.18))
+
+
+def test_house_drain_sample_solar_charge_with_small_house_import_counts() -> None:
+    """House load drawn from the grid during a solar charge is below the trade threshold."""
+    assert is_house_drain_sample(_sample(NOW, sol=3.0, bat=2.0, ac=0.9, gn=0.1))
+
+
+def test_house_drain_sample_grid_charge_is_left_out() -> None:
+    assert not is_house_drain_sample(_sample(NOW, bat=5.0, gn=5.0))
+
+
+def test_house_drain_sample_sale_to_grid_is_left_out() -> None:
+    assert not is_house_drain_sample(_sample(NOW, bat=-5.0, gn=-5.0))
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0], ids=["charge", "sale"])
+def test_house_drain_sample_trade_threshold_is_the_trade_kw(sign) -> None:
+    """Just over TRADE_KW is a trade; just under is not."""
+    over = _sample(NOW, bat=sign * (TRADE_KW + 0.01), gn=sign * (TRADE_KW + 0.01))
+    under = _sample(NOW, bat=sign * (TRADE_KW - 0.01), gn=sign * (TRADE_KW - 0.01))
+
+    assert not is_house_drain_sample(over)
+    assert is_house_drain_sample(under)
+
+
+def test_house_drain_sample_idle_inverter_with_house_on_the_grid_is_left_out() -> None:
+    assert not is_house_drain_sample(_sample(NOW, gn=0.2))
+
+
+def test_house_drain_sample_idle_inverter_with_a_small_grid_import_is_left_out() -> None:
+    """A house load under 0.05 kW on the grid is still the empty-battery regime."""
+    assert not is_house_drain_sample(_sample(NOW, gn=0.03, bat=0.0))
+
+
+def test_house_drain_sample_battery_supplying_with_a_tiny_grid_reading_counts() -> None:
+    """A battery discharging 0.15 kW with grid noise of 0.003 kW is supplying, not empty."""
+    assert is_house_drain_sample(_sample(NOW, ac=0.15, bat=-0.15, gn=0.003))
+
+
+def test_house_drain_sample_idle_battery_without_grid_import_counts() -> None:
+    """Nothing drawn from the grid is not the empty-battery regime."""
+    assert is_house_drain_sample(_sample(NOW, gn=0.0))
+
+
+def test_house_drain_sample_house_on_the_grid_with_sun_counts() -> None:
+    """With sun about, the inverter is not idling."""
+    assert is_house_drain_sample(_sample(NOW, sol=0.5, gn=0.2))
+
+
+def test_house_drain_sample_house_on_the_grid_with_the_battery_moving_counts() -> None:
+    """A battery discharging 0.1 kW while the grid also imports is supplying, not empty."""
+    assert is_house_drain_sample(_sample(NOW, bat=-0.1, gn=0.2))

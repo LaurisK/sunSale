@@ -1015,16 +1015,21 @@ class EstimatedCapacity:
 
 @dataclass(frozen=True)
 class ConsumptionDayRecord:
-    """One local-date's hour-bucket consumption totals.
+    """One local-date's hour-bucket house-drain and house-load totals.
 
     Built once per local day from the day's derived-power samples — each
-    ``hour_kwh[h]`` is the time-weighted mean consumption power of local hour
-    ``h`` (each sample held until the next) times one hour.
-    ``hour_completeness[h]`` is the share of that hour the held samples cover,
-    so the baseload builder can drop hours where the inverter was offline.
+    ``hour_kwh[h]`` is the time-weighted mean house drain (consumption plus
+    inverter losses) of local hour ``h`` (each sample held until the next)
+    times one hour, and ``hour_load_kwh[h]`` the mean consumption alone (what
+    the grid supplies when the battery does not) over the same samples. Samples
+    of a grid trade and of an idle inverter with the house on the grid are left
+    out of both. ``hour_completeness[h]`` is the share of that hour the held
+    samples cover, so the baseload builder can drop hours where the inverter was
+    offline or mostly left out.
     """
     local_date: date
-    hour_kwh: tuple[float, ...]                 # length 24, kWh by local hour 0..23
+    hour_kwh: tuple[float, ...]                 # length 24, drain kWh by local hour 0..23
+    hour_load_kwh: tuple[float, ...]            # length 24, house load kWh by local hour 0..23
     hour_completeness: tuple[float, ...]        # length 24, fraction in 0..1
     finalised_at: datetime                       # UTC timestamp when the record was written
 
@@ -1035,7 +1040,7 @@ class ConsumptionDailyBuckets:
 
     Coordinator appends one record per local date after the day ends and
     trims to ``CONSUMPTION_DAILY_WINDOW_DAYS``. Consumed by
-    ``BaseLoadProfileNode`` to compute the per-hour P15 floor.
+    ``BaseLoadProfileNode`` to compute the per-hour mean house load.
     """
     records: tuple[ConsumptionDayRecord, ...]   # sorted by local_date ascending
 
@@ -1345,7 +1350,12 @@ class DegradationCost:
 
 @dataclass(frozen=True)
 class BaseLoadSlot:
-    """Per-hour baseload floor for one local hour-of-day bucket.
+    """Per-hour mean house drain (and house load) for one local hour-of-day bucket.
+
+    `baseload_kw` is the drain: the storage the battery spends supplying the
+    house, inverter overhead included. `house_load_kw` is the house's own load,
+    what the grid supplies when the battery does not; ``None`` means unknown
+    (it then equals the drain).
 
     `is_fallback` is True when the bucket had fewer than MIN_BUCKET_SAMPLES
     observations and the value came from the profile's cross-bucket fallback.
@@ -1354,11 +1364,12 @@ class BaseLoadSlot:
     baseload_kw: float
     sample_count: int
     is_fallback: bool
+    house_load_kw: float | None = None
 
 
 @dataclass(frozen=True)
 class BaseLoadProfile:
-    """24-hour (local time) profile of estimated minimum household draw.
+    """24-hour (local time) profile of the estimated mean house drain.
 
     Indexed by local hour 0..23. `slots` is always length 24 — sparse buckets
     receive `fallback_kw` so callers never have to handle None. `confidence`
@@ -1374,16 +1385,51 @@ class BaseLoadProfile:
     computed_at: datetime
 
     def at(self, t: datetime, local_tz: tzinfo) -> float:
-        """Return the baseload floor kW for the local hour containing t.
+        """Return the mean house-drain kW for the local hour containing t.
 
         Args:
             t: Any tz-aware datetime.
             local_tz: Timezone used to map t to a local hour-of-day bucket.
 
         Returns:
-            Estimated minimum household draw in kW for that hour.
+            Estimated mean house drain in kW for that hour.
         """
         return self.slots[t.astimezone(local_tz).hour].baseload_kw
+
+    def house_load_at(self, t: datetime, local_tz: tzinfo) -> float:
+        """Return the mean house-load kW (what the grid supplies) for the local hour of t.
+
+        Args:
+            t: Any tz-aware datetime.
+            local_tz: Timezone used to map t to a local hour-of-day bucket.
+
+        Returns:
+            The learned house load, or the house drain when none is learned.
+        """
+        slot = self.slots[t.astimezone(local_tz).hour]
+        return slot.baseload_kw if slot.house_load_kw is None else slot.house_load_kw
+
+    def cover_efficiency_at(self, t: datetime, local_tz: tzinfo, eff: float) -> float:
+        """Return the AC house load delivered per storage kWh drained in the hour of t.
+
+        The battery spends the drain D of storage to supply the house load H,
+        so a storage kWh covers ``H / D`` kWh of house load, never more than the
+        round-trip efficiency ``eff``. Without a learned load, or with either
+        figure at zero, it is ``eff``.
+
+        Args:
+            t: Any tz-aware datetime.
+            local_tz: Timezone used to map t to a local hour-of-day bucket.
+            eff: Round-trip efficiency (0..1).
+
+        Returns:
+            ``min(eff, H / D)`` when both are positive, else ``eff``.
+        """
+        drain_kw = self.at(t, local_tz)
+        load_kw = self.house_load_at(t, local_tz)
+        if drain_kw > 0.0 and load_kw > 0.0:
+            return min(eff, load_kw / drain_kw)
+        return eff
 
 
 @dataclass(frozen=True)

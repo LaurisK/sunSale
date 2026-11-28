@@ -54,12 +54,12 @@ class RealizedPrices(NamedTuple):
     sell: float | None
 
 
-def _bought_kw(s: DerivedPowerSample) -> float:
+def bought_kw(s: DerivedPowerSample) -> float:
     """Return the kW the battery charged from the grid in one sample (≥ 0)."""
     return max(0.0, min(s.battery_kw_signed, s.grid_net_kw_signed))
 
 
-def _sold_kw(s: DerivedPowerSample) -> float:
+def sold_kw(s: DerivedPowerSample) -> float:
     """Return the kW the battery discharged to the grid in one sample (≥ 0)."""
     return max(0.0, min(-s.battery_kw_signed, -s.grid_net_kw_signed))
 
@@ -109,7 +109,7 @@ def realized_trade_prices(
         return RealizedPrices(None, None)
 
     engine = ObservedSeriesEngine(
-        [Side(BOUGHT_SIDE_ID, _bought_kw), Side(SOLD_SIDE_ID, _sold_kw)], local_tz,
+        [Side(BOUGHT_SIDE_ID, bought_kw), Side(SOLD_SIDE_ID, sold_kw)], local_tz,
     )
     kwh = engine.build_slots_for_window(
         {BOUGHT_SIDE_ID: samples, SOLD_SIDE_ID: samples}, slots, day_start, day_end,

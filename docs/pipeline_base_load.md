@@ -2,11 +2,11 @@
 
 Reference for `custom_components/sun_sale/pipeline/base_load.py`.
 
-The base-load module produces two values: a **`BaseLoadProfile`** (24-hour low-percentile floor of household consumption, keyed by local hour-of-day) and a **`BatteryRuntimeEstimate`** (how long the battery can sustain that baseload before hitting `min_soc`). It is pure Python with no Home Assistant imports.
+The base-load module produces two values: a **`BaseLoadProfile`** (24-hour mean house drain, consumption plus inverter losses, keyed by local hour-of-day) and a **`BatteryRuntimeEstimate`** (how long the battery can sustain that baseload before hitting `min_soc`). It is pure Python with no Home Assistant imports.
 
 ## Summary
 
-24h hour-of-day baseload profile from `ConsumptionDailyBuckets` (P15 per bucket, local-time keyed, per-hour completeness gated) plus a battery-runtime worst-case estimate.
+24h hour-of-day baseload profile from `ConsumptionDailyBuckets` (mean per bucket, local-time keyed, per-hour completeness gated) plus a battery-runtime worst-case estimate.
 
 - **Exposes:** `BaseLoadProfile`, `BatteryRuntimeEstimate`.
 - **Depends on:** `contract.{const, models}`.
@@ -28,7 +28,7 @@ The base-load module produces two values: a **`BaseLoadProfile`** (24-hour low-p
 
 ## 1. Responsibilities
 
-- Bucket finalised per-day hour-bucket consumption rollups by **local hour-of-day** (24 buckets, no weekend/holiday split) and emit a P15 floor per bucket — the load level the home reliably draws even on its quietest days for that hour.
+- Bucket finalised per-day hour-bucket consumption rollups by **local hour-of-day** (24 buckets, no weekend/holiday split) and emit the **mean** per bucket — what the house and the inverter draw in that hour while the battery or the sun supplies them. The planner uses it as the load the battery has to carry, every hour including daytime.
 - Always emit an exhaustive 24-slot profile: sparse buckets get a cross-bucket fallback, and a fully empty history gets a stub of `0.2 kW`. Downstream code never has to handle `None`.
 - Forward-simulate **pure baseload drain** of the battery from `now` over a fixed horizon and report `runtime_minutes` + an absolute `until` timestamp.
 - Be re-entrant and stateless: every call rebuilds the profile and re-runs the simulation from the inputs provided.
@@ -50,7 +50,6 @@ def build_base_load_profile(
     local_tz: tzinfo,
     now: datetime | None = None,
     window_days: int = DEFAULT_WINDOW_DAYS,                       # 30
-    percentile: float = DEFAULT_PERCENTILE,                       # 0.15
     min_hour_completeness: float = CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS,
 ) -> BaseLoadProfile
 
@@ -70,10 +69,8 @@ Module-level tunables, all importable for tests:
 
 | Constant | Default | Meaning |
 |---|---|---|
-| `MIN_HISTORY_DAYS` | `7` | Qualified day-records required in the window before per-bucket percentiles are computed. Below this, the profile is sparse — every slot gets the fallback. |
-| `MIN_BUCKET_DAYS` | `5` | Per-day contributions required in a single hour-bucket before it gets its own P15. Below this, that hour falls back. |
-| `DEFAULT_PERCENTILE` | `0.15` | Per-bucket percentile (the "floor"). P15 over the historical P10 to reduce the single-quiet-day anchor effect during a 7-day bootstrap window. |
-| `DEFAULT_FALLBACK_PERCENTILE` | `0.20` | Cross-bucket fallback percentile — wider than P15 because it pools every hour (less signal per hour kept). |
+| `MIN_HISTORY_DAYS` | `7` | Qualified day-records required in the window before per-bucket means are computed. Below this, the profile is sparse — every slot gets the fallback. |
+| `MIN_BUCKET_DAYS` | `5` | Per-day contributions required in a single hour-bucket before it gets its own mean. Below this, that hour falls back. |
 | `DEFAULT_STUB_KW` | `0.2` | Last-resort floor on a fresh install with no qualified history. Matches `inbound/battery._DEFAULT_HOUSEHOLD_LOAD_KW`. |
 | `DEFAULT_WINDOW_DAYS` | `30` | Rolling window of finalised days considered. Aligned with `CONSUMPTION_DAILY_WINDOW_DAYS`, passed explicitly to keep this module free of storage-layer coupling. |
 | `CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS` | (`const.py`) | Per-day per-hour minimum share of the hour that held derived samples must cover (each sample holds its value until the next) for that hour's contribution to qualify. |
@@ -87,10 +84,11 @@ Module-level tunables, all importable for tests:
 **`ConsumptionDailyBuckets`** (`contract/models.py`) — `records: tuple[ConsumptionDayRecord, ...]` sorted ascending by `local_date`. Each `ConsumptionDayRecord` is one finalised local day:
 
 - `local_date: date`
-- `hour_kwh: tuple[float, ...]` — length 24, kWh consumed by local hour 0..23: the time-weighted mean consumption power of the hour (each derived sample held until the next, the way `inbound/observer/engine.py` holds its samples) times one hour.
-- `hour_completeness: tuple[float, ...]` — length 24, the share (0..1) of that hour the held samples cover.
+- `hour_kwh: tuple[float, ...]` — length 24, kWh drained by local hour 0..23: the time-weighted mean house drain (`derived.house_drain_kw` = consumption + inverter losses) of the hour times one hour. Each derived sample is held until the next, the way `inbound/observer/engine.py` holds its samples, but a sample that is not a house-drain sample (`derived.is_house_drain_sample` — a grid trade above 0.2 kW, or the inverter idling with the house on the grid) holds nothing: its span is uncovered, so an hour that is mostly such samples falls under the completeness gate.
+- `hour_load_kwh: tuple[float, ...]` — length 24, the time-weighted mean house load (`derived.consumption_kw`, what the grid supplies when the battery does not) of the hour times one hour, over the same kept samples as `hour_kwh`.
+- `hour_completeness: tuple[float, ...]` — length 24, the share (0..1) of that hour the held samples cover. It is the cover of both series, because both leave out the same samples.
 
-Records are produced once per day by `inbound/consumption_daily.try_finalise_yesterday_consumption` from the day's derived-power samples. The coordinator persists the rolling list (`STORAGE_KEY_CONSUMPTION_DAILY`), trims it to `CONSUMPTION_DAILY_WINDOW_DAYS`, and deposits the full `ConsumptionDailyBuckets` as primary each cycle. Because consumption is a *derived* observed series (see `CLAUDE.md` → *Derived-power observers*), there is no separate household-load sensor or per-cycle translator feeding this profile.
+Records are produced once per day by `inbound/consumption_daily.try_finalise_yesterday_consumption` from the day's derived-power samples. The coordinator persists the rolling list (`STORAGE_KEY_CONSUMPTION_DAILY`), trims it to `CONSUMPTION_DAILY_WINDOW_DAYS`, and deposits the full `ConsumptionDailyBuckets` as primary each cycle. The payload carries `basis: house_load_drain`; a payload without it holds other values and loads as empty buckets (the startup backfill refills the days the derived history covers). Because the drain is built from *derived* observed series (see `CLAUDE.md` → *Derived-power observers*), there is no separate household-load sensor or per-cycle translator feeding this profile.
 
 **`local_tz`** — a `tzinfo` (typically `ZoneInfo("Europe/Riga")`). The window cutoff and all hour-of-day bucketing happen in local time; the persisted records already key on local `date`, so DST and timezone changes are unambiguous. The coordinator pulls this from `hass.config.time_zone` via `SunSaleCoordinator._resolve_local_tz` and threads it through `SunSaleConfig.local_tz`, which the DAG node reads as `ctx.config.local_tz`.
 
@@ -112,7 +110,9 @@ class BaseLoadProfile:
     distinct_days: int                  # qualified day-records in window
     computed_at: datetime
 
-    def at(self, t: datetime, local_tz) -> float
+    def at(self, t: datetime, local_tz) -> float                       # the drain D
+    def house_load_at(self, t: datetime, local_tz) -> float            # the house load H (D when unknown)
+    def cover_efficiency_at(self, t, local_tz, eff) -> float           # min(eff, H / D), eff when either is 0 or unknown
 ```
 
 Each `BaseLoadSlot`:
@@ -120,13 +120,16 @@ Each `BaseLoadSlot`:
 | Field | Meaning |
 |---|---|
 | `hour` | Local hour 0..23. `slots[h].hour == h` always. |
-| `baseload_kw` | P15 of the hour's qualified per-day contributions, **or** `profile.fallback_kw` when fewer than `MIN_BUCKET_DAYS` qualified. |
+| `baseload_kw` | The house drain D: mean of the hour's qualified per-day `hour_kwh`, **or** `profile.fallback_kw` when fewer than `MIN_BUCKET_DAYS` qualified. |
+| `house_load_kw` | The house load H: the same mean of `hour_load_kwh` (the fallback likewise); `None` when no qualified value exists at all (the flat stub), which reads as H = D. |
 | `sample_count` | Number of qualified per-day contributions that fell into this bucket within the rolling window. |
-| `is_fallback` | `True` iff `baseload_kw` came from the cross-bucket fallback rather than the bucket's own P15. |
+| `is_fallback` | `True` iff `baseload_kw` came from the cross-bucket fallback rather than the bucket's own mean. |
 
-`confidence is None` is the explicit "too sparse to trust" signal: it means fewer than `MIN_HISTORY_DAYS` qualified day-records fell in the window. In that state every slot is fallback, and `fallback_kw` is the overall P20 of whatever qualified values did make it (or `DEFAULT_STUB_KW` if there were none).
+`confidence is None` is the explicit "too sparse to trust" signal: it means fewer than `MIN_HISTORY_DAYS` qualified day-records fell in the window. In that state every slot is fallback, and `fallback_kw` is the mean of whatever qualified values did make it (or `DEFAULT_STUB_KW` if there were none).
 
 `profile.at(t, local_tz)` is a one-liner: `slots[t.astimezone(local_tz).hour].baseload_kw`. Sensors and the runtime simulation both call it.
+
+**Why two figures.** The inverter's own draw (about 0.1 kW) runs only while it supplies the house from the battery. The battery therefore spends D of storage to deliver H of house load, a cover efficiency `r = min(round_trip_efficiency, H / D)` per storage kWh, while a house on the grid buys only H, the figure the meter shows. The planner's slot physics buys H in grid-supplied slots and drains `H / r` of storage in battery-supplied ones; the load reserve and the precharge sun walk use the same rule. With `house_load_kw` unknown, H = D and `r` is the round-trip efficiency.
 
 ---
 
@@ -159,34 +162,35 @@ class BatteryRuntimeEstimate:
 
 ```
 window  = [r for r in buckets.records if r.local_date > today_local - window_days]
-qualified[h] = [r.hour_kwh[h] for r in window if r.hour_completeness[h] >= min_hour_completeness]
+qualified[h] = [(r.hour_kwh[h], r.hour_load_kwh[h]) for r in window if r.hour_completeness[h] >= min_hour_completeness]
 distinct_days = len(window)
 
 if distinct_days < MIN_HISTORY_DAYS:
-    fallback = P20(all qualified values)  if any  else DEFAULT_STUB_KW
+    fallback = mean(all qualified values)  if any  else DEFAULT_STUB_KW
     return BaseLoadProfile(
-        slots = [BaseLoadSlot(h, fallback, 0, is_fallback=True) for h in 0..23],
+        slots = [BaseLoadSlot(h, fallback, 0, is_fallback=True, house_load_kw=mean of all qualified loads or None) for h in 0..23],
         confidence = None,
         ...
     )
 
-fallback_kw = P20(all qualified values)
+fallback_kw = mean(all qualified values)
 for h in 0..23:
     if len(qualified[h]) < MIN_BUCKET_DAYS:
-        slots[h] = BaseLoadSlot(h, fallback_kw, len(qualified[h]), is_fallback=True)
+        slots[h] = BaseLoadSlot(h, fallback_kw, len(qualified[h]), is_fallback=True, house_load_kw=fallback_load_kw)
     else:
-        slots[h] = BaseLoadSlot(h, P15(qualified[h]), len(qualified[h]), is_fallback=False)
+        slots[h] = BaseLoadSlot(h, mean(drains of qualified[h]), len(qualified[h]), is_fallback=False,
+                                house_load_kw=mean(loads of qualified[h]))
 
 confidence = min(1.0, distinct_days / window_days)
 ```
 
-**Per-hour completeness gate** — a day contributes its `hour_kwh[h]` to bucket `h` only when `hour_completeness[h] >= min_hour_completeness`. This drops hours where the inverter was offline (the samples cover too little of the hour), so a comms outage cannot artificially depress the floor.
+**Per-hour completeness gate** — a day contributes its `hour_kwh[h]` and `hour_load_kwh[h]` to bucket `h` only when `hour_completeness[h] >= min_hour_completeness`. This drops hours where the inverter was offline (the samples cover too little of the hour), so a comms outage cannot artificially depress the mean.
 
-**Percentile interpolation** — `_percentile(values, p)` is a linear-interpolation quantile (same convention as `numpy.percentile` with `interpolation="linear"`): rank `= p * (n - 1)`, then interpolate between the two flanking sorted values. Empty input returns `0.0`; single-element input returns that element.
+**Why the mean, every hour** — the planner moves the battery by what the house really draws, so the profile is an average, not a quiet-days floor: the old P15 of consumption alone ran 2-4x under the battery's real overnight drain, and the inverter's own losses are about half of it. Daytime hours are averaged too; a heavy load that occurs most days belongs in the plan. `overall_p10_kw` / `overall_median_kw` stay as diagnostics, computed with `_percentile` (linear interpolation, rank `p * (n - 1)`).
 
-**Why P15 instead of P10 or true minimum** — single-sample minimum is dominated by sensor dropouts; P10 of a 7-day bootstrap window collapses to "min of 7" and is volatile. P15 across 20–30 day-records picks roughly the 3rd-quietest day — the reliable floor — while staying robust against a single anomalously quiet day.
+**Why two regimes are left out** — while the battery trades with the grid the measured losses mix the trade's conversion with the inverter's overhead (the planner already charges the trade legs their efficiency), and while the inverter idles with the house on the grid (an empty battery) the drain is the standby draw, far below what a supplying battery drains. Both would bias the mean, so their spans are uncovered rather than averaged in.
 
-**Why a separate cross-bucket fallback at P20** — P15 of a thin bucket (fewer than `MIN_BUCKET_DAYS` contributions) is unreliable. We'd rather use a slightly conservative cross-bucket estimate (P20 of everything) than commit to a flaky per-bucket P15.
+**Why a cross-bucket fallback** — the mean of a thin bucket (fewer than `MIN_BUCKET_DAYS` contributions) is unreliable; the mean of everything is steadier.
 
 **Why local time** — bucketing by UTC hour would mean the same wall-clock pattern (e.g. "morning coffee at 07:00 local") falls into different buckets depending on DST and timezone. Bucketing locally is what makes the profile meaningful to a human looking at "what does my house draw at 3am?".
 
@@ -258,13 +262,12 @@ Downstream consumers:
 - `sensor.CurrentBaseloadSensor` — calls `profile.at(now, local_tz)` for the current numeric value; full 24-slot breakdown lives in `extra_state_attributes`.
 - `sensor.BatteryRuntimeMinutesSensor` / `BatteryDrainUntilSensor` / `BaseloadConfidenceSensor` — read the obvious fields straight off the dataclass.
 
-Nothing in the calculation/schedule pipeline consumes `BaseLoadProfile` today; it feeds `BatteryRuntimeNode` and the diagnostic sensors. The profile may eventually replace the 0.2 kW stub inside `BatteryTranslator` (`inbound/battery._DEFAULT_HOUSEHOLD_LOAD_KW`).
-
+The profile feeds the schedule's per-slot house load and cover efficiency (`_baseload_per_slot`, `_cover_efficiency_per_slot`), `estimate_load_reserve_kwh`, the precharge sun walk (`sun_only_peak_soc`), `BatteryRuntimeNode`, the emergency verdict (`pipeline/energy_alert.py`) and the baseload sensors.
 ---
 
 ## 9. Tests
 
-All base-load tests live in `tests/test_base_load.py` and run under pure-Python pytest (no HA harness needed). Fixtures are inline helpers at the top of the file — `_record()` / `_buckets()` build `ConsumptionDayRecord` / `ConsumptionDailyBuckets` directly (padding `hour_kwh` / `hour_completeness` to 24), plus `_battery_status()`, `_battery_config()`, `_flat_profile()`.
+All base-load tests live in `tests/test_base_load.py` and run under pure-Python pytest (no HA harness needed). Fixtures are inline helpers at the top of the file — `_record()` / `_buckets()` build `ConsumptionDayRecord` / `ConsumptionDailyBuckets` directly (padding `hour_kwh` / `hour_load_kwh` / `hour_completeness` to 24), plus `_battery_status()`, `_battery_config()`, `_flat_profile()`.
 
 Run them with:
 
@@ -276,20 +279,20 @@ Run them with:
 
 | Group | Test | What it checks |
 |---|---|---|
-| `_percentile` | `test_percentile_empty_returns_zero` | Empty input → 0.0 (used by sparse path) |
+| `_percentile` (diagnostics) | `test_percentile_empty_returns_zero` | Empty input → 0.0 |
 | | `test_percentile_single_value` | Single-element input returns that element regardless of `p` |
 | | `test_percentile_p15_of_ten_values` | Linear interpolation: P15 of [1..10] |
 | | `test_percentile_p100_returns_max` | `p=1.0` → max |
 | | `test_percentile_p0_returns_min` | `p=0.0` → min |
 | Sparsity | `test_empty_buckets_returns_sparse_profile_with_stub` | Empty history → 24 fallback slots all at `DEFAULT_STUB_KW`, `confidence=None` |
-| | `test_below_min_history_days_returns_sparse` | Fewer than `MIN_HISTORY_DAYS` records → sparse profile, `fallback_kw = overall P20` (not the stub, since we have data) |
+| | `test_below_min_history_days_returns_sparse` | Fewer than `MIN_HISTORY_DAYS` records → sparse profile, `fallback_kw` = mean of the qualified values (not the stub, since we have data) |
 | | `test_minimum_history_yields_confidence` | At `MIN_HISTORY_DAYS` qualified days → `confidence == distinct_days / window_days` |
-| Bucketing | `test_per_hour_p15_floor_picks_quietest_days` | Per-hour P15 across day contributions picks the quiet-day floor |
-| | `test_p15_rejects_single_ev_charging_day` | One EV-charging spike day does not lift a bucket's P15 |
+| Bucketing | `test_hour_value_is_mean_of_qualified_days_including_heavy_days` | The hour value is the mean of the day contributions, heavy days included |
+| | `test_one_heavy_day_raises_its_hour_by_its_share` | One heavy day lifts its hour to the plain mean |
+| | `test_fallback_is_mean_of_all_qualified_values` | A sparse hour and `fallback_kw` are the mean over every qualified value |
 | | `test_completeness_below_threshold_excludes_hour` | A day's hour with `hour_completeness < threshold` is dropped from that bucket |
 | | `test_min_bucket_days_falls_back` | A bucket with `< MIN_BUCKET_DAYS` contributions is marked `is_fallback`, value equals `fallback_kw` |
 | | `test_records_outside_window_excluded` | Records older than `window_days` don't affect the profile |
-| | `test_profile_default_percentile_is_p15` | The default per-bucket percentile is 0.15 |
 | `BaseLoadProfile.at` | `test_profile_at_uses_local_hour` | `.at(t, local_tz)` indexes by `t.astimezone(local_tz).hour` |
 | Runtime estimate | `test_runtime_zero_when_soc_at_min` | SoC == min_soc → `runtime_minutes == 0`, `until == now`, `remaining_kwh_usable == 0` |
 | | `test_runtime_constant_drain` | 9 kWh usable @ 1 kW → ≈ 540 min runtime, `avg_drain_kw_next_hour == 1.0` |

@@ -1,6 +1,6 @@
 """Tests for pipeline/base_load.py — pure Python, no HA mocking needed.
 
-Covers the P15-over-daily-buckets profile builder and the unchanged
+Covers the mean-over-daily-buckets profile builder and the unchanged
 battery-runtime estimator. The profile inputs are
 ``ConsumptionDailyBuckets`` records built directly here; the
 ``inbound/consumption_daily.py`` aggregation path is exercised in
@@ -22,7 +22,6 @@ from custom_components.sun_sale.contract.models import (
     ConsumptionDayRecord,
 )
 from custom_components.sun_sale.pipeline.base_load import (
-    DEFAULT_PERCENTILE,
     DEFAULT_STUB_KW,
     MIN_BUCKET_DAYS,
     MIN_HISTORY_DAYS,
@@ -46,18 +45,24 @@ def _record(
     hour_kwh,
     hour_completeness=None,
     finalised_at: datetime | None = None,
+    hour_load_kwh=None,
 ) -> ConsumptionDayRecord:
     """Build a ConsumptionDayRecord; pads hour_kwh / hour_completeness to 24.
 
-    ``hour_kwh`` may be a single float (broadcast to 24 hours) or a length-24
-    iterable. ``hour_completeness`` defaults to ``FULL_COVERAGE``. The
-    ``finalised_at`` defaults to a fixed reference time.
+    ``hour_kwh`` and ``hour_load_kwh`` may each be a single float (broadcast to
+    24 hours) or a length-24 iterable; ``hour_load_kwh`` defaults to ``hour_kwh``.
+    ``hour_completeness`` defaults to ``FULL_COVERAGE``. The ``finalised_at``
+    defaults to a fixed reference time.
     """
-    if isinstance(hour_kwh, (int, float)):
-        kwh = tuple([float(hour_kwh)] * 24)
-    else:
-        kwh = tuple(float(v) for v in hour_kwh)
+    def hourly(v) -> tuple[float, ...]:
+        if isinstance(v, (int, float)):
+            return tuple([float(v)] * 24)
+        return tuple(float(x) for x in v)
+
+    kwh = hourly(hour_kwh)
+    load = kwh if hour_load_kwh is None else hourly(hour_load_kwh)
     assert len(kwh) == 24
+    assert len(load) == 24
     cov = (
         FULL_COVERAGE
         if hour_completeness is None
@@ -67,6 +72,7 @@ def _record(
     return ConsumptionDayRecord(
         local_date=local_date_val,
         hour_kwh=kwh,
+        hour_load_kwh=load,
         hour_completeness=cov,
         finalised_at=finalised_at or datetime(2026, 5, 16, 0, tzinfo=UTC),
     )
@@ -103,7 +109,7 @@ def _battery_config(min_soc: float = 0.10):
 
 
 # ---------------------------------------------------------------------------
-# _percentile (helper kept from the old design)
+# _percentile (feeds the overall_p10 / overall_median diagnostics)
 # ---------------------------------------------------------------------------
 
 def test_percentile_empty_returns_zero():
@@ -158,7 +164,7 @@ def test_below_min_history_days_returns_sparse():
 
     assert profile.distinct_days == 3
     assert profile.confidence is None
-    # Sparse-path fallback derives from the qualified-values percentile.
+    # Sparse-path fallback is the mean of the qualified values.
     assert profile.fallback_kw == pytest.approx(0.5)
     for slot in profile.slots:
         assert slot.baseload_kw == pytest.approx(0.5)
@@ -181,17 +187,14 @@ def test_minimum_history_yields_confidence():
 
 
 # ---------------------------------------------------------------------------
-# build_base_load_profile — P15 bucketing
+# build_base_load_profile — per-hour mean
 # ---------------------------------------------------------------------------
 
-def test_per_hour_p15_floor_picks_quietest_days():
-    """20 days, 18 with EV (hour 18 = 5 kWh) and 2 quiet (0.3 kWh). P15 → ~0.3 floor."""
+def test_hour_value_is_mean_of_qualified_days_including_heavy_days():
+    """18 days at 5 kWh and 2 at 0.3 in hour 18: the hour is the mean, not a floor."""
     now = datetime(2026, 5, 16, 12, tzinfo=UTC)
     records = []
     for d in range(20):
-        # 2 quietest days first → indexed [0, 1]; P15 of 20 picks rank ≈ 2.85,
-        # interpolating between the 3rd and 4th lowest. With 2 quiet (0.3) and
-        # 18 spike (5.0) values, the floor should be near 0.3 + small drift.
         kwh = [0.1] * 24
         kwh[18] = 0.3 if d < 2 else 5.0
         records.append(_record(date(2026, 5, 1) + timedelta(days=d), hour_kwh=kwh))
@@ -199,33 +202,49 @@ def test_per_hour_p15_floor_picks_quietest_days():
         _buckets(records), RIGA, now=now, window_days=30,
     )
 
-    # P15 of [0.3, 0.3, 5.0, 5.0, …]; rank 2.85 lies inside the spike tail.
-    # Looser bound: the floor should be far from the spike average (~4.5)
-    # because at least the bottom couple of days anchored low values into
-    # the bottom quintile.
-    floor = profile.slots[18].baseload_kw
-    assert floor <= 5.0
-    # And other hours at 0.1 are flat.
+    assert profile.slots[18].baseload_kw == pytest.approx((2 * 0.3 + 18 * 5.0) / 20)
     assert profile.slots[3].baseload_kw == pytest.approx(0.1)
 
 
-def test_p15_rejects_single_ev_charging_day():
-    """One EV day in an otherwise quiet 10-day window doesn't drag P15 high."""
+def test_one_heavy_day_raises_its_hour_by_its_share():
+    """One 7 kWh day among nine 0.2 kWh days lifts that hour to the plain mean."""
     now = datetime(2026, 5, 16, 12, tzinfo=UTC)
     records = []
     for d in range(10):
         kwh = [0.2] * 24
-        if d == 5:    # one EV charging day at hour 22
+        if d == 5:
             kwh[22] = 7.0
         records.append(_record(date(2026, 5, 1) + timedelta(days=d), hour_kwh=kwh))
     profile = build_base_load_profile(
         _buckets(records), RIGA, now=now, window_days=30,
     )
 
-    # P15 of 10 values [0.2 × 9, 7.0] = rank 1.35 between idx 1 (=0.2)
-    # and idx 2 (=0.2) → 0.2 exactly. Spike sits at idx 9 and never enters.
-    assert profile.slots[22].baseload_kw == pytest.approx(0.2)
+    assert profile.slots[22].baseload_kw == pytest.approx((9 * 0.2 + 7.0) / 10)
     assert not profile.slots[22].is_fallback
+
+
+def test_fallback_is_mean_of_all_qualified_values():
+    """A sparse hour takes the mean over every qualified value of every hour."""
+    now = datetime(2026, 5, 16, 12, tzinfo=UTC)
+    records = []
+    for d in range(8):
+        kwh = [0.2] * 24
+        kwh[12] = 1.0
+        cov = list(FULL_COVERAGE)
+        if d < 5:
+            cov[10] = 0.0
+        records.append(_record(
+            date(2026, 5, 1) + timedelta(days=d), hour_kwh=kwh, hour_completeness=cov,
+        ))
+    profile = build_base_load_profile(
+        _buckets(records), RIGA, now=now, window_days=30,
+    )
+
+    # 22 hours x 8 days at 0.2, hour 12 x 8 days at 1.0, hour 10 x 3 days at 0.2.
+    expected = (22 * 8 * 0.2 + 8 * 1.0 + 3 * 0.2) / (22 * 8 + 8 + 3)
+    assert profile.slots[10].is_fallback
+    assert profile.slots[10].baseload_kw == pytest.approx(expected)
+    assert profile.fallback_kw == pytest.approx(expected)
 
 
 def test_completeness_below_threshold_excludes_hour():
@@ -307,17 +326,124 @@ def test_records_outside_window_excluded():
 # Misc invariants
 # ---------------------------------------------------------------------------
 
-def test_profile_default_percentile_is_p15():
-    """Guard: the documented floor percentile is the public default."""
-    assert DEFAULT_PERCENTILE == pytest.approx(0.15)
-
-
 def test_profile_at_uses_local_hour():
     now = datetime(2026, 1, 30, 12, tzinfo=UTC)
     profile = build_base_load_profile(_buckets([]), RIGA, now=now)
     # Even with a stub-fallback profile, .at() should resolve to the local-hour slot.
     t = datetime(2026, 1, 30, 0, tzinfo=UTC)    # 02:00 Riga winter
     assert profile.at(t, RIGA) == profile.slots[2].baseload_kw
+
+
+def test_house_load_hour_is_mean_of_qualified_days_beside_the_drain():
+    """Each hour carries the mean drain and, separately, the mean house load."""
+    now = datetime(2026, 5, 16, 12, tzinfo=UTC)
+    records = []
+    for d in range(10):
+        drain = [0.30] * 24
+        load = [0.18] * 24
+        if d < 5:
+            drain[20], load[20] = 1.0, 0.6
+        records.append(_record(
+            date(2026, 5, 1) + timedelta(days=d), hour_kwh=drain, hour_load_kwh=load,
+        ))
+    profile = build_base_load_profile(_buckets(records), RIGA, now=now, window_days=30)
+
+    assert profile.slots[20].baseload_kw == pytest.approx((5 * 1.0 + 5 * 0.30) / 10)
+    assert profile.slots[20].house_load_kw == pytest.approx((5 * 0.6 + 5 * 0.18) / 10)
+    assert profile.slots[3].house_load_kw == pytest.approx(0.18)
+
+
+def test_house_load_of_a_sparse_hour_is_the_mean_of_every_qualified_load():
+    now = datetime(2026, 5, 16, 12, tzinfo=UTC)
+    records = []
+    for d in range(8):
+        load = [0.2] * 24
+        load[12] = 1.0
+        cov = list(FULL_COVERAGE)
+        if d < 5:
+            cov[10] = 0.0
+        records.append(_record(
+            date(2026, 5, 1) + timedelta(days=d), hour_kwh=0.5, hour_load_kwh=load,
+            hour_completeness=cov,
+        ))
+    profile = build_base_load_profile(_buckets(records), RIGA, now=now, window_days=30)
+
+    expected = (22 * 8 * 0.2 + 8 * 1.0 + 3 * 0.2) / (22 * 8 + 8 + 3)
+    assert profile.slots[10].is_fallback
+    assert profile.slots[10].house_load_kw == pytest.approx(expected)
+
+
+def test_house_load_of_a_sparse_profile_is_the_mean_of_the_qualified_loads():
+    now = datetime(2026, 5, 16, 12, tzinfo=UTC)
+    records = [
+        _record(date(2026, 5, h + 12), hour_kwh=0.5, hour_load_kwh=0.3) for h in range(3)
+    ]
+    profile = build_base_load_profile(_buckets(records), RIGA, now=now)
+
+    assert profile.confidence is None
+    for slot in profile.slots:
+        assert slot.house_load_kw == pytest.approx(0.3)
+
+
+def test_no_history_leaves_the_house_load_unknown():
+    profile = build_base_load_profile(
+        _buckets([]), RIGA, now=datetime(2026, 5, 16, 12, tzinfo=UTC),
+    )
+
+    assert all(slot.house_load_kw is None for slot in profile.slots)
+
+
+# ---------------------------------------------------------------------------
+# BaseLoadProfile.house_load_at / cover_efficiency_at
+# ---------------------------------------------------------------------------
+
+_T = datetime(2026, 1, 30, 12, tzinfo=UTC)
+_EFF = 0.9
+
+
+def _drain_and_load(drain_kw: float, house_load_kw: float | None) -> BaseLoadProfile:
+    """A profile with the same drain and house load in every hour."""
+    slots = tuple(
+        BaseLoadSlot(
+            hour=h, baseload_kw=drain_kw, sample_count=100, is_fallback=False,
+            house_load_kw=house_load_kw,
+        )
+        for h in range(24)
+    )
+    return BaseLoadProfile(
+        slots=slots, fallback_kw=drain_kw, overall_p10_kw=drain_kw,
+        overall_median_kw=drain_kw, confidence=1.0, sample_count=2400,
+        distinct_days=30, computed_at=_T,
+    )
+
+
+def test_house_load_at_returns_the_learned_house_load():
+    assert _drain_and_load(0.30, 0.18).house_load_at(_T, RIGA) == pytest.approx(0.18)
+
+
+def test_house_load_at_without_a_learned_load_is_the_drain():
+    assert _drain_and_load(0.30, None).house_load_at(_T, RIGA) == pytest.approx(0.30)
+
+
+def test_cover_efficiency_is_the_load_over_the_drain_when_below_the_round_trip_efficiency():
+    assert _drain_and_load(0.30, 0.18).cover_efficiency_at(_T, RIGA, _EFF) == pytest.approx(0.6)
+
+
+def test_cover_efficiency_never_exceeds_the_round_trip_efficiency():
+    assert _drain_and_load(0.20, 0.19).cover_efficiency_at(_T, RIGA, _EFF) == pytest.approx(_EFF)
+
+
+@pytest.mark.parametrize(
+    ("drain_kw", "house_load_kw"),
+    [(0.30, None), (0.30, 0.0), (0.0, 0.18), (0.0, None)],
+    ids=["no load learned", "zero load", "zero drain", "no load, zero drain"],
+)
+def test_cover_efficiency_is_the_round_trip_efficiency_when_a_figure_is_missing_or_zero(
+    drain_kw, house_load_kw,
+):
+    assert _drain_and_load(drain_kw, house_load_kw).cover_efficiency_at(
+        _T, RIGA, _EFF,
+    ) == pytest.approx(_EFF)
 
 
 # ---------------------------------------------------------------------------

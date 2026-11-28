@@ -224,13 +224,21 @@ def rotate_yesterday_buckets(
 # Per-store serialisation codecs
 # ---------------------------------------------------------------------------
 
+# What a consumption-daily record's hour values measure: the house drain and the
+# house load. A payload without this marker holds other values and is dropped on
+# load; the startup backfill refills the days the derived history still covers.
+CONSUMPTION_DAILY_BASIS = "house_load_drain"
+
+
 def _serialize_consumption_daily(buckets: ConsumptionDailyBuckets) -> dict:
-    """Serialise the rolling per-day hour-bucket consumption history."""
+    """Serialise the rolling per-day hour-bucket house-drain and house-load history."""
     return {
+        "basis": CONSUMPTION_DAILY_BASIS,
         "records": [
             {
                 "date":  r.local_date.isoformat(),
                 "kwh":   list(r.hour_kwh),
+                "load":  list(r.hour_load_kwh),
                 "cov":   list(r.hour_completeness),
                 "at":    r.finalised_at.isoformat(),
             }
@@ -240,25 +248,31 @@ def _serialize_consumption_daily(buckets: ConsumptionDailyBuckets) -> dict:
 
 
 def _deserialize_consumption_daily(d: dict) -> ConsumptionDailyBuckets:
-    """Deserialise the rolling per-day hour-bucket consumption history.
+    """Deserialise the rolling per-day hour-bucket house-drain and house-load history.
 
-    Malformed records are skipped (and counted in a warning) so a single bad row
-    cannot block startup. Records that don't carry a full 24-tuple for either ``kwh`` or
-    ``cov`` are dropped — the builder requires fixed shape.
+    A payload without the current ``basis`` marker holds different quantities
+    and loads as empty buckets. Malformed records are skipped (and counted in a
+    warning) so a single bad row cannot block startup. Records that don't carry
+    a full 24-tuple for each of ``kwh``, ``load`` and ``cov`` are dropped — the
+    builder requires fixed shape.
     """
     def decode(r: dict) -> ConsumptionDayRecord:
         """Decode one day record; a row without a full 24-tuple is rejected."""
         kwh = tuple(float(x) for x in r["kwh"])
+        load = tuple(float(x) for x in r["load"])
         cov = tuple(float(x) for x in r["cov"])
-        if len(kwh) != 24 or len(cov) != 24:
+        if len(kwh) != 24 or len(load) != 24 or len(cov) != 24:
             raise ValueError("a day record needs 24 hourly values")
         return ConsumptionDayRecord(
             local_date=date.fromisoformat(r["date"]),
             hour_kwh=kwh,
+            hour_load_kwh=load,
             hour_completeness=cov,
             finalised_at=datetime.fromisoformat(r["at"]),
         )
 
+    if CONSUMPTION_DAILY_BASIS != d.get("basis"):
+        return ConsumptionDailyBuckets(records=())
     records = decode_rows(d.get("records"), decode, "consumption day")
     return ConsumptionDailyBuckets(records=tuple(records))
 

@@ -19,7 +19,9 @@ from custom_components.sun_sale.contract.models import (
 from custom_components.sun_sale.inbound.observer.battery_trade import (
     MIN_SLOT_KWH,
     RealizedPrices,
+    bought_kw,
     realized_trade_prices,
+    sold_kw,
 )
 from tests.conftest import BASE_DT
 
@@ -133,3 +135,25 @@ def test_the_day_is_the_local_day():
 def test_no_samples_or_no_slots_means_no_price():
     assert realized_trade_prices(DerivedPowerHistory(samples=()), _day(), DAY, UTC) == RealizedPrices(None, None)
     assert realized_trade_prices(_history({3: (4.0, 4.0)}), _series([]), DAY, UTC) == RealizedPrices(None, None)
+
+
+def test_bought_kw_is_the_battery_charge_that_the_grid_supplies() -> None:
+    """Charging 5 kW while importing 3 kW: 3 kW came from the grid; export or discharge is none."""
+    assert bought_kw(_sample_kw(battery=5.0, grid_net=3.0)) == pytest.approx(3.0)
+    assert bought_kw(_sample_kw(battery=5.0, grid_net=-1.0)) == 0.0
+    assert bought_kw(_sample_kw(battery=-5.0, grid_net=3.0)) == 0.0
+
+
+def test_sold_kw_is_the_battery_discharge_that_reaches_the_grid() -> None:
+    """Discharging 5 kW while exporting 3 kW: 3 kW went to the grid; import or charge is none."""
+    assert sold_kw(_sample_kw(battery=-5.0, grid_net=-3.0)) == pytest.approx(3.0)
+    assert sold_kw(_sample_kw(battery=-5.0, grid_net=1.0)) == 0.0
+    assert sold_kw(_sample_kw(battery=5.0, grid_net=-3.0)) == 0.0
+
+
+def _sample_kw(*, battery: float, grid_net: float) -> DerivedPowerSample:
+    """Build a sample with only the battery and grid power set."""
+    return DerivedPowerSample(
+        timestamp=START, ac_port_kw_signed=0.0, backup_kw=0.0,
+        grid_net_kw_signed=grid_net, solar_kw=0.0, battery_kw_signed=battery,
+    )

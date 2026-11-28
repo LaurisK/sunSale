@@ -8,7 +8,8 @@ physics is delegated to ``pipeline.slot_physics.simulate_slot`` so the planner
 and any diagnostics see identical energy flows for the same (mode, slot) pair.
 
 Scope:
-  - per-slot baseload from BaseLoadProfile (local-hour buckets).
+  - per-slot house load and its cover efficiency (H / D, capped at the round-trip
+    efficiency) from BaseLoadProfile (local-hour buckets).
   - terminal value tilted by ProfitabilityScore; mode-change penalty scaled by
     battery throughput; state augmented to (t, soc, prev_mode).
   - passes (opt-in): the features below are *passes* — each one solves the DP
@@ -354,6 +355,9 @@ def optimize_schedule(
     baseload_kwh = _baseload_per_slot(
         future_slots, base_load_profile, local_tz, slot_hours,
     )
+    cover_eff = _cover_efficiency_per_slot(
+        future_slots, base_load_profile, local_tz, battery_config.round_trip_efficiency,
+    )
 
     bucketer = _Bucketer(battery_config.min_soc, battery_config.max_soc, _SOC_BUCKETS)
 
@@ -368,7 +372,7 @@ def optimize_schedule(
     # Degenerate envelope (min_soc == max_soc) — no usable battery; emit StandBy.
     if not bucketer.has_envelope:
         return replace(_standby_only_schedule(
-            future_slots, baseload_kwh, solar_kwh, slot_hours,
+            future_slots, baseload_kwh, cover_eff, solar_kwh, slot_hours,
             battery_config, cap_kwh, degradation_cost, export_limit_kw, now,
         ), gate=idle_gate, precharge=idle_precharge)
 
@@ -441,7 +445,7 @@ def optimize_schedule(
     def roll(choice: list[list[list[StorageMode]]], solar: list[float]) -> Schedule:
         """Walk ``choice`` forward from the real SoC on the given solar figures."""
         return _forward_roll(
-            future_slots, baseload_kwh, solar, slot_hours,
+            future_slots, baseload_kwh, cover_eff, solar, slot_hours,
             battery_config, battery_state, cap_kwh, degradation_cost,
             export_limit_kw, bucketer, choice, now,
             current_mode, mode_change_penalty, actions,
@@ -461,7 +465,7 @@ def optimize_schedule(
             tuple(solar), _OutcomeTable(len(future_slots) * bucketer.n_buckets * len(actions)),
         )
         choice = _run_dp(
-            future_slots, baseload_kwh, solar, slot_hours,
+            future_slots, baseload_kwh, cover_eff, solar, slot_hours,
             battery_config, cap_kwh, degradation_cost, export_limit_kw,
             bucketer, valuation, mode_change_penalty, actions,
             max_discharge_to_grid_kw, discharge_mask,
@@ -851,7 +855,9 @@ def estimate_load_reserve_kwh(
     """Estimate the storage kWh the house will need from the battery after the horizon.
 
     Walks the ``days × 24`` hours after ``horizon_end`` and sums the household
-    baseload each hour that same-hour forecast solar will not cover. Per-slot
+    house load each hour that same-hour forecast solar will not cover, at the
+    storage the battery spends per kWh of it (the house load over the house drain,
+    ``BaseLoadProfile.cover_efficiency_at``). Per-slot
     solar only reaches tomorrow 24:00, so each hour's solar is the day's
     forecast total spread over the hourly shape of the last day that has slot
     data (tomorrow, else today). Daytime surplus refilling the battery is
@@ -869,11 +875,12 @@ def estimate_load_reserve_kwh(
 
     Args:
         generation: Forecast series (slots to tomorrow 24:00, daily totals to d6).
-        base_load_profile: Household baseload per local hour (kW).
+        base_load_profile: House drain and house load per local hour (kW).
         horizon_end: End of the last scheduled slot.
         now: Cycle timestamp — anchors "today" for the daily totals.
         local_tz: HA local timezone.
-        eff: Round-trip efficiency; converts AC load to storage kWh.
+        eff: Round-trip efficiency; converts the extra AC kWh to storage kWh and
+            caps the house load's cover efficiency.
         days: Days after ``horizon_end`` to reserve for.
         extra_kwh: Extra AC kWh to reserve on top of the uncovered load.
 
@@ -884,7 +891,7 @@ def estimate_load_reserve_kwh(
     totals = _daily_solar_totals(generation, today)
     shape = _hourly_solar_shape(generation, local_tz, today)
 
-    shortfall_ac = 0.0
+    shortfall_storage_kwh = 0.0
     for i in range(days * 24):
         t = horizon_end + timedelta(hours=i)
         local = t.astimezone(local_tz)
@@ -892,9 +899,11 @@ def estimate_load_reserve_kwh(
         if total <= 0:
             continue  # no forecast for this day — don't invent one
         solar = shape[local.hour] * total
-        shortfall_ac += max(0.0, base_load_profile.at(t, local_tz) - solar)
-    need_ac = shortfall_ac + max(0.0, extra_kwh)
-    return need_ac / eff if eff > 0 else need_ac
+        cover_eff = base_load_profile.cover_efficiency_at(t, local_tz, eff)
+        uncovered_ac = max(0.0, base_load_profile.house_load_at(t, local_tz) - solar)
+        shortfall_storage_kwh += uncovered_ac / cover_eff if cover_eff > 0 else uncovered_ac
+    extra_ac = max(0.0, extra_kwh)
+    return shortfall_storage_kwh + (extra_ac / eff if eff > 0 else extra_ac)
 
 
 def sun_only_peak_soc(
@@ -912,14 +921,15 @@ def sun_only_peak_soc(
     Walks the next ``days × 24`` hours from the current one with no grid
     charging and no export planning: each hour's forecast solar (the day's
     total over the hourly shape, as in :func:`estimate_load_reserve_kwh`) feeds
-    the house load first, the surplus charges and the shortfall discharges, with
-    the round-trip loss split evenly over the two legs and the SoC held inside
-    the battery's envelope. The walk stops at the first day the forecast has no
+    the house load first, the surplus charges (through the √efficiency charge
+    leg) and the shortfall discharges (``shortfall / cover efficiency`` of
+    storage, ``BaseLoadProfile.cover_efficiency_at``), the SoC held inside the
+    battery's envelope. The walk stops at the first day the forecast has no
     total for — a missing forecast is not a dark day.
 
     Args:
         generation: Forecast series (slots to tomorrow 24:00, daily totals to d6).
-        base_load_profile: Household baseload per local hour (kW).
+        base_load_profile: House drain and house load per local hour (kW).
         battery_config: Battery limits (SoC envelope, round-trip efficiency).
         battery_state: Current SoC and estimated usable capacity.
         now: Cycle timestamp — the walk starts at the hour containing it.
@@ -949,8 +959,17 @@ def sun_only_peak_soc(
         total = totals.get(local.date(), 0.0)
         if total <= 0:
             break
-        net_ac = shape[local.hour] * total * (1.0 - haircut) - base_load_profile.at(t, local_tz)
-        stored = net_ac * leg if net_ac >= 0 else net_ac / leg
+        net_ac = (
+            shape[local.hour] * total * (1.0 - haircut)
+            - base_load_profile.house_load_at(t, local_tz)
+        )
+        if net_ac >= 0:
+            stored = net_ac * leg
+        else:
+            cover_eff = base_load_profile.cover_efficiency_at(
+                t, local_tz, battery_config.round_trip_efficiency,
+            )
+            stored = net_ac / cover_eff if cover_eff > 0 else net_ac
         soc = min(
             max(soc + stored / cap_kwh, battery_config.min_soc), battery_config.max_soc,
         )
@@ -1014,25 +1033,50 @@ def _baseload_per_slot(
     local_tz: tzinfo | None,
     slot_hours: float,
 ) -> list[float]:
-    """Build the per-slot expected household baseload kWh series.
+    """Build the per-slot expected house-load kWh series (what the grid supplies).
 
-    Slot kWh = profile.at(slot.start) × slot_hours. When the profile is
-    absent (or the local timezone wasn't supplied) we fall back to zero so
+    Slot kWh = profile.house_load_at(slot.start) × slot_hours. When the profile
+    is absent (or the local timezone wasn't supplied) we fall back to zero so
     the DP still produces a valid (if optimistic) schedule.
 
     Args:
         future_slots: Slots to schedule.
         base_load_profile: Per-hour baseload profile, or ``None``.
-        local_tz: Local timezone used by ``BaseLoadProfile.at``.
+        local_tz: Local timezone used by ``BaseLoadProfile.house_load_at``.
         slot_hours: Slot duration in hours.
 
     Returns:
-        List of expected baseload kWh aligned with ``future_slots``.
+        List of expected house-load kWh aligned with ``future_slots``.
     """
     if base_load_profile is None or local_tz is None:
         return [0.0] * len(future_slots)
     return [
-        base_load_profile.at(p.start, local_tz) * slot_hours
+        base_load_profile.house_load_at(p.start, local_tz) * slot_hours
+        for p in future_slots
+    ]
+
+
+def _cover_efficiency_per_slot(
+    future_slots: list[PriceSlot],
+    base_load_profile: BaseLoadProfile | None,
+    local_tz: tzinfo | None,
+    eff: float,
+) -> list[float]:
+    """Build the per-slot AC house load delivered per storage kWh drained.
+
+    Args:
+        future_slots: Slots to schedule.
+        base_load_profile: Per-hour baseload profile, or ``None``.
+        local_tz: Local timezone used by ``BaseLoadProfile.cover_efficiency_at``.
+        eff: Round-trip efficiency; the value when the profile has no learned load.
+
+    Returns:
+        List of cover efficiencies aligned with ``future_slots``.
+    """
+    if base_load_profile is None or local_tz is None:
+        return [eff] * len(future_slots)
+    return [
+        base_load_profile.cover_efficiency_at(p.start, local_tz, eff)
         for p in future_slots
     ]
 
@@ -1153,6 +1197,7 @@ class _OutcomeTable:
 def _run_dp(
     future_slots: list[PriceSlot],
     baseload_kwh: list[float],
+    cover_eff: list[float],
     solar_kwh: list[float],
     slot_hours: float,
     battery_config: BatteryConfig,
@@ -1181,7 +1226,8 @@ def _run_dp(
 
     Args:
         future_slots: Slots to schedule (chronological).
-        baseload_kwh: Expected baseload per slot (length matches ``future_slots``).
+        baseload_kwh: Expected house load per slot (length matches ``future_slots``).
+        cover_eff: AC house load delivered per storage kWh drained, per slot.
         solar_kwh: Expected solar per slot (length matches ``future_slots``).
         slot_hours: Slot duration in hours.
         battery_config: Battery limits.
@@ -1295,9 +1341,10 @@ def _run_dp(
                     deg_cost_eur_kwh=deg_cost,
                     export_limit_kw=export_limit_kw,
                     max_discharge_to_grid_kw=max_discharge_to_grid_kw,
+                    load_cover_eff=cover_eff[t],
                 )
                 lo, hi, frac = bucketer.to_interp(outcome.soc_out)
-                throughput = _storage_throughput(outcome, battery_config.round_trip_efficiency)
+                throughput = _storage_throughput(outcome)
                 per_action.append((outcome.reward_eur, lo, hi, frac, throughput))
                 if outcomes is not None:
                     outcomes.known[cell] = 1
@@ -1335,24 +1382,22 @@ def _run_dp(
     return choice
 
 
-def _storage_throughput(outcome: SlotOutcome, eff: float) -> float:
-    """Storage-side throughput in kWh — charge_ac + discharge_ac / eff.
+def _storage_throughput(outcome: SlotOutcome) -> float:
+    """Storage-side throughput in kWh — charge_ac + the storage the discharge drained.
 
     Args:
         outcome: simulate_slot result.
-        eff: Round-trip efficiency.
 
     Returns:
         Total storage-side energy moved through the battery this slot.
     """
-    return outcome.batt_charge_kwh + (
-        outcome.batt_discharge_kwh / eff if eff > 0 else 0.0
-    )
+    return outcome.batt_charge_kwh + outcome.storage_drained_kwh
 
 
 def _forward_roll(
     future_slots: list[PriceSlot],
     baseload_kwh: list[float],
+    cover_eff: list[float],
     solar_kwh: list[float],
     slot_hours: float,
     battery_config: BatteryConfig,
@@ -1377,7 +1422,8 @@ def _forward_roll(
 
     Args:
         future_slots: Slots to schedule.
-        baseload_kwh: Per-slot baseload kWh.
+        baseload_kwh: Per-slot house-load kWh.
+        cover_eff: AC house load delivered per storage kWh drained, per slot.
         solar_kwh: Per-slot solar kWh.
         slot_hours: Slot duration in hours.
         battery_config: Battery limits.
@@ -1431,14 +1477,13 @@ def _forward_roll(
             deg_cost_eur_kwh=deg_cost,
             export_limit_kw=export_limit_kw,
             max_discharge_to_grid_kw=max_discharge_to_grid_kw,
+            load_cover_eff=cover_eff[t],
         )
         action_idx = actions.index(mode)
         if prev_idx == sentinel_prev or prev_idx == action_idx:
             penalty = 0.0
         else:
-            penalty = mode_change_penalty * _storage_throughput(
-                outcome, battery_config.round_trip_efficiency,
-            )
+            penalty = mode_change_penalty * _storage_throughput(outcome)
         adjusted_reward = outcome.reward_eur - penalty
         schedule_slots.append(_make_schedule_slot(
             price, mode, outcome, slot_hours, adjusted_reward,
@@ -1583,6 +1628,7 @@ def _empty_schedule(degradation_cost: float, now: datetime) -> Schedule:
 def _standby_only_schedule(
     future_slots: list[PriceSlot],
     baseload_kwh: list[float],
+    cover_eff: list[float],
     solar_kwh: list[float],
     slot_hours: float,
     battery_config: BatteryConfig,
@@ -1595,7 +1641,8 @@ def _standby_only_schedule(
 
     Args:
         future_slots: Slots to schedule.
-        baseload_kwh: Per-slot baseload kWh.
+        baseload_kwh: Per-slot house-load kWh.
+        cover_eff: AC house load delivered per storage kWh drained, per slot.
         solar_kwh: Per-slot solar kWh.
         slot_hours: Slot duration in hours.
         battery_config: Battery limits.
@@ -1623,6 +1670,7 @@ def _standby_only_schedule(
             est_capacity_kwh=cap_kwh,
             deg_cost_eur_kwh=deg_cost,
             export_limit_kw=export_limit_kw,
+            load_cover_eff=cover_eff[t],
         )
         schedule_slots.append(_make_schedule_slot(price, StorageMode.StandBy, outcome, slot_hours))
         total += outcome.reward_eur

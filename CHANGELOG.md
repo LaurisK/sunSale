@@ -45,6 +45,17 @@ Any behavior-affecting change bumps the `version` in
   timeout.** Both can be set by hand when the entities are not auto-detected.
 
 ### Changed
+- **The planner's house load is the hourly average of what the house and the inverter
+  draw while the battery supplies them** (consumption plus inverter losses), no longer
+  the quietest-days floor, which ran 2-4x below the battery's real overnight drain.
+  Hours when the battery trades with the grid, or sits idle with the house on the grid,
+  are not learned from. The plan, the load reserve, the precharge sun walk, the battery
+  runtime sensor and the emergency level all use it. The learned history restarts
+  once: for about a week the load is a single flat figure, until seven days are learned.
+  The planner counts the inverter's own draw (about 0.1 kW) only while the battery
+  supplies the house: when the house runs on the grid it buys only the house's load,
+  and a stored kWh that supplies the house covers only the house's share of what it
+  drains, so self-supply is valued at what it saves.
 - **The schedule solve no longer stalls Home Assistant.** The planner's 0.2–0.6 s
   of CPU per cycle runs in a worker thread instead of on the event loop. It is
   also about 35 % faster with the discharge gate, feed-in floor and precharge on
