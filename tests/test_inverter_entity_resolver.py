@@ -10,6 +10,7 @@ from custom_components.sun_sale.contract.const import (
     CONF_INVERTER_ENTITY_CHARGE_CONTROL,
     CONF_INVERTER_ENTITY_GRID_IMPORT_POWER,
     CONF_INVERTER_ENTITY_GRID_POWER,
+    CONF_INVERTER_ENTITY_GRID_STATUS,
     CONF_INVERTER_ENTITY_PV_POWER,
     CONF_INVERTER_PLATFORM,
     CONF_SOLIS_CONFIG_ENTRY_ID,
@@ -147,3 +148,16 @@ def test_per_direction_grid_power_from_config():
 
     assert resolved.grid_import_power == "sensor.imp_power"
     assert resolved.grid_export_power == ""
+
+
+# --- Grid-status picker ---------------------------------------------------
+
+def test_the_picked_grid_status_sensor_is_resolved_from_config():
+    data = {**_generic_data(), CONF_INVERTER_ENTITY_GRID_STATUS: "binary_sensor.mains_present"}
+    assert resolve_inverter_entities(MagicMock(), data).grid_status == "binary_sensor.mains_present"
+
+
+def test_no_picked_grid_status_resolves_to_empty_so_the_drivers_own_signal_applies():
+    assert resolve_inverter_entities(MagicMock(), _generic_data()).grid_status == ""
+    cleared = {**_generic_data(), CONF_INVERTER_ENTITY_GRID_STATUS: ""}
+    assert resolve_inverter_entities(MagicMock(), cleared).grid_status == ""

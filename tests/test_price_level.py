@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 from custom_components.sun_sale.contract.const import (
     CONF_PRICE_LEVEL_CHEAP_BELOW,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_ABOVE,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
 )
@@ -121,3 +123,16 @@ def test_config_from_entry_defaults_and_percentages():
         CONF_PRICE_LEVEL_CHEAP_BELOW: 0.05, CONF_PRICE_LEVEL_EXPENSIVE_ABOVE: None,
     })
     assert cfg == PriceLevelConfig(0.30, 0.10, 0.05, None)
+
+
+def test_config_from_entry_reads_the_excess_mark_and_emergency_hours():
+    default = config_from_entry({})
+    assert (default.excess_mark_soc, default.emergency_hours) == (0.5, 24.0)
+    cfg = config_from_entry({CONF_PRICE_LEVEL_EXCESS_SOC: 65, CONF_PRICE_LEVEL_EMERGENCY_HOURS: 12})
+    assert (cfg.excess_mark_soc, cfg.emergency_hours) == (0.65, 12.0)
+
+
+def test_config_from_entry_clamps_the_emergency_hours_to_the_walk_horizon():
+    assert config_from_entry({CONF_PRICE_LEVEL_EMERGENCY_HOURS: 500}).emergency_hours == 48.0
+    assert config_from_entry({CONF_PRICE_LEVEL_EMERGENCY_HOURS: -3}).emergency_hours == 0.0
+    assert config_from_entry({CONF_PRICE_LEVEL_EXCESS_SOC: 250}).excess_mark_soc == 1.0

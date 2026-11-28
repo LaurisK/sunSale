@@ -57,6 +57,8 @@ def test_base_driver_interface_is_platform_neutral():
         async def hold(self, mode, spec): ...
         def shutdown(self) -> None: ...
         def get_grid_power(self) -> float: return 0.0
+        def grid_available(self) -> bool | None: return None
+        def grid_status_entities(self) -> tuple[str, ...]: return ()
 
     assert isinstance(_MinimalNeutralDriver(), InverterDriver)
     for solis_only in (
@@ -251,3 +253,30 @@ async def test_no_hass_degrades_to_hold_only() -> None:
     await drv.apply_mode(StorageMode.Discharge, spec)
     await drv.hold(StorageMode.Discharge, spec)
     assert inv.refresh_rc.await_count == 1
+
+
+def test_grid_status_is_the_controllers():
+    inv = _inverter()
+    inv.get_grid_available = MagicMock(return_value=False)
+    inv.grid_status_entities = MagicMock(return_value=("sensor.solis_grid_fault_status_bits",))
+    drv = _driver(inv)
+    assert drv.grid_available() is False
+    assert drv.grid_status_entities() == ("sensor.solis_grid_fault_status_bits",)
+
+
+def test_telemetry_only_platform_reports_no_grid_status():
+    # Generic / SolarEdge / Fronius / SMA / Kostal resolve to this wrapper over a
+    # controller with no grid-fault role: unknown, never an outage.
+    from custom_components.sun_sale.outbound.inverter import InverterController
+
+    for platform in (
+        InverterPlatform.GENERIC, InverterPlatform.SOLAREDGE, InverterPlatform.FRONIUS,
+        InverterPlatform.SMA, InverterPlatform.KOSTAL,
+    ):
+        controller = InverterController(MagicMock(), platform, {"battery_soc": "sensor.soc"})
+        context = InverterContext(hass=MagicMock(), entity_ids={}, get_grid_power=lambda: 0.0)
+        drv = make_inverter_driver(
+            controller, context, platform, default_battery_config(), 6000, 10000,
+        )
+        assert drv.grid_available() is None, platform
+        assert drv.grid_status_entities() == (), platform

@@ -184,6 +184,16 @@ CONF_PRICE_LEVEL_EXPENSIVE_SHARE = "price_level_expensive_share"
 CONF_PRICE_LEVEL_CHEAP_BELOW = "price_level_cheap_below"
 CONF_PRICE_LEVEL_EXPENSIVE_ABOVE = "price_level_expensive_above"
 DEFAULT_PRICE_LEVEL_SHARE_PCT = 25.0
+# Excess / emergency states of the same sensor (see ``pipeline/energy_alert.py``).
+# The excess mark is a SoC percentage; the emergency runtime limit is in hours and
+# is clamped once, where the entry is read (``price_level.config_from_entry``), to
+# the base-load walk's horizon (``MAX_PRICE_LEVEL_EMERGENCY_HOURS`` equals
+# ``pipeline.base_load.DEFAULT_HORIZON_HOURS``; a test pins that).
+CONF_PRICE_LEVEL_EXCESS_SOC = "price_level_excess_soc"
+CONF_PRICE_LEVEL_EMERGENCY_HOURS = "price_level_emergency_hours"
+DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT = 50.0
+DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS = 24.0
+MAX_PRICE_LEVEL_EMERGENCY_HOURS = 48.0
 CONF_INVERTER_ENTITY_SOLAR_ENERGY = "inverter_entity_solar_energy"
 CONF_INVERTER_ENTITY_PV_POWER = "inverter_entity_pv_power"
 # Optional dedicated battery-BMS (JK-BMS or similar) telemetry. When the SoC
@@ -217,6 +227,11 @@ CONF_INVERTER_ENTITY_AC_PORT_POWER = "inverter_entity_ac_port_power"
 # is bridging backup-protected loads with grid down; otherwise ~0. Solis
 # resolves to ``backup_load_power``.
 CONF_INVERTER_ENTITY_BACKUP_POWER = "inverter_entity_backup_power"
+# Optional ``binary_sensor`` that is ``on`` while the utility grid is present
+# (off = grid lost). When set it wins over the driver's built-in grid status;
+# empty means the driver's own signal applies, and a driver with none never
+# reports an outage.
+CONF_INVERTER_ENTITY_GRID_STATUS = "inverter_entity_grid_status"
 # Yesterday-total energy counters (kWh), per observed side. The preferred
 # bake-in source: an already-finalised total is immune to the clock-skew and
 # reset-timing problems of the pre-rollover snapshot fallback. Read through

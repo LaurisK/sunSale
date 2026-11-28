@@ -36,9 +36,10 @@ from tests.conftest import default_battery_config
 
 
 class _RegEntry:
-    def __init__(self, entity_id: str, unique_id: str) -> None:
+    def __init__(self, entity_id: str, unique_id: str, device_class: str | None = None) -> None:
         self.entity_id = entity_id
         self.unique_id = unique_id
+        self.original_device_class = device_class
 
 
 class _Device:
@@ -215,6 +216,96 @@ def test_every_role_a_driver_references_is_declared_in_its_profile(platform, fac
         f"{platform.value} driver references roles absent from its profile: "
         f"{sorted(missing)}"
     )
+
+
+_GRID_ROLES = {
+    InverterPlatform.HUAWEI_SOLAR: ("off_grid_status",),
+    InverterPlatform.SOLAX: ("grid_status", "run_mode"),
+    InverterPlatform.SUNGROW: ("inverter_state",),
+    InverterPlatform.GOODWE: ("grid_mode",),
+    InverterPlatform.DEYE: ("grid_connected",),
+}
+
+
+@pytest.mark.parametrize("platform, factory", [
+    (InverterPlatform.HUAWEI_SOLAR, make_huawei_driver),
+    (InverterPlatform.SOLAX, make_solax_driver),
+    (InverterPlatform.SUNGROW, make_sungrow_driver),
+    (InverterPlatform.GOODWE, make_goodwe_driver),
+    (InverterPlatform.DEYE, make_deye_driver),
+])
+def test_each_driver_reads_grid_status_from_optional_profile_roles(platform, factory):
+    # The driver names its grid-status role(s), the profile can resolve them, and
+    # none is required: a missing one must leave the install working with no
+    # grid status rather than warn about a broken mapping.
+    profile = profile_for(platform)
+    driver = _build_driver(platform, factory)
+    for role in _GRID_ROLES[platform]:
+        assert role in driver.referenced_roles(), f"{platform.value} driver ignores {role}"
+        spec = profile.role(role)
+        assert spec is not None and spec.required is False
+
+
+def _resolve(platform: InverterPlatform, entities: list[_RegEntry]) -> dict[str, str]:
+    """Resolve ``platform``'s profile against a fake registry."""
+    er, er2, dr, dr2 = _patch_registries(entities, [])
+    with er, er2, dr, dr2:
+        return resolve_profile_entities(MagicMock(), "entry-1", profile_for(platform))
+
+
+def test_deye_grid_status_resolves_to_a_binary_sensor_only():
+    result = _resolve(InverterPlatform.DEYE, [
+        _RegEntry("sensor.deye_grid", "dy_grid_sensor"),
+        _RegEntry("binary_sensor.deye_grid", "dy_grid_binary", "power"),
+    ])
+    assert result["grid_connected"] == "binary_sensor.deye_grid"
+
+
+@pytest.mark.parametrize("entity_id, unique_id", [
+    ("binary_sensor.deye_off_grid", "dy_off_grid"),
+    ("binary_sensor.deye_on_grid", "dy_on_grid"),
+])
+def test_deye_grid_status_never_binds_another_binary_sensor_ending_in_grid(entity_id, unique_id):
+    # The Deye "Grid" binary sensor is declared with device class power; a flag that merely
+    # ends in "grid" (an off-grid indicator reads the opposite way) must stay unbound.
+    result = _resolve(InverterPlatform.DEYE, [_RegEntry(entity_id, unique_id, "problem")])
+    assert "grid_connected" not in result
+
+
+def test_deye_grid_status_skips_a_lookalike_registered_before_the_real_one():
+    result = _resolve(InverterPlatform.DEYE, [
+        _RegEntry("binary_sensor.deye_off_grid", "dy_off_grid", "problem"),
+        _RegEntry("binary_sensor.deye_grid", "dy_grid", "power"),
+    ])
+    assert result["grid_connected"] == "binary_sensor.deye_grid"
+
+
+def test_goodwe_grid_mode_binds_the_label_sensor_not_the_numeric_code():
+    # Library: Enum2 "grid_mode_label" (reg 35136, entity "Grid Mode") and Integer "grid_mode"
+    # ("Grid Mode code", 0/1/2) on the same register. Only the label decodes.
+    result = _resolve(InverterPlatform.GOODWE, [
+        _RegEntry("sensor.gw_grid_mode_code", "gw_xyz_grid_mode"),
+        _RegEntry("sensor.gw_grid_mode", "gw_xyz_grid_mode_label"),
+    ])
+    assert result["grid_mode"] == "sensor.gw_grid_mode"
+
+
+def test_goodwe_grid_mode_is_not_bound_to_the_numeric_code_alone():
+    result = _resolve(InverterPlatform.GOODWE, [
+        _RegEntry("sensor.gw_grid_mode_code", "gw_xyz_grid_mode"),
+    ])
+    assert "grid_mode" not in result
+
+
+def test_a_missing_grid_status_role_is_not_warned_about(caplog):
+    er, er2, dr, dr2 = _patch_registries([], [])
+    with er, er2, dr, dr2, caplog.at_level("DEBUG"):
+        for platform, roles in _GRID_ROLES.items():
+            resolve_profile_entities(MagicMock(), "entry-1", profile_for(platform))
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    for roles in _GRID_ROLES.values():
+        for role in roles:
+            assert not any(role in m for m in warnings), f"{role} reported as required"
 
 
 def test_unbacked_roles_flags_a_missing_role():

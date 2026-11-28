@@ -8,9 +8,11 @@ import pytest
 
 from custom_components.sun_sale.ha_state import (
     available_state,
+    decode_on_off,
     normalize_energy_to_kwh,
     normalize_power_to_kw,
     power_unit_scale,
+    read_binary_state,
     read_energy_kwh,
     read_float_state,
     read_power_kw,
@@ -191,3 +193,31 @@ def test_read_energy_kwh_without_attributes_is_taken_as_kwh():
 def test_read_energy_kwh_none_when_not_a_number(raw):
     hass = _Hass({"sensor.e": _State(state=raw)})
     assert read_energy_kwh(hass, "sensor.e") is None
+
+
+# --- Binary state ------------------------------------------------------------ #
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("on", True), ("off", False),
+    ("unavailable", None), ("unknown", None), ("", None),
+    ("On", None), ("true", None), ("1", None),
+])
+def test_decode_on_off_answers_only_for_on_and_off(raw, expected):
+    assert decode_on_off(raw) is expected
+
+
+def test_read_binary_state_reads_on_and_off():
+    hass = _Hass({"binary_sensor.grid": _State("on"), "binary_sensor.gone": _State("off")})
+    assert read_binary_state(hass, "binary_sensor.grid") is True
+    assert read_binary_state(hass, "binary_sensor.gone") is False
+
+
+@pytest.mark.parametrize("entity_id", ["", "binary_sensor.missing"])
+def test_read_binary_state_is_none_for_an_unmapped_or_missing_entity(entity_id):
+    assert read_binary_state(_Hass({}), entity_id) is None
+
+
+@pytest.mark.parametrize("raw", ["unavailable", "unknown", "garbage"])
+def test_read_binary_state_is_none_when_the_state_is_not_on_or_off(raw):
+    assert read_binary_state(_Hass({"binary_sensor.grid": _State(raw)}), "binary_sensor.grid") is None

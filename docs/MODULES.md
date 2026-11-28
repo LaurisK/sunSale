@@ -121,7 +121,7 @@ flowchart TB
         P_acc["forecast_error.py"]:::pipe
         P_prof["profitability.py"]:::pipe
         P_mb["monthly_bill.py"]:::pipe
-        P_lvl["price_level.py"]:::pipe
+        P_lvl["price_level.py<br/>energy_alert.py"]:::pipe
         P_pf["price_forecast.py<br/>price_fill.py"]:::pipe
         P_shape["online_shape.py<br/>solar_geometry.py / clear_sky.py"]:::pipe
     end
@@ -397,7 +397,7 @@ Owns the lifecycle of a slot the market has not priced. `fill_from_forecast` rep
 
 ### `pipeline/slot_physics.py`
 Single source of truth for "what does StorageMode X do over one slot, given starting SoC, expected solar/baseload, and buy/sell prices" — `simulate_slot` returns the energy flows (grid in/out, battery charge/discharge, curtailed, …). Both the DP scheduler and any diagnostics route through it so their models agree.
-- **Exposes:** `simulate_slot`, `SlotOutcome`.
+- **Exposes:** `simulate_slot`, `SlotOutcome`, `spillover_kwh` (the one definition of a slot's spillover: `curtailed_kwh`, plus `grid_out_kwh` when the sell price is <= 0 and the mode is not Discharge; reported as `ScheduleSlot.spillover_kwh`, read by no dispatch code).
 - **Depends on:** `contract.models`. (Per-mode export caps mirror `outbound/storage_mode_specs.build_specs` by convention — no import; the seam stays pure.)
 - **Tests:** `tests/test_slot_physics.py`.
 
@@ -459,6 +459,17 @@ Classes every price slot cheap / normal / expensive by ranking its **buy** price
 - **Depends on:** `contract.{const, models}`.
 - **Tests:** `tests/test_price_level.py`, `tests/test_price_level_entities.py`, `tests/test_price_level_check.py`.
 
+### `pipeline/energy_alert.py`
+The **excess** and **emergency** states of `sensor.sunsale_price_level` — five states in all, `emergency` over `excess` over the cheap / normal / expensive class; the two binary sensors and the sensor's attributes keep describing the class only. A pure function, not a DAG node: `coordinator.energy_alert_status(now)` assembles its inputs from the last cycle's data plus the live `grid_available`, and `PriceLevelSensor` and the debug view both call it, so they agree. Re-evaluated whenever the sensor writes (every plan, each quarter-hour, on a grid-status change).
+- **View:** the slots with confirmed prices (`PriceSeries.priced_slots`); there is no hours setting. The walk starts at the plan slot covering `now`; the first slot of the plan starts at the measured SoC, every later start is the previous slot's `expected_soc_after`.
+- **Excess, path 1:** SoC at or above `excess_mark_soc` (default 50 %) and a slot with `ScheduleSlot.spillover_kwh > 0` reached before a slot starts below the mark. **Path 2:** a slot with buy price < 0 in view and every slot start up to it above `min_soc`; inside the current slot only the price counts, so it stays on through the negative slots.
+- **Emergency:** `grid_available is False` (unknown never counts) and `estimate_battery_runtime` — the battery-runtime sensor's walk — fed the **learned** capacity (`BatteryState.estimated_capacity_kwh`, not the configured size) is under `emergency_hours` (default 24 h). Base load hour by hour from `BaseLoadProfile`, solar ignored. The limit is capped at the walk's horizon, `DEFAULT_HORIZON_HOURS` = 48 h (`MAX_PRICE_LEVEL_EMERGENCY_HOURS`); a runtime that outlasts the horizon is `None`, never an emergency.
+- **Absent inputs:** no plan, prices or SoC leaves excess absent; no SoC, capacity or base-load profile leaves emergency absent; the state then falls back to the price class.
+- **Exposes:** `energy_alert`, `excess_trigger`; the result types `EnergyAlert`, `ExcessReason`, `ExcessTrigger`, `EnergyAlertStatus` are in `contract/models.py`. Settings `price_level_excess_soc` / `price_level_emergency_hours` on the `price_levels` page (`PriceLevelConfig.excess_mark_soc` / `emergency_hours`).
+- **Debug view:** `pipeline.energy_alert` (state, minimum SoC, excess trigger, emergency runtime / limit / horizon), beside `pipeline.price_level` because emergency needs no prices; `tools/checks/price_level.py` recomputes it.
+- **Depends on:** `contract.models`, `pipeline.base_load`.
+- **Tests:** `tests/test_energy_alert.py`, `tests/test_price_level_entities.py`, `tests/test_price_level_check.py`, `tests/test_coordinator.py`.
+
 ### `pipeline/price_forecast.py` + `pipeline/online_shape.py` (+ `solar_geometry.py`, `clear_sky.py`)
 The week-ahead price forecast. `online_shape.py` is the learner: it predicts a day's price **curve in clock order** (a running level and silhouette per day type — workday, Saturday, Sunday — plus effectors such as wind and solar, each with its own 24-hour weight profile) and learns online, one settled day at a time (`absorb`); `solar_geometry.solar_elevation_deg` and `clear_sky.clear_sky_dni_wm2` draw the solar effector's relative shape when no weather integration publishes one. `price_forecast.py` reads the four published statistics per local day (mean of the highest and lowest 1 h and 4 h) off the predicted curve, reports days the auction has settled verbatim, withholds a day the engine cannot yet speak for, owns the settled-day history the engine trains on (`settle_days`, `build_day_record`, `train_shape_state`) and the skill measurement. Wired as `PriceForecastNode`; `price_fill.py` uses the same engine for unpriced slots.
 - **Exposes:** `compute_price_forecast`, `settle_days`, `build_day_record`, `train_shape_state`, `advance_shape_state`, `measured_skill`, `capture_feature_vintage`, `capture_prediction`, `day_price_stats`, `slots_for_local_day`; `absorb`, `predict_curve`, `initial_state`, `is_ready`, `bucket_of`, `build_inputs`, `DayInputs`, `solar_profile`, `wind_power_index`; `solar_elevation_deg`; `clear_sky_dni_wm2`.
@@ -472,7 +483,7 @@ The week-ahead price forecast. `online_shape.py` is the learner: it predicts a d
 HA-write + actuation. Platform-specific control lives behind the `InverterControlDriver` seam (`driver.py`); only `inverter.py`, `solis_dispatch_driver.py` and the entity-driven drivers call HA services. `inverter_control_module.py` is the driver-neutral post-DAG observer/dispatcher. `outbound` imports `contract`, `ha_state` and `inbound/telemetry`; never `pipeline` or `orchestration`.
 
 ### `outbound/driver.py`
-The platform-neutral control seam. `InverterDriver` — minimal surface (`apply_mode`, `hold`, `shutdown`, read grid power); `InverterControlDriver` — adds what the control module orchestrates against (`spec_for` / `declared_spec` / `control_surface` / `capability` / `decode_observed` / `observe` / `observed_raw_state`). `ControlRow` is the neutral intended-vs-observed panel row. No register/entity knowledge — both concrete drivers conform structurally. Battery telemetry is deliberately excluded (lives in `inbound/battery_source.py`). **Liveness is a driver concern:** the protocol says only `hold` ("still the target"); no keep-alive cadence or flag appears here, and the timer machinery lives in `heartbeat.py` so this contract module stays free of HA imports.
+The platform-neutral control seam. `InverterDriver` — minimal surface (`apply_mode`, `hold`, `shutdown`, read grid power, `grid_available` / `grid_status_entities`: whether the grid is present, `None` = unknown, never an outage by default — Solis decodes bit 0 of the grid fault bits, the entity-driven drivers a `GridStatusSource` each; the coordinator follows every such entity, or the user's `inverter_entity_grid_status` binary sensor when set, into `coordinator.grid_available`); `InverterControlDriver` — adds what the control module orchestrates against (`spec_for` / `declared_spec` / `control_surface` / `capability` / `decode_observed` / `observe` / `observed_raw_state`). `ControlRow` is the neutral intended-vs-observed panel row. No register/entity knowledge — both concrete drivers conform structurally. Battery telemetry is deliberately excluded (lives in `inbound/battery_source.py`). **Liveness is a driver concern:** the protocol says only `hold` ("still the target"); no keep-alive cadence or flag appears here, and the timer machinery lives in `heartbeat.py` so this contract module stays free of HA imports.
 - **Exposes:** `InverterDriver`, `InverterControlDriver`, `ControlRow`.
 - **Depends on:** `contract.models`.
 - **Tests:** exercised via `tests/test_solis_driver.py`, `tests/test_entity_control_drivers.py`, `tests/test_inverter_control_module.py`.
@@ -535,9 +546,9 @@ Two pure, monitor-only state machines the coordinator feeds. `ExportGuard` trips
 Glue: schedule, persistent stores, type↔string bridge to sensors. Imports every lower layer; nothing below imports it.
 
 ### `orchestration/coordinator.py`
-`SunSaleCoordinator(DataUpdateCoordinator)`, driven by a wall-clock-aligned tick (no `update_interval`). `async_setup` builds the config objects, translators, node list, `DagEngine`, `InverterControlModule` and the stores, warms the shape learner once (`price_backfill`), assembles the cycle steps and arms the subscriptions last. Each cycle runs the translators, the price-feed watchdog, the `CycleStep` list, the `DagEngine`, `InverterControlModule.tick()` (and `dispatch_mode_override` on a button press), the guarded post-DAG bookkeeping (bake-in, running averages, bill, price history and curve) and builds the string-keyed sensor dict. The user-set schedule knobs live in one `ScheduleKnobs` object, `coordinator.knobs`, written by the switch and number entities; `read_schedule_knobs()` returns the per-cycle copy. It feeds the export-guard and SoC-floor monitors and shuts down cleanly if setup fails.
+`SunSaleCoordinator(DataUpdateCoordinator)`, driven by a wall-clock-aligned tick (no `update_interval`). `async_setup` builds the config objects, translators, node list, `DagEngine`, `InverterControlModule` and the stores, warms the shape learner once (`price_backfill`), assembles the cycle steps and arms the subscriptions last. Each cycle runs the translators, the price-feed watchdog, the `CycleStep` list, the `DagEngine`, `InverterControlModule.tick()` (and `dispatch_mode_override` on a button press), the guarded post-DAG bookkeeping (bake-in, running averages, bill, price history and curve) and builds the string-keyed sensor dict. The user-set schedule knobs live in one `ScheduleKnobs` object, `coordinator.knobs`, written by the switch and number entities; `read_schedule_knobs()` returns the per-cycle copy. `energy_alert_status(now)` assembles the excess / emergency verdict (the live `grid_available`, the cycle's plan, prices, battery and base load) for `PriceLevelSensor` and the debug view. It feeds the export-guard and SoC-floor monitors and shuts down cleanly if setup fails.
 - **Exposes:** `SunSaleCoordinator`.
-- **Depends on:** `inbound` (translators, resolvers, `tariff`, `telemetry`, `observer`), `pipeline.{battery, dag_engine, nodes, online_shape, price_fill, price_forecast, price_level, profitability}`, `outbound.{driver_factory, entity_control, export_guard, inverter, inverter_control_module}`, `orchestration.{cycle_steps, history_stores, persistent_store, price_backfill, price_feed_watchdog, store_codecs}`, `contract.{const, install_capabilities, models}`, `ha_state`.
+- **Depends on:** `inbound` (translators, resolvers, `tariff`, `telemetry`, `observer`), `pipeline.{battery, dag_engine, energy_alert, nodes, online_shape, price_fill, price_forecast, price_level, profitability}`, `outbound.{driver_factory, entity_control, export_guard, inverter, inverter_control_module}`, `orchestration.{cycle_steps, history_stores, persistent_store, price_backfill, price_feed_watchdog, store_codecs}`, `contract.{const, install_capabilities, models}`, `ha_state`.
 - **Tests:** `tests/test_coordinator.py`, `tests/test_capability_seam.py`, `tests/test_mode_history_persistence.py`.
 
 ### `orchestration/cycle_steps.py`
@@ -619,7 +630,7 @@ All HA sensor entities; reads from the string-keyed `coordinator.data` dict. The
 - **Tests:** `tests/test_sensor.py`, `tests/test_panel_attributes.py`, `tests/test_sensor_price_estimates.py`.
 
 ### `binary_sensor.py`
-`CheapPriceBinarySensor` / `ExpensivePriceBinarySensor` — the price level's two binary views, re-evaluated on every quarter-hour boundary (`SLOT_BOUNDARY_MINUTES`); they publish the same `price_level_status()` as `sensor.sunsale_price_level` so the three agree.
+`CheapPriceBinarySensor` / `ExpensivePriceBinarySensor` — the price level's two binary views, re-evaluated on every quarter-hour boundary (`SLOT_BOUNDARY_MINUTES`); they publish the same `price_level_status()` class as `sensor.sunsale_price_level`, so the three agree on the class; they never show `excess` / `emergency` (`pipeline/energy_alert.py`), which only the level sensor adds.
 - **Depends on:** `contract.{const, models}`, `orchestration.coordinator`, `pipeline.price_level`.
 - **Tests:** `tests/test_price_level_entities.py`.
 

@@ -13,14 +13,19 @@ from ..contract.const import (
     CONF_PRICE_EXPORT_ENTITY,
     CONF_PRICE_LEVEL_CHEAP_BELOW,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_ABOVE,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
     CONF_PRICE_SOURCE,
     CONF_WEATHER_ENTITY,
     DEFAULT_CURRENCY,
     DEFAULT_NORDPOOL_RESOLUTION,
+    DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS,
+    DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT,
     DEFAULT_PRICE_LEVEL_SHARE_PCT,
     DEFAULT_PRICE_SOURCE,
+    MAX_PRICE_LEVEL_EMERGENCY_HOURS,
     PRICE_SOURCE_NORDPOOL,
 )
 from ..inbound.pricing import DetectedPriceSensor
@@ -364,19 +369,24 @@ def weather_summary(detected: list[DetectedWeather]) -> str:
 
 
 def price_levels_schema(d: dict) -> vol.Schema:
-    """Build the price-level (cheap / expensive) schema, pre-filled from d.
+    """Build the price-level schema, pre-filled from d.
 
     Args:
         d: Existing config/options dict used for default values.
 
     Returns:
-        Schema with the cheap / expensive day shares (%) and the optional
-        absolute always-cheap / always-expensive buy-price limits. The limits
-        use ``suggested_value`` so a cleared limit stays cleared.
+        Schema with the cheap / expensive day shares (%), the optional
+        absolute always-cheap / always-expensive buy-price limits (they use
+        ``suggested_value`` so a cleared limit stays cleared), the excess mark
+        (SoC %) and the emergency runtime limit (hours). Every entry has an
+        inverter and a battery (Finish refuses without them), so the last two
+        are always shown.
     """
     return vol.Schema({
         req(CONF_PRICE_LEVEL_CHEAP_SHARE, d, DEFAULT_PRICE_LEVEL_SHARE_PCT): vol.Coerce(float),
         req(CONF_PRICE_LEVEL_EXPENSIVE_SHARE, d, DEFAULT_PRICE_LEVEL_SHARE_PCT): vol.Coerce(float),
+        req(CONF_PRICE_LEVEL_EXCESS_SOC, d, DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT): vol.Coerce(float),
+        req(CONF_PRICE_LEVEL_EMERGENCY_HOURS, d, DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS): vol.Coerce(float),
         vol.Optional(
             CONF_PRICE_LEVEL_CHEAP_BELOW, description=suggest(d.get(CONF_PRICE_LEVEL_CHEAP_BELOW)),
         ): vol.Coerce(float),
@@ -407,4 +417,10 @@ def validate_price_levels(user_input: dict) -> dict[str, str]:
     above = user_input.get(CONF_PRICE_LEVEL_EXPENSIVE_ABOVE)
     if below is not None and above is not None and below >= above:
         errors[CONF_PRICE_LEVEL_EXPENSIVE_ABOVE] = "level_limits_inverted"
+    mark = user_input.get(CONF_PRICE_LEVEL_EXCESS_SOC, DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT)
+    if not 0.0 <= mark <= 100.0:
+        errors[CONF_PRICE_LEVEL_EXCESS_SOC] = "invalid_excess_soc"
+    hours = user_input.get(CONF_PRICE_LEVEL_EMERGENCY_HOURS, DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS)
+    if not 1.0 <= hours <= MAX_PRICE_LEVEL_EMERGENCY_HOURS:
+        errors[CONF_PRICE_LEVEL_EMERGENCY_HOURS] = "invalid_emergency_hours"
     return errors

@@ -45,6 +45,13 @@ Two-tier:
      external-battery-control mode being enabled. The driver layer has no Modbus
      client, so this needs either a custom component or new plumbing.
 
+Grid presence
+-------------
+No grid-status entity exists in the core integration. ``inverter_state`` reading
+GridSwitchOff / GridCheck instead of FeedIn is the nearest signal, but those are
+also normal start-up and shut-down states, so the platform answers "unknown"
+(the optional grid-status sensor on the inverter sources page can supply one).
+
 Open problems before implementing
 ---------------------------------
   * Mixing REST (core integration) reads with raw-Modbus writes risks readback

@@ -150,6 +150,62 @@ def number_write(
 
 
 @dataclass(frozen=True)
+class GridStatusSource:
+    """One entity a platform reports its grid presence on, and how to read it.
+
+    Attributes:
+        role: Key into the driver's ``entity_ids`` map.
+        decode: Maps the entity's state string to grid present (True), grid lost
+            (False) or no verdict (None). Only a state the brand defines as
+            on-grid / off-grid may answer; anything else must be None.
+    """
+
+    role: str
+    decode: Callable[[str], bool | None]
+
+
+def fold_state(state: str) -> str:
+    """Return a state string folded for matching: lower case, letters and digits only.
+
+    ``Off-grid``, ``off_grid`` and ``OffGrid`` all fold to ``offgrid``, so a
+    decode is independent of how an integration spells its option labels.
+
+    Args:
+        state: The entity's state string.
+    """
+    return "".join(ch for ch in state.casefold() if ch.isalnum())
+
+
+def decode_labelled(
+    on_grid: tuple[str, ...], off_grid: tuple[str, ...],
+) -> Callable[[str], bool | None]:
+    """Build a decode for an enum sensor from the labels the brand defines.
+
+    Labels are compared folded (see :func:`fold_state`), so they are written as
+    the brand documents them.
+
+    Args:
+        on_grid: Labels that mean the grid is present.
+        off_grid: Labels that mean the grid is lost.
+
+    Returns:
+        A decode returning True / False for those labels and None for any other.
+    """
+    present = frozenset(fold_state(label) for label in on_grid)
+    lost = frozenset(fold_state(label) for label in off_grid)
+
+    def decode(state: str) -> bool | None:
+        folded = fold_state(state)
+        if folded in present:
+            return True
+        if folded in lost:
+            return False
+        return None
+
+    return decode
+
+
+@dataclass(frozen=True)
 class ServiceWrite:
     """One integration service call used to actuate a mode (no readback).
 
@@ -266,6 +322,10 @@ class EntityActuator:
     def has_role(self, role: str) -> bool:
         """Return whether ``role`` maps to a non-empty entity id."""
         return bool(self._entity_ids.get(role))
+
+    def entity_id(self, role: str) -> str | None:
+        """Return the entity id ``role`` maps to, or ``None`` when it is unmapped."""
+        return self._entity_ids.get(role) or None
 
     # --- Writes --------------------------------------------------------- #
 
@@ -633,6 +693,7 @@ class EntityControlDriver:
         sub_decode_role: str | None = None,
         sub_decode_map: Mapping[str, StorageMode] | None = None,
         hass: HomeAssistant | None = None,
+        grid_status: tuple[GridStatusSource, ...] = (),
     ) -> None:
         """Wire the generic driver to one platform's data.
 
@@ -658,6 +719,9 @@ class EntityControlDriver:
             hass: Home Assistant instance, used only to run this driver's
                 keep-alive heartbeat for ``keepalive`` plans. ``None`` leaves
                 the driver dependent on ``hold`` at the cycle boundary.
+            grid_status: Where the platform reports grid presence, preferred
+                source first (see :meth:`grid_available`). Empty for a platform
+                with no such signal.
         """
         self._platform = platform
         self._actuator = actuator
@@ -668,6 +732,7 @@ class EntityControlDriver:
         self._mode_label = mode_label
         self._sub_decode_role = sub_decode_role
         self._sub_decode_map = dict(sub_decode_map or {})
+        self._grid_status = grid_status
         # Serialises this driver's writes against its own heartbeat, which
         # fires outside the control module's dispatch lock.
         self._write_lock = asyncio.Lock()
@@ -688,6 +753,7 @@ class EntityControlDriver:
         mode_label: str = "Operating mode",
         sub_decode_role: str | None = None,
         sub_decode_map: Mapping[str, StorageMode] | None = None,
+        grid_status: tuple[GridStatusSource, ...] = (),
     ) -> EntityControlDriver:
         """Build a driver from a neutral context, owning actuator construction.
 
@@ -705,6 +771,7 @@ class EntityControlDriver:
             mode_label: Panel label for the mode-state row.
             sub_decode_role: Optional secondary mode-state role (see :meth:`__init__`).
             sub_decode_map: Maps the sub-state entity's string → StorageMode.
+            grid_status: Grid-presence sources, preferred first (see :meth:`__init__`).
 
         Returns:
             A configured :class:`EntityControlDriver`.
@@ -720,6 +787,7 @@ class EntityControlDriver:
             sub_decode_role=sub_decode_role,
             sub_decode_map=sub_decode_map,
             hass=context.hass,
+            grid_status=grid_status,
         )
 
     # --- Role contract -------------------------------------------------- #
@@ -728,7 +796,8 @@ class EntityControlDriver:
         """Return every ``entity_ids`` role this driver reads or writes.
 
         The union of all plan entity-write roles, plan service target roles, the
-        mode-decode role, and the sub-decode role (if any). It is the *demand*
+        mode-decode role, the sub-decode role (if any) and the grid-status roles.
+        It is the *demand*
         side of the role contract: a platform's resolver / profile must be able
         to supply every one of these, or the corresponding write degrades to a
         logged skip. Cross-checked against the profile's declared roles by
@@ -741,6 +810,7 @@ class EntityControlDriver:
         roles: set[str] = {self._mode_role}
         if self._sub_decode_role:
             roles.add(self._sub_decode_role)
+        roles.update(source.role for source in self._grid_status)
         for plan in self._plans.values():
             roles.update(write.role for write in plan.writes)
             roles.update(
@@ -903,6 +973,34 @@ class EntityControlDriver:
     def get_grid_power(self) -> float:
         """Return grid power in kW (positive = importing); 0.0 when unavailable."""
         return self._grid_power()
+
+    def grid_available(self) -> bool | None:
+        """Return whether the grid is present, from the first source that has a verdict.
+
+        Sources are tried in order, so a platform whose preferred entity is
+        disabled or reads ``unavailable`` while on battery (SolaX in EPS mode)
+        falls through to the next. A source with no mapped entity, no usable
+        state, or a state its decode does not define is skipped.
+
+        Returns:
+            ``True`` / ``False`` from the first deciding source; ``None`` when
+            none decides, which includes a driver with no source at all.
+        """
+        for source in self._grid_status:
+            state = self._actuator.read_state(source.role)
+            if state is None:
+                continue
+            verdict = source.decode(state)
+            if verdict is not None:
+                return verdict
+        return None
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        """Return the entity id of every mapped grid-status source, in preference order."""
+        return tuple(
+            entity_id for source in self._grid_status
+            if (entity_id := self._actuator.entity_id(source.role))
+        )
 
     # --- Semantics: control surface + decode ---------------------------- #
 

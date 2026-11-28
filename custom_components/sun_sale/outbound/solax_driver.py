@@ -53,7 +53,9 @@ from .entity_control import (
     ControlPlan,
     EntityControlDriver,
     EntityWrite,
+    GridStatusSource,
     InverterContext,
+    decode_labelled,
     number_write,
 )
 
@@ -64,6 +66,27 @@ _USE_MANUAL = "Manual Mode"
 _MANUAL_STOP = "Stop Charge and Discharge"
 _MANUAL_FORCE_CHARGE = "Force Charge"
 _MANUAL_FORCE_DISCHARGE = "Force Discharge"
+
+# Grid presence, preferred source first. ``grid_status`` (input register 0x1A,
+# "OnGrid" / "OffGrid"; vendor protocol V001.02 §3.3.5) is off by default in the
+# integration and absent on Gen2 / Gen3, and its grid-side values may read
+# unknown in EPS mode — so ``run_mode`` (register 0x09) backs it up. Run mode
+# answers only for the states that name the grid: Normal Mode is grid-tied, the
+# EPS / off-grid labels (Gen2/3: "EPS Check Mode", "EPS Mode"; Gen4+:
+# "Off-Grid Waiting", "Off-Grid") mean it is gone. Every other run mode (waiting,
+# idle, standby, fault, update) says nothing about the grid.
+_GRID_STATUS = (
+    GridStatusSource(
+        "grid_status", decode_labelled(on_grid=("OnGrid",), off_grid=("OffGrid",)),
+    ),
+    GridStatusSource(
+        "run_mode",
+        decode_labelled(
+            on_grid=("Normal Mode",),
+            off_grid=("EPS Check Mode", "EPS Mode", "Off-Grid Waiting", "Off-Grid"),
+        ),
+    ),
+)
 
 
 def _build_plans(
@@ -160,4 +183,5 @@ def make_solax_driver(
         mode_label="Use mode",
         sub_decode_role="manual_mode_select",
         sub_decode_map=_SUB_DECODE,
+        grid_status=_GRID_STATUS,
     )

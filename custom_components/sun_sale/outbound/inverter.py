@@ -83,6 +83,10 @@ RC_ADJUSTMENT_AC_PORT_VALUE = _RC_ADJUSTMENT_VALUES[_RC_ADJUSTMENT_AC_PORT]
 # dispatching for a full window.
 RC_TIMEOUT_MINUTES = 30.0
 
+# Register 33116 "Grid fault status 01", bit 0 "No grid" (Solis RS485_MODBUS
+# hybrid inverter protocol, grid fault status table). 0 = No, 1 = Yes.
+_GRID_FAULT_NO_GRID_BIT = 0x0001
+
 
 class InverterController:
     """Platform-aware reader / writer for the configured inverter.
@@ -234,6 +238,27 @@ class InverterController:
         """
         value = self._reader.read(self._hass, TelemetrySignal.GRID_NET_POWER)
         return value if value is not None else 0.0
+
+    def get_grid_available(self) -> bool | None:
+        """Return whether the grid is present, from register 33116 bit 0 ("No grid").
+
+        Only bit 0 decides. The voltage, frequency and other fault bits of the
+        same register (Solis RS485 protocol, "Grid fault status 01") also rise
+        on an excursion while the grid is still there, so they read as present.
+
+        Returns:
+            ``False`` when bit 0 is set, ``True`` when it is clear, ``None`` when
+            the sensor is unmapped, ``unavailable`` / ``unknown`` or not an integer.
+        """
+        raw = self._read_optional_float("grid_fault_status_bits")
+        if raw is None:
+            return None
+        return (int(raw) & _GRID_FAULT_NO_GRID_BIT) == 0
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        """Return the entity id of the grid fault bits sensor, or ``()`` when unmapped."""
+        entity_id = self._entity_ids.get("grid_fault_status_bits")
+        return (entity_id,) if entity_id else ()
 
     # ------------------------------------------------------------------ #
     # State reads — Solis state machine (consumed by InverterModeTranslator) #

@@ -38,6 +38,13 @@ How a driver would map StorageModes (sketch)
   * ``NoExport``  — grid-feed limit register / "balanced to zero" mode.
   * ``StandBy``   — external control on, setpoint 0.
 
+Grid presence (for a future driver)
+-----------------------------------
+Core ``sma`` sensor ``grid_relay_status`` ("Closed" = grid connected, "Open" =
+lost) is the grid-status signal; it is disabled by default in the integration.
+Until a driver exists the platform answers "unknown" (the optional grid-status
+sensor on the inverter sources page is the only way to give it one).
+
 Open problems before implementing
 ---------------------------------
   * **EEPROM write endurance** — possibly disqualifying for 15-min dispatch

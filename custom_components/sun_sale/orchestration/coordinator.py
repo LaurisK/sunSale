@@ -102,6 +102,7 @@ from ..contract.models import (
     DailyPeak,
     DegradationCost,
     DerivedPowerHistory,
+    EnergyAlertStatus,
     ForecastErrorSeries,
     GenerationReading,
     GenerationSeries,
@@ -136,7 +137,7 @@ from ..contract.models import (
     TariffConfig,
     WeatherForecastData,
 )
-from ..ha_state import power_unit_scale, read_power_kw
+from ..ha_state import power_unit_scale, read_binary_state, read_power_kw
 from ..inbound import tariff as tariff_module
 from ..inbound.battery import BatteryTranslator
 from ..inbound.battery_source import (
@@ -202,6 +203,7 @@ from ..pipeline import price_forecast as price_forecast_module
 from ..pipeline import profitability as profitability_module
 from ..pipeline.battery import CapacityEstimator
 from ..pipeline.dag_engine import DagEngine, run_translators
+from ..pipeline.energy_alert import energy_alert
 from ..pipeline.nodes import (
     BaseLoadProfileNode,
     BatteryRuntimeNode,
@@ -385,6 +387,14 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._export_guard = ExportGuard()
         self._soc_floor_watch = SocFloorWatch()
         self._unsub_export_guard: Callable[[], None] | None = None
+        # Whether the utility grid is present: True / False from the grid-status
+        # entity, None when there is none or it reads unavailable. Owned here
+        # alone; written by ``_update_grid_available`` from the state-change
+        # callback and from every cycle. The user's picker entity (empty = not
+        # set) wins over the driver's own signal.
+        self.grid_available: bool | None = None
+        self._grid_status_picked_entity_id = ""
+        self._unsub_grid_status: Callable[[], None] | None = None
         # Latest SoC from the cycle's BatteryState, recorded at an episode onset.
         self._last_soc: float | None = None
         # Unsubscribe for the wall-clock-aligned cycle tick (set in
@@ -700,6 +710,108 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self.async_update_listeners()
 
     @property
+    def grid_status_entity_ids(self) -> tuple[str, ...]:
+        """Return the entities grid presence is read from: the user's pick alone, else the driver's."""
+        if self._grid_status_picked_entity_id:
+            return (self._grid_status_picked_entity_id,)
+        driver = getattr(self, "_inverter_driver", None)
+        return driver.grid_status_entities() if driver is not None else ()
+
+    def _read_grid_available(self) -> bool | None:
+        """Read grid presence now: the user's binary sensor if set, else the driver.
+
+        A driver that raises is a missing signal, not a grid outage.
+        """
+        if self._grid_status_picked_entity_id:
+            return read_binary_state(self.hass, self._grid_status_picked_entity_id)
+        driver = getattr(self, "_inverter_driver", None)
+        if driver is None:
+            return None
+        try:
+            return driver.grid_available()
+        except Exception:  # noqa: BLE001 - a status read must never break a cycle
+            _LOGGER.debug("grid_available() raised - grid status unknown", exc_info=True)
+            return None
+
+    def _update_grid_available(self) -> bool:
+        """Re-read grid presence into ``grid_available``; return whether it changed.
+
+        Logs each transition: a loss as a warning, anything else as info.
+        """
+        value = self._read_grid_available()
+        if value is self.grid_available:
+            return False
+        log = _LOGGER.warning if value is False else _LOGGER.info
+        log(
+            "grid status changed: %s -> %s (read from %s)",
+            self.grid_available, value, ", ".join(self.grid_status_entity_ids),
+        )
+        self.grid_available = value
+        return True
+
+    def _subscribe_grid_status(self) -> None:
+        """Follow the state changes of every grid-status entity, if there are any.
+
+        Takes the first reading and then reacts to each change of any of them
+        rather than waiting for the next cycle, so a grid loss is seen when the
+        inverter integration reports it. Every source the driver may fall back
+        to is followed, not only the preferred one. With no entity there is
+        nothing to follow and ``grid_available`` stays ``None``. The unsubscribe
+        is stored for teardown in ``async_shutdown``.
+        """
+        entity_ids = self.grid_status_entity_ids
+        if not entity_ids:
+            return
+        self._update_grid_available()
+        self._unsub_grid_status = async_track_state_change_event(
+            self.hass, list(entity_ids), self._on_grid_status_change,
+        )
+
+    @callback
+    def _on_grid_status_change(self, event: Event) -> None:
+        """Re-read grid presence and notify listeners only when it changed.
+
+        Args:
+            event: The HA state-change event (unused; the state is re-read, so a
+                duplicate or out-of-order event cannot leave a stale value).
+        """
+        if self._closing:
+            return
+        if self._update_grid_available():
+            self.async_update_listeners()
+
+    def energy_alert_status(self, now: datetime) -> EnergyAlertStatus:
+        """Return the excess / emergency verdict for the price-level sensor and the debug view.
+
+        The one assembler both read, so the entity and the debug view cannot
+        disagree. Everything but the grid status comes from the last cycle's
+        data; the grid status is the live ``grid_available``.
+
+        Args:
+            now: Evaluation time.
+
+        Returns:
+            The verdict; empty (no alert, no figures) before setup completes.
+        """
+        config = self._sun_sale_config
+        if config is None:
+            return EnergyAlertStatus()
+        data = self.data or {}
+        battery_state: BatteryState | None = data.get("battery_state")
+        return energy_alert(
+            schedule=data.get("schedule"),
+            price_series=data.get("pricing"),
+            battery_status=data.get("battery_status"),
+            learned_capacity_kwh=battery_state.estimated_capacity_kwh if battery_state is not None else None,
+            battery_config=config.battery,
+            base_load_profile=data.get("base_load_profile"),
+            grid_available=self.grid_available,
+            config=config.price_levels,
+            local_tz=config.local_tz,
+            now=now,
+        )
+
+    @property
     def export_guard_status(self) -> dict[str, Any]:
         """Return the battery-export guard's state for sensors and the debug view."""
         return self._export_guard.as_dict()
@@ -768,6 +880,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         if self._unsub_export_guard is not None:
             self._unsub_export_guard()
             self._unsub_export_guard = None
+        if self._unsub_grid_status is not None:
+            self._unsub_grid_status()
+            self._unsub_grid_status = None
         holds_lock = False
         try:
             await asyncio.wait_for(
@@ -847,6 +962,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._solar_energy_today_entity_id = resolved.solar_energy_today
         self._ac_port_power_entity_id = resolved.ac_port_power
         self._backup_power_entity_id = resolved.backup_power
+        self._grid_status_picked_entity_id = resolved.grid_status
         self._signed_grid_power_entity_id = resolved.signed_grid_power
         # Battery telemetry source. A dedicated BMS (JK-BMS) is preferred for
         # SoC / pack power when its SoC entity is mapped, falling back to the
@@ -1182,6 +1298,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # failed setup never leaves a live listener behind.
         self._subscribe_mode_register_changes()
         self._subscribe_export_guard()
+        self._subscribe_grid_status()
         self._start_aligned_tick()
 
     def read_schedule_knobs(self) -> ScheduleKnobs:
@@ -1281,6 +1398,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         if self._closing:
             return self.data
         now = datetime.now(UTC)
+        # Reconciles a missed state-change event; listeners are told by the
+        # cycle's own update, so nothing is notified here.
+        self._update_grid_available()
 
         try:
             primary = await run_translators(

@@ -3,7 +3,9 @@
 sunSale publishes the result to Home Assistant (a *Price level* sensor plus
 *Cheap price* / *Expensive price* binary sensors) so automations and other
 integrations can act on the current price — sunSale itself controls nothing
-with it. Works on any install with prices, with or without an inverter.
+with it. The sensor also publishes ``excess`` and ``emergency`` over the class
+(``pipeline/energy_alert.py``); the class itself, and the binary sensors, never
+change for them.
 
 Each slot's **effective buy price** is ranked within its **local** day. The
 cheapest ``cheap_share`` of the day's slots are cheap, the dearest
@@ -30,9 +32,14 @@ from typing import Any
 from ..contract.const import (
     CONF_PRICE_LEVEL_CHEAP_BELOW,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_ABOVE,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
+    DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS,
+    DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT,
     DEFAULT_PRICE_LEVEL_SHARE_PCT,
+    MAX_PRICE_LEVEL_EMERGENCY_HOURS,
 )
 from ..contract.models import (
     PriceLevel,
@@ -49,18 +56,29 @@ def config_from_entry(data: Mapping[str, Any]) -> PriceLevelConfig:
     """Build the price-level config from merged config-entry data + options.
 
     Args:
-        data: Config dict; shares are stored as percentages, limits may be
-            absent or ``None``.
+        data: Config dict; shares and the excess mark are stored as
+            percentages, limits may be absent or ``None``.
 
     Returns:
-        The config, defaulting to the cheapest / dearest 25 % with no limits
-        (so entries created before the setting existed need no migration).
+        The config, defaulting to the cheapest / dearest 25 % with no limits,
+        the excess mark at 50 % SoC and the emergency limit at 24 h (so entries
+        created before the settings existed need no migration).
     """
-    def _share(key: str) -> float:
+    def _fraction(key: str, default_pct: float) -> float:
         """Return a stored percentage as a 0–1 fraction, clamped."""
         pct = data.get(key)
-        pct = DEFAULT_PRICE_LEVEL_SHARE_PCT if pct is None else float(pct)
+        pct = default_pct if pct is None else float(pct)
         return min(max(pct, 0.0), 100.0) / 100.0
+
+    def _share(key: str) -> float:
+        """Return a stored day share as a 0–1 fraction, clamped."""
+        return _fraction(key, DEFAULT_PRICE_LEVEL_SHARE_PCT)
+
+    def _emergency_hours() -> float:
+        """Return the stored emergency runtime limit in hours, clamped to the walk's horizon."""
+        hours = data.get(CONF_PRICE_LEVEL_EMERGENCY_HOURS)
+        hours = DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS if hours is None else float(hours)
+        return min(max(hours, 0.0), MAX_PRICE_LEVEL_EMERGENCY_HOURS)
 
     def _limit(key: str) -> float | None:
         """Return an optional absolute limit, or None when unset."""
@@ -72,6 +90,8 @@ def config_from_entry(data: Mapping[str, Any]) -> PriceLevelConfig:
         expensive_share=_share(CONF_PRICE_LEVEL_EXPENSIVE_SHARE),
         cheap_below=_limit(CONF_PRICE_LEVEL_CHEAP_BELOW),
         expensive_above=_limit(CONF_PRICE_LEVEL_EXPENSIVE_ABOVE),
+        excess_mark_soc=_fraction(CONF_PRICE_LEVEL_EXCESS_SOC, DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT),
+        emergency_hours=_emergency_hours(),
     )
 
 

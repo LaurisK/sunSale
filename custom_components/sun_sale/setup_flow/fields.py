@@ -110,6 +110,7 @@ SENSOR_ENERGY_MULTI = EntitySelector(
 # A price feed: a sensor, or an event entity (Octopus publishes its day rates on those).
 PRICE_ENTITY = EntitySelector(EntitySelectorConfig(domain=["sensor", "event"]))
 WEATHER = EntitySelector(EntitySelectorConfig(domain="weather"))
+BINARY_SENSOR = EntitySelector(EntitySelectorConfig(domain="binary_sensor"))
 SWITCH = EntitySelector(EntitySelectorConfig(domain="switch"))
 NUMBER = EntitySelector(EntitySelectorConfig(domain="number"))
 SELECT = EntitySelector(EntitySelectorConfig(domain="select"))
@@ -129,6 +130,7 @@ NONE = "none"
 __all__ = [
     "ANY_ENTITY",
     "BATTERY_DEVICE",
+    "BINARY_SENSOR",
     "DEVICE",
     "GO_TO",
     "NONE",

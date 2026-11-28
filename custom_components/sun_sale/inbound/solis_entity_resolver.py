@@ -188,6 +188,11 @@ _SENSOR_SUFFIXES: dict[str, tuple[str, str]] = {
         "solis_modbus_inverter_remote_dispatch_running_status",
         "remote_dispatch_running_status",
     ),
+    # Grid fault status bits (input register 33116); bit 0 is "No grid". Read by
+    # ``InverterController.get_grid_available`` — the driver's grid-presence signal.
+    "grid_fault_status_bits":      (
+        "solis_modbus_inverter_grid_fault_status_bits", "grid_fault_status_bits",
+    ),
     # Export-side numbers (regs 43073/43074 area).
     "backflow_power":              ("solis_modbus_inverter_backflow_power", "backflow_power"),
     "peak_max_usable_grid_power":  ("solis_modbus_inverter_peak_max_usable_grid_power", "peak_max_usable_grid_power"),
@@ -288,6 +293,9 @@ _OPTIONAL_ROLES: frozenset[str] = frozenset({
     # control, so an older solis_modbus without them loses only detail.
     "operating_mode",
     "dispatch_running_status",
+    # Grid presence only feeds the price level's emergency state; without it the
+    # driver answers "unknown" and the state never shows.
+    "grid_fault_status_bits",
 })
 
 

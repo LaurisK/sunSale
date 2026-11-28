@@ -188,6 +188,44 @@ def simulate_slot(
     )
 
 
+SPILLOVER_EPS_KWH = 0.001
+"""Smallest spillover worth reporting: 1 Wh, the resolution of the debug view's 4-decimal kWh.
+
+A slot that fills the battery to the last Wh leaves float noise (~1e-15 kWh) in
+``curtailed_kwh``; below this the plan, the verdict and the deep check all read zero.
+"""
+
+
+def spillover_kwh(
+    outcome: SlotOutcome,
+    *,
+    mode: StorageMode,
+    sell_eur_kwh: float,
+) -> float:
+    """Return the solar kWh of a slot that the plan can neither store nor sell for money.
+
+    Solar cut by the export limit counts at any price (``curtailed_kwh``); solar
+    exported at a non-positive sell price counts too, because it is given away
+    or paid for. Discharge is excluded from the second term: it exports battery
+    energy on purpose and is never planned under the cycle cost.
+
+    Args:
+        outcome: simulate_slot result for the slot.
+        mode: StorageMode the slot ran.
+        sell_eur_kwh: Effective grid sell price of the slot; may be zero or negative.
+
+    Returns:
+        Spillover in kWh: 0 up to ``SPILLOVER_EPS_KWH``, otherwise above it.
+    """
+    given_away_kwh = (
+        outcome.grid_out_kwh
+        if sell_eur_kwh <= 0 and mode != StorageMode.Discharge
+        else 0.0
+    )
+    total_kwh = outcome.curtailed_kwh + given_away_kwh
+    return total_kwh if total_kwh > SPILLOVER_EPS_KWH else 0.0
+
+
 # ---------------------------------------------------------------------------
 # Internal: per-mode flow computations
 # ---------------------------------------------------------------------------

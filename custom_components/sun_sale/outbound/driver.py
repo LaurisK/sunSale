@@ -16,7 +16,8 @@ The interface is split in two:
 
   * :class:`InverterDriver` — the minimal, fully platform-neutral surface: drive
     a mode (``apply_mode``), keep holding it (``hold``), release driver-owned
-    resources (``shutdown``), and read grid power. Nothing Solis-specific.
+    resources (``shutdown``), read grid power and report whether the grid is present.
+    Nothing Solis-specific.
     ``InverterController`` (the Solis register reader/writer) conforms
     structurally.
   * :class:`InverterControlDriver` — adds the mode-composition + decoding the
@@ -189,6 +190,28 @@ class InverterDriver(Protocol):
 
     def get_grid_power(self) -> float:
         """Return grid power in kW (positive = importing); 0.0 when unavailable."""
+        ...
+
+    def grid_available(self) -> bool | None:
+        """Return whether the utility grid is present, from the inverter's own status.
+
+        Returns:
+            ``True`` grid present, ``False`` grid lost, ``None`` when the driver
+            has no grid-status signal or the entity is unavailable / unknown.
+            Never ``False`` for a missing reading: a data-link loss or an
+            inverter asleep at night looks the same as an outage in every
+            frequency or voltage reading, so only a brand's own status flag may
+            say ``False``.
+        """
+        ...
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        """Return every entity id :meth:`grid_available` may read, in preference order.
+
+        The coordinator subscribes to their state changes, so a grid loss is seen
+        when the inverter integration reports it rather than at the next cycle.
+        Empty when the driver has no mapped grid-status entity.
+        """
         ...
 
 

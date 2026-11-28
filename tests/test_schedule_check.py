@@ -463,3 +463,59 @@ def test_precharge_check_inactive_and_no_tier_is_fine() -> None:
         "precharge_kwh": 0.0, "precharge_eur_kwh": 0.0,
     }
     assert check_schedule(_precharge_snap(pre, enabled=False, terminal=terminal)).precharge.ok
+
+
+# ---------------------------------------------------------------------------
+# Spillover bounds
+# ---------------------------------------------------------------------------
+
+
+def _spillover_snap(spillover: float | None, *, solar_kwh: float | None = 2.0) -> Snapshot:
+    """One-slot schedule carrying ``spillover``; the calculation holds ``solar_kwh``."""
+    slot: dict = {
+        "start": "2024-01-15T00:00:00+00:00",
+        "end": "2024-01-15T01:00:00+00:00",
+        "mode": "Self-Use",
+        "power_kw": 0.0,
+        "expected_soc_after": 0.5,
+        "expected_profit_eur": 0.0,
+        "reason": "",
+    }
+    if spillover is not None:
+        slot["spillover_kwh"] = spillover
+    pipeline: dict = {}
+    if solar_kwh is not None:
+        pipeline["calculation"] = {"slots": [{
+            "start": "2024-01-15T00:00:00+00:00", "expected_solar_kwh": solar_kwh,
+        }]}
+    return Snapshot(
+        entry_id="test",
+        debug={
+            "pipeline": pipeline,
+            "outputs": {"schedule": {"slots": [slot], "total_expected_profit_eur": 0.0}},
+        },
+    )
+
+
+def test_spillover_within_the_slot_solar_passes() -> None:
+    assert check_schedule(_spillover_snap(2.0)).overall_ok is True
+
+
+def test_spillover_above_the_slot_solar_fails() -> None:
+    result = check_schedule(_spillover_snap(2.5))
+    assert result.overall_ok is False
+    assert any(m.startswith("spillover") for m in result.mismatches)
+
+
+def test_negative_spillover_fails() -> None:
+    result = check_schedule(_spillover_snap(-0.1))
+    assert result.overall_ok is False
+    assert any(m.startswith("spillover") for m in result.mismatches)
+
+
+def test_spillover_without_a_calculation_slot_is_only_sign_checked() -> None:
+    assert check_schedule(_spillover_snap(5.0, solar_kwh=None)).overall_ok is True
+
+
+def test_snapshot_without_spillover_field_still_passes() -> None:
+    assert check_schedule(_spillover_snap(None)).overall_ok is True

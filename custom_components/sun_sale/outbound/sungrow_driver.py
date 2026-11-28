@@ -53,7 +53,9 @@ from .entity_control import (
     ControlPlan,
     EntityControlDriver,
     EntityWrite,
+    GridStatusSource,
     InverterContext,
+    decode_labelled,
     number_write,
 )
 
@@ -63,6 +65,16 @@ _EMS_FORCED = "Forced mode"
 _CMD_STOP = "Stop (default)"
 _CMD_CHARGE = "Forced charge"
 _CMD_DISCHARGE = "Forced discharge"
+
+# Grid presence: the ``sungrow_inverter_state`` template sensor of the mkaiser
+# package, from running-state register 13000. Only the states that name the grid
+# answer: "Running" is on-grid operation, "Running (off-grid)" (0x1000) and
+# "Off-grid Charge" (0x0041) are off-grid. Whether a real outage lands on those
+# values is unverified, and the register is absent on some SH-RS models.
+_GRID_STATUS = GridStatusSource(
+    "inverter_state",
+    decode_labelled(on_grid=("Running",), off_grid=("Running (off-grid)", "Off-grid Charge")),
+)
 
 
 def _build_plans(
@@ -160,4 +172,5 @@ def make_sungrow_driver(
         mode_label="EMS mode",
         sub_decode_role="forced_cmd_select",
         sub_decode_map=_SUB_DECODE,
+        grid_status=(_GRID_STATUS,),
     )

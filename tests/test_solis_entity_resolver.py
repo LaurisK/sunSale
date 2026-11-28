@@ -208,3 +208,24 @@ def test_storage_control_skips_the_disabled_canonical_sensor(registry_scan):
     result = r.resolve_solis_entities(MagicMock(), "entry")
     assert result["storage_control_readback"] == \
         "sensor.solis_s6_eh3p_storage_control_switching_value"
+
+
+def test_grid_fault_bits_resolved_by_garbled_unique_id(registry_scan):
+    # solis_modbus embeds the whole entity dict in a regular sensor's unique_id.
+    registry_scan.append(_Entry(
+        "solis_modbus_SN123_{'name': 'Grid Fault Status Bits', 'unique': "
+        "'solis_modbus_inverter_grid_fault_status_bits', 'register': [33116]}",
+        "sensor.namai_inv_grid_fault_status_bits",
+    ))
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["grid_fault_status_bits"] == "sensor.namai_inv_grid_fault_status_bits"
+
+
+def test_missing_grid_fault_bits_are_optional(registry_scan, caplog):
+    # An install without the sensor loses only the emergency state, so the
+    # resolver must not warn about it.
+    with caplog.at_level("DEBUG"):
+        result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert "grid_fault_status_bits" not in result
+    warnings = [rec.message for rec in caplog.records if rec.levelname == "WARNING"]
+    assert not any("grid_fault_status_bits" in m for m in warnings)

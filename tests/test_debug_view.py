@@ -1,6 +1,7 @@
 """Tests for the /api/sun_sale/debug view."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import MagicMock
 
@@ -10,6 +11,10 @@ from custom_components.sun_sale.contract.models import (
     BatteryState,
     CalculationResult,
     DischargeGate,
+    EnergyAlert,
+    EnergyAlertStatus,
+    ExcessReason,
+    ExcessTrigger,
     FeedInFloor,
     GenerationSeries,
     Precharge,
@@ -92,8 +97,14 @@ def make_coordinator(
     precharge: Precharge | None = None,
     feed_in_floor: FeedInFloor | None = None,
     feed_in_floor_enabled: bool = False,
+    grid_available: bool | None = None,
+    grid_status_entity_ids: tuple[str, ...] = (),
+    alert_status: EnergyAlertStatus | None = None,
 ) -> MagicMock:
     coord = MagicMock()
+    coord.energy_alert_status.return_value = alert_status or EnergyAlertStatus()
+    coord.grid_available = grid_available
+    coord.grid_status_entity_ids = grid_status_entity_ids
     coord.automation_enabled = automation_enabled
     coord.last_dispatched_action = last_dispatched_action
     coord.last_dispatched_at = last_dispatched_at or BASE
@@ -190,6 +201,16 @@ def test_schedule_slots_serialised():
 
     assert slot["mode"] == "grid_charge"
     assert isinstance(slot["start"], str)
+
+
+def test_schedule_slot_spillover_serialised():
+    coord = make_coordinator(include_schedule=True)
+    coord.data["schedule"].slots[0] = replace(
+        coord.data["schedule"].slots[0], spillover_kwh=1.23456,
+    )
+    slots = _coordinator_to_dict("e", coord)["outputs"]["schedule"]["slots"]
+    assert slots[0]["spillover_kwh"] == 1.2346
+    assert slots[1]["spillover_kwh"] == 0.0
 
 
 def test_schedule_none_when_no_schedule():
@@ -468,3 +489,59 @@ def test_inputs_yesterday_solar_is_empty_before_the_store_has_loaded():
     stored = _coordinator_to_dict("e", coord)["inputs"]["yesterday_solar"]
 
     assert stored == {"date": None, "entries": []}
+
+
+# ---------------------------------------------------------------------------
+# Grid status
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("grid_available", [True, False, None])
+def test_inputs_report_whether_the_grid_is_present(grid_available):
+    result = _coordinator_to_dict("e", make_coordinator(grid_available=grid_available))
+    assert result["inputs"]["grid_available"] is grid_available
+
+
+def test_config_names_the_entities_grid_availability_is_read_from():
+    coord = make_coordinator(grid_status_entity_ids=("sensor.grid_status", "sensor.run_mode"))
+    config = _coordinator_to_dict("e", coord)["config"]
+    assert config["grid_status_entity_ids"] == ["sensor.grid_status", "sensor.run_mode"]
+
+
+def test_config_grid_status_entities_are_empty_when_there_are_none():
+    assert _coordinator_to_dict("e", make_coordinator())["config"]["grid_status_entity_ids"] == []
+
+
+
+# ---------------------------------------------------------------------------
+# Energy alert (the sensor's excess / emergency verdict)
+# ---------------------------------------------------------------------------
+
+def test_energy_alert_block_is_empty_when_no_alert_holds():
+    block = _coordinator_to_dict("e", make_coordinator())["pipeline"]["energy_alert"]
+    assert block["state"] is None
+    assert block["excess"]["active"] is False
+    assert block["emergency"]["runtime_minutes"] is None
+
+
+def test_energy_alert_block_reports_an_excess_trigger():
+    trigger = ExcessTrigger(ExcessReason.SPILLOVER, BASE, 0.83333)
+    status = EnergyAlertStatus(alert=EnergyAlert.EXCESS, excess=trigger, min_soc=0.1, computed_at=BASE)
+    block = _coordinator_to_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
+    assert block["state"] == "excess"
+    assert block["excess"] == {
+        "active": True, "reason": "spillover", "slot_start": BASE.isoformat(), "start_soc": 0.8333,
+    }
+    assert block["min_soc"] == 0.1
+
+
+def test_energy_alert_block_reports_the_emergency_runtime_and_its_cap():
+    status = EnergyAlertStatus(
+        alert=EnergyAlert.EMERGENCY, grid_available=False, min_soc=0.1, remaining_kwh_usable=23.0,
+        runtime_minutes=1380.04, emergency_limit_hours=24.0, horizon_hours=48, computed_at=BASE,
+    )
+    block = _coordinator_to_dict("e", make_coordinator(alert_status=status))["pipeline"]["energy_alert"]
+    assert block["state"] == "emergency"
+    assert block["emergency"] == {
+        "grid_available": False, "limit_hours": 24.0, "horizon_hours": 48,
+        "remaining_kwh_usable": 23.0, "runtime_minutes": 1380.0,
+    }

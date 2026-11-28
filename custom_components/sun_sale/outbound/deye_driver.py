@@ -53,10 +53,12 @@ Known gaps / weak spots
 from __future__ import annotations
 
 from ..contract.models import BatteryConfig, InverterPlatform, StorageMode
+from ..ha_state import decode_on_off
 from .entity_control import (
     ControlPlan,
     EntityControlDriver,
     EntityWrite,
+    GridStatusSource,
     InverterContext,
     number_write,
 )
@@ -64,6 +66,11 @@ from .entity_control import (
 _WM_SELLING_FIRST = "Selling First"
 _WM_ZERO_EXPORT_LOAD = "Zero Export To Load"
 _WM_ZERO_EXPORT_CT = "Zero Export To CT"
+
+# Grid presence: the ``binary_sensor`` "Grid" on register 0x00C2 of the Solarman
+# Deye profile (kellerza/sunsynk: "Grid connected", same register); ``on`` is
+# any non-zero value, i.e. grid present. Outage behaviour is unverified.
+_GRID_STATUS = GridStatusSource("grid_connected", decode_on_off)
 
 
 def _build_plans(
@@ -146,4 +153,5 @@ def make_deye_driver(
         mode_role="work_mode_select",
         decode_map=_DECODE,
         mode_label="Work mode",
+        grid_status=(_GRID_STATUS,),
     )

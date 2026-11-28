@@ -435,6 +435,55 @@ def test_get_rc_adjustment_value_maps_option_labels():
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Grid status — register 33116 "Grid fault status 01", bit 0 = no grid
+# ---------------------------------------------------------------------------
+
+_GRID_FAULT_ENTITY = "sensor.solis_grid_fault_status_bits"
+_SOLIS_WITH_GRID_FAULT = {**SOLIS_ENTITY_IDS, "grid_fault_status_bits": _GRID_FAULT_ENTITY}
+
+
+def _grid_controller(state: str | None) -> InverterController:
+    state_map = {} if state is None else {_GRID_FAULT_ENTITY: _State(state)}
+    controller, _ = make_controller(state_map, entity_ids=_SOLIS_WITH_GRID_FAULT)
+    return controller
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("0", True),
+    ("1", False),
+    ("3", False),          # no grid together with another fault bit
+    # Voltage / frequency bits alone: the grid is still there.
+    ("2", True),           # bit 1 overvoltage
+    ("4", True),           # bit 2 undervoltage
+    ("8", True),           # bit 3 overfrequency
+    ("16", True),          # bit 4 underfrequency
+    ("30", True),          # bits 1-4 together
+    ("1024", True),        # bit 10 FailSafe
+    ("0.0", True),
+    ("1.0", False),
+    ("unavailable", None),
+    ("unknown", None),
+    ("not a number", None),
+])
+def test_grid_available_decodes_only_bit_0_of_the_fault_bits(raw, expected):
+    assert _grid_controller(raw).get_grid_available() is expected
+
+
+def test_grid_available_is_unknown_when_the_sensor_is_missing_from_the_state_machine():
+    assert _grid_controller(None).get_grid_available() is None
+
+
+def test_grid_available_is_unknown_and_has_no_entity_when_the_role_is_unresolved():
+    controller, _ = make_controller()
+    assert controller.get_grid_available() is None
+    assert controller.grid_status_entities() == ()
+
+
+def test_grid_status_entities_name_the_fault_bits_sensor():
+    assert _grid_controller("0").grid_status_entities() == (_GRID_FAULT_ENTITY,)
+
+
 def test_get_storage_control_word_returns_int():
     state_map = {
         SOLIS_ENTITY_IDS["storage_control_readback"]: _State("33"),

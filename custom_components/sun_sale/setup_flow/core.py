@@ -18,6 +18,8 @@ from ..contract.const import (
     CONF_PRICE_BUY,
     CONF_PRICE_EXPORT_ENTITY,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
     CONF_PRICE_SELL,
     CONF_PRICE_SOURCE,
@@ -27,6 +29,8 @@ from ..contract.const import (
     DEFAULT_BATTERY_MAX_SOC,
     DEFAULT_BATTERY_MIN_SOC,
     DEFAULT_INVERTER_MAX_POWER_KW,
+    DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS,
+    DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT,
     DEFAULT_PRICE_LEVEL_SHARE_PCT,
     DEFAULT_PRICE_SOURCE,
     DOMAIN,
@@ -340,7 +344,12 @@ class HubCore:
         if page == PAGE_PRICE_LEVELS:
             cheap = d.get(CONF_PRICE_LEVEL_CHEAP_SHARE, DEFAULT_PRICE_LEVEL_SHARE_PCT)
             expensive = d.get(CONF_PRICE_LEVEL_EXPENSIVE_SHARE, DEFAULT_PRICE_LEVEL_SHARE_PCT)
-            return f"cheapest {cheap:g} % cheap, dearest {expensive:g} % expensive"
+            mark = d.get(CONF_PRICE_LEVEL_EXCESS_SOC, DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT)
+            hours = d.get(CONF_PRICE_LEVEL_EMERGENCY_HOURS, DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS)
+            return (
+                f"cheapest {cheap:g} % cheap, dearest {expensive:g} % expensive, "
+                f"excess from {mark:g} % SoC, emergency under {hours:g} h"
+            )
         if page == PAGE_PLATFORM:
             max_kw = d.get(CONF_INVERTER_MAX_POWER_KW, DEFAULT_INVERTER_MAX_POWER_KW)
             return f"{platform_label(self._platform())}, {max_kw:g} kW"

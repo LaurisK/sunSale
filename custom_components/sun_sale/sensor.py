@@ -27,6 +27,7 @@ from .contract.models import (
     BaseLoadProfile,
     BatteryRuntimeEstimate,
     DerivedPowerHistory,
+    EnergyAlert,
     ForecastErrorSeries,
     GenerationSeries,
     InverterModeHistory,
@@ -545,13 +546,15 @@ class PriceLevelSensor(_BaseSensor):
 
     sunSale acts on nothing with this; it is published so automations and other
     integrations can (heat extra hot water while cheap, eco mode while
-    expensive). Attributes carry the buy price, its rank within the day, the
-    day's thresholds and when the level next changes.
+    expensive). Two states outrank the price class, ``emergency`` over ``excess``
+    (``pipeline/energy_alert.py``). Attributes always describe the price class:
+    the buy price, its rank within the day, the day's thresholds and when the
+    class next changes.
     """
 
     _attr_name = "sunSale Price Level"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = [level.value for level in PriceLevel]
+    _attr_options = [level.value for level in PriceLevel] + [alert.value for alert in EnergyAlert]
     _attr_icon = "mdi:cash-clock"
 
     def __init__(self, coordinator, entry):
@@ -577,7 +580,10 @@ class PriceLevelSensor(_BaseSensor):
 
     @property
     def native_value(self) -> str | None:
-        """Return ``cheap`` / ``normal`` / ``expensive`` for the current slot."""
+        """Return ``emergency`` / ``excess`` when one holds, else the current slot's price class."""
+        alert = self.coordinator.energy_alert_status(datetime.now(UTC)).alert
+        if alert is not None:
+            return alert.value
         status = self._status()
         return status["level"] if status else None
 

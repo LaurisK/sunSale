@@ -76,6 +76,7 @@ HA state machine
 │     pipeline/base_load.py         (P10 baseload profile)
 │     pipeline/forecast_error.py    (forecast-vs-observed MAE/bias/MAPE)
 │     pipeline/price_level.py       (cheap / normal / expensive per slot)
+│     pipeline/energy_alert.py      (excess / emergency over the class; read-time, pure)
 │     pipeline/price_forecast.py    (week-ahead price statistics)
 │     pipeline/online_shape.py      (price-shape learner under the forecast)
 │     pipeline/price_fill.py        (forecast fill for unpriced slots)
@@ -105,7 +106,7 @@ custom_components/sun_sale/
 ├── __init__.py                  HA entry point (setup/unload/remove entry, panels, debug view, services)
 ├── config_flow.py               Config + options flow classes (bind setup_flow.SetupHub to HA)
 ├── sensor.py                    HA sensor entities
-├── binary_sensor.py             Cheap / expensive price-level binary sensors
+├── binary_sensor.py             Cheap / expensive price-level binary sensors (price class only; the level sensor in `sensor.py` adds `excess` / `emergency`)
 ├── switch.py                    Automation + scheduler-policy switches
 ├── select.py                    Mode-override select (operator intent)
 ├── number.py                    Scheduler-policy number knobs
@@ -169,6 +170,7 @@ custom_components/sun_sale/
 │   ├── base_load.py             24h P10 baseload profile + battery runtime estimate
 │   ├── forecast_error.py        Forecast vs observed per-slot deltas (curtailment-censored)
 │   ├── price_level.py           Cheap / normal / expensive class per slot
+│   ├── energy_alert.py          Excess / emergency verdict over the class (pure; read at sensor write)
 │   ├── price_forecast.py        Week-ahead price forecast: daily peak/trough statistics, skill, settlement
 │   ├── online_shape.py          Price-shape learner under the week-ahead forecast
 │   ├── price_fill.py            Forecast fill for unpriced slots, and its settlement
@@ -318,7 +320,7 @@ class NodeContext:
 
 **The driver seam.** Platform-specific control lives behind two protocols in `outbound/driver.py`:
 
-- `InverterDriver` — the minimal platform-neutral surface: `apply_mode`, `hold`, `shutdown`, read grid power.
+- `InverterDriver` — the minimal platform-neutral surface: `apply_mode`, `hold`, `shutdown`, read grid power, report grid presence (`grid_available`, `grid_status_entities`).
 - `InverterControlDriver` — adds what the control module orchestrates against: `spec_for` / `declared_spec` / `control_surface` / `capability` / `decode_observed` / `observe` / `observed_raw_state`. **All per-platform register knowledge lives behind these** — the control module's verify/reconcile loop never names a register. Liveness is a driver concern: the module only calls `hold` each holding cycle, and a driver whose hold is volatile runs its own `Heartbeat` (`outbound/heartbeat.py`).
 
 `outbound/driver_factory.make_inverter_driver` is the single dispatch point: Solis returns `SolisDriver` (which wraps `InverterController` for register reads/writes and owns the `build_specs` / `decode_mode` table in `storage_mode_specs.py`), or `SolisDispatchDriver` (wrapping it, forced modes through the Remote Dispatch block) where the inverter supports it; Huawei / SolaX / Sungrow / GoodWe / Deye return an `EntityControlDriver` (`entity_control.py`) built from a neutral entity/service map (implemented, **untested against hardware**); every notes-only (Fronius / SMA / Kostal) or unknown platform falls back to a telemetry-only `SolisDriver` wrapper whose `apply_mode` no-ops, preserving "read but don't write". (Battery telemetry is deliberately *not* on these interfaces — it lives in `inbound/battery_source.py`; see §3.)

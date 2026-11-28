@@ -155,6 +155,37 @@ def read_float_state(hass: Any, entity_id: str) -> float | None:
         return None
 
 
+def decode_on_off(state: str) -> bool | None:
+    """Return a binary entity's state as a bool: ``on`` is True, ``off`` is False.
+
+    Args:
+        state: A state string (``on`` / ``off`` for a ``binary_sensor``).
+
+    Returns:
+        ``None`` for anything else, ``unavailable`` / ``unknown`` included.
+    """
+    if state == "on":
+        return True
+    if state == "off":
+        return False
+    return None
+
+
+def read_binary_state(hass: Any, entity_id: str) -> bool | None:
+    """Return a binary entity's ``on`` / ``off`` state, or ``None`` when it has none.
+
+    Args:
+        hass: Home Assistant instance.
+        entity_id: Entity ID to read; an empty string yields ``None``.
+
+    Returns:
+        True for ``on``, False for ``off``; ``None`` when the entity is unmapped,
+        missing, unavailable, unknown or in any other state.
+    """
+    state = available_state(hass, entity_id)
+    return decode_on_off(state.state) if state is not None else None
+
+
 def read_power_kw(
     hass: Any,
     entity_id: str,

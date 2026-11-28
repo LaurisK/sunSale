@@ -5,15 +5,22 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 from custom_components.sun_sale.binary_sensor import CheapPriceBinarySensor, ExpensivePriceBinarySensor
-from custom_components.sun_sale.contract.models import PriceLevelConfig, PriceSeries, PriceSlot
+from custom_components.sun_sale.contract.models import (
+    EnergyAlert,
+    EnergyAlertStatus,
+    PriceLevelConfig,
+    PriceSeries,
+    PriceSlot,
+)
 from custom_components.sun_sale.pipeline.price_level import classify_price_levels
 from custom_components.sun_sale.sensor import PriceLevelSensor
 
 
-def _coord(data: dict | None) -> MagicMock:
-    """Return a coordinator mock carrying ``data``."""
+def _coord(data: dict | None, alert: EnergyAlert | None = None) -> MagicMock:
+    """Return a coordinator mock carrying ``data`` and an excess / emergency verdict of ``alert``."""
     coord = MagicMock()
     coord.data = data
+    coord.energy_alert_status.return_value = EnergyAlertStatus(alert=alert)
     return coord
 
 
@@ -63,3 +70,40 @@ def test_entities_are_unknown_without_prices():
     assert PriceLevelSensor(_coord(None), _entry()).native_value is None
     assert CheapPriceBinarySensor(_coord({}), _entry()).is_on is None
     assert ExpensivePriceBinarySensor(_coord(None), _entry()).extra_state_attributes == {}
+
+
+def test_sensor_options_are_the_three_classes_and_the_two_alerts():
+    assert PriceLevelSensor(_coord(None), _entry())._attr_options == [
+        "cheap", "normal", "expensive", "excess", "emergency",
+    ]
+
+
+def test_sensor_shows_excess_over_the_price_class():
+    sensor = PriceLevelSensor(_coord(_levels_cheap_now(), EnergyAlert.EXCESS), _entry())
+    assert sensor.native_value == "excess"
+
+
+def test_sensor_shows_emergency_over_the_price_class():
+    sensor = PriceLevelSensor(_coord(_levels_cheap_now(), EnergyAlert.EMERGENCY), _entry())
+    assert sensor.native_value == "emergency"
+
+
+def test_sensor_shows_emergency_without_prices():
+    assert PriceLevelSensor(_coord(None, EnergyAlert.EMERGENCY), _entry()).native_value == "emergency"
+
+
+def test_sensor_attributes_keep_describing_the_price_class_while_an_alert_shows():
+    sensor = PriceLevelSensor(_coord(_levels_cheap_now(), EnergyAlert.EXCESS), _entry())
+    attrs = sensor.extra_state_attributes
+    assert attrs["buy_price"] == 1.0
+    assert attrs["rank_pct"] == 0
+    assert {"cheap_threshold", "expensive_threshold", "next_change", "next_level"} <= attrs.keys()
+
+
+def test_binary_sensors_keep_the_price_class_while_the_sensor_reads_an_alert():
+    data = _levels_cheap_now()
+    for alert in (EnergyAlert.EXCESS, EnergyAlert.EMERGENCY):
+        coord = _coord(data, alert)
+        assert PriceLevelSensor(coord, _entry()).native_value == alert.value
+        assert CheapPriceBinarySensor(coord, _entry()).is_on is True
+        assert ExpensivePriceBinarySensor(coord, _entry()).is_on is False

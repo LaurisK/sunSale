@@ -51,13 +51,24 @@ from .entity_control import (
     ControlPlan,
     EntityControlDriver,
     EntityWrite,
+    GridStatusSource,
     InverterContext,
+    decode_labelled,
     number_write,
 )
 
 _OP_GENERAL = "General mode"
 _OP_ECO_CHARGE = "Eco charge mode"
 _OP_ECO_DISCHARGE = "Eco discharge mode"
+
+# Grid presence: "Grid Mode" (ET / EH register 35136): "Connected to grid" /
+# "Not connected to grid"; "Fault" says nothing about the grid. ES-series models
+# have no such register, so the role stays unmapped and the answer is None.
+# Outage behaviour of the entity is unverified.
+_GRID_STATUS = GridStatusSource(
+    "grid_mode",
+    decode_labelled(on_grid=("Connected to grid",), off_grid=("Not connected to grid",)),
+)
 
 
 def _build_plans(
@@ -144,4 +155,5 @@ def make_goodwe_driver(
         mode_role="operation_mode_select",
         decode_map=_DECODE,
         mode_label="Operation mode",
+        grid_status=(_GRID_STATUS,),
     )

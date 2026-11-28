@@ -28,6 +28,7 @@ from ..contract.const import (
     CONF_INVERTER_ENTITY_GRID_EXPORT_YESTERDAY,
     CONF_INVERTER_ENTITY_GRID_IMPORT_POWER,
     CONF_INVERTER_ENTITY_GRID_IMPORT_YESTERDAY,
+    CONF_INVERTER_ENTITY_GRID_STATUS,
     CONF_INVERTER_ENTITY_PV_POWER,
     CONF_INVERTER_ENTITY_SOLAR_ENERGY,
     CONF_INVERTER_PLATFORM,
@@ -52,6 +53,8 @@ class ResolvedInverterEntities:
         pv_power: Instantaneous PV-power sensor entity ID.
         solar_energy_today: Daily-resetting solar-energy counter entity ID.
         ac_port_power / backup_power: Derived-observer input entity IDs.
+        grid_status: The user's grid-status ``binary_sensor`` (on = grid
+            present), or "" — then the driver's own signal applies.
     """
 
     platform: InverterPlatform
@@ -65,6 +68,7 @@ class ResolvedInverterEntities:
     solar_energy_today: str
     ac_port_power: str
     backup_power: str
+    grid_status: str
 
 
 def _resolve_role_ids(hass: HomeAssistant, data: dict) -> dict[str, str]:
@@ -169,4 +173,5 @@ def resolve_inverter_entities(
         solar_energy_today=solar_energy_today,
         ac_port_power=ac_port_power,
         backup_power=backup_power,
+        grid_status=data.get(CONF_INVERTER_ENTITY_GRID_STATUS, "") or "",
     )

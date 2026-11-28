@@ -11,6 +11,21 @@ Any behavior-affecting change bumps the `version` in
 ## [Unreleased]
 
 ### Added
+- **The price level sensor can read "excess" and "emergency".** Five states now, in
+  this order of precedence: `emergency`, `excess`, then the cheap / normal / expensive
+  class. Excess means the battery will soon have more energy than it can use:
+  either the battery is at or above a mark (default 50 % SoC) and the plan expects
+  solar it can neither store nor sell for money before its SoC drops below the mark,
+  or a negative buy price is ahead and the plan stays above the minimum SoC until it.
+  Emergency means the inverter reports the grid down and the battery, on its learned
+  capacity and the household's base load hour by hour (solar ignored), lasts less than a
+  limit (default 24 h, at most 48 h, the length of the runtime estimate). Only slots
+  with confirmed prices are looked at; there is no hours setting. The mark and the
+  limit are on the Price level page. The Cheap price and Expensive price binary
+  sensors and the sensor's attributes keep describing the price class. Emergency
+  needs a grid-status signal (see below); with none, it never shows. The debug view
+  carries the verdict as `pipeline.energy_alert` and the price-level deep check
+  recomputes it.
 - **The panel serves its chart library from the integration.** ECharts 5.5.1 is
   bundled with sunSale instead of loaded from the jsdelivr CDN, so the charts draw
   without internet access, and a failed load is retried every 15 s.
@@ -18,6 +33,12 @@ Any behavior-affecting change bumps the `version` in
   controls.** Two entries dispatching to one inverter fight over its registers. The
   check compares the vendor integration entry; a manually mapped set of entities is
   not checked, and an existing entry stays editable.
+- **An optional "grid status" sensor on the inverter's power-sensors page.** Pick a
+  binary sensor that is on while the grid is present and off when it is lost; sunSale
+  follows it and shows it in the debug view as `inputs.grid_available`. Left empty
+  (the default), sunSale uses the inverter's own status where its integration has one
+  (Solis grid-fault bit 0, Huawei, SolaX, GoodWe, Sungrow, Deye) and otherwise never
+  reports an outage. The price level's emergency state reads it.
 - **The manual Solis form has the remote-control grid-adjustment select and
   timeout.** Both can be set by hand when the entities are not auto-detected.
 

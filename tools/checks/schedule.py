@@ -12,6 +12,17 @@ from textual.widgets import Collapsible, DataTable, Sparkline, Static
 
 from .snapshot import Snapshot
 
+# Debug-view figures are rounded to 4 decimals; 1 Wh absorbs the rounding.
+_SPILLOVER_TOL_KWH = 1e-3
+
+
+def _utc(iso: str) -> datetime | None:
+    """Parse an ISO timestamp to UTC, or None when it does not parse."""
+    try:
+        return datetime.fromisoformat(iso).astimezone(UTC)
+    except (ValueError, TypeError):
+        return None
+
 
 @dataclass
 class ScheduleCheckResult:
@@ -129,6 +140,12 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
         result.mismatches.append("export_limit_kw")
         result.overall_ok = False
 
+    calculation = snap.pipeline.get("calculation") or {}
+    solar_by_start = {
+        _utc(c["start"]): c.get("expected_solar_kwh") or 0.0
+        for c in calculation.get("slots") or []
+    }
+
     now = datetime.now(UTC)
     last_dt: datetime | None = None
     computed_profit = 0.0
@@ -157,6 +174,14 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
 
         profit = s.get("expected_profit_eur") or 0.0
         computed_profit += profit
+
+        spillover = s.get("spillover_kwh")
+        if spillover is not None:
+            solar = solar_by_start.get(_utc(start_str))
+            if spillover < 0 or (solar is not None and spillover > solar + _SPILLOVER_TOL_KWH):
+                ok = False
+                result.mismatches.append(f"spillover {start_str}")
+                result.overall_ok = False
 
         raw_soc = s.get("expected_soc_after")
         soc_pct = round(raw_soc * 100.0, 1) if raw_soc is not None else None

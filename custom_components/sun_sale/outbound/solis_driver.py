@@ -427,6 +427,14 @@ class SolisDriver:
         """Return grid power in kW (positive = importing)."""
         return self._inverter.get_grid_power()
 
+    def grid_available(self) -> bool | None:
+        """Return whether the grid is present (``None`` without a Solis grid-fault sensor)."""
+        return self._inverter.get_grid_available()
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        """Return the grid fault bits entity id, or ``()`` when unmapped."""
+        return self._inverter.grid_status_entities()
+
     def diagnostic_snapshot(self) -> dict[str, str | None]:
         """Return the raw readbacks that describe what the inverter is doing.
 

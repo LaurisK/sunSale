@@ -39,6 +39,13 @@ How a driver would map StorageModes (SunSpec model 124)
   * ``Discharge`` — StorCtl_Mod discharge-bit set, OutWRte = 100%.
   * ``StandBy``   — StorCtl_Mod with both rates at 0 (hold).
 
+Grid presence
+-------------
+No grid-status entity exists in the core integration (``error_message`` codes
+107 / 108 are events, and ``frequency_ac`` reads 0 Hz when the value is absent),
+so the platform answers "unknown" (the optional grid-status sensor on the
+inverter sources page can supply one).
+
 Open problems before implementing
 ---------------------------------
   * Rates are **percentages of rated power**, not watts — convert against the

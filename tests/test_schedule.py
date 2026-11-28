@@ -31,7 +31,12 @@ from custom_components.sun_sale.pipeline.schedule import (
     estimate_load_reserve_kwh,
     optimize_schedule,
 )
-from custom_components.sun_sale.pipeline.slot_physics import simulate_slot
+from custom_components.sun_sale.pipeline.slot_physics import (
+    SPILLOVER_EPS_KWH,
+    SlotOutcome,
+    simulate_slot,
+    spillover_kwh,
+)
 from tests.conftest import (
     BASE_DT,
     default_battery_config,
@@ -1149,3 +1154,163 @@ def test_load_reserve_across_a_clock_change_covers_each_real_hour_once(horizon_e
         local_tz=_VILNIUS, eff=1.0, days=days,
     )
     assert reserve == pytest.approx(days * 24 * _RESERVE_LOAD_KW)
+
+
+# ---------------------------------------------------------------------------
+# Spillover: solar the plan can neither store nor sell for money
+# ---------------------------------------------------------------------------
+
+
+def _spillover_of(mode: StorageMode, *, sell_eur_kwh: float, soc_in: float,
+                  solar_kwh: float, export_limit_kw: float | None = None,
+                  baseload_kwh: float = 0.0) -> tuple[float, SlotOutcome]:
+    """Simulate one hour of ``mode`` and return (spillover, outcome)."""
+    bc = default_battery_config()
+    outcome = simulate_slot(
+        soc_in=soc_in, mode=mode, solar_kwh=solar_kwh, baseload_kwh=baseload_kwh,
+        buy_eur_kwh=0.30, sell_eur_kwh=sell_eur_kwh, slot_hours=1.0,
+        battery_cfg=bc, est_capacity_kwh=bc.nominal_capacity_kwh,
+        deg_cost_eur_kwh=0.04, export_limit_kw=export_limit_kw,
+    )
+    return spillover_kwh(outcome, mode=mode, sell_eur_kwh=sell_eur_kwh), outcome
+
+
+def test_spillover_selfuse_at_nonpositive_sell_with_full_battery_equals_export():
+    bc = default_battery_config()
+    spill, outcome = _spillover_of(
+        StorageMode.SelfUse, sell_eur_kwh=-0.05, soc_in=bc.max_soc, solar_kwh=3.0,
+    )
+    assert outcome.grid_out_kwh == pytest.approx(3.0)
+    assert spill == pytest.approx(3.0)
+
+
+def test_spillover_selfuse_at_zero_sell_counts_the_export():
+    bc = default_battery_config()
+    spill, _ = _spillover_of(
+        StorageMode.SelfUse, sell_eur_kwh=0.0, soc_in=bc.max_soc, solar_kwh=2.0,
+    )
+    assert spill == pytest.approx(2.0)
+
+
+def test_spillover_noexport_equals_curtailed_at_any_price():
+    bc = default_battery_config()
+    for sell in (-0.05, 0.20):
+        spill, outcome = _spillover_of(
+            StorageMode.NoExport, sell_eur_kwh=sell, soc_in=bc.max_soc, solar_kwh=3.0,
+        )
+        assert outcome.curtailed_kwh == pytest.approx(3.0)
+        assert spill == pytest.approx(3.0), f"sell {sell}"
+
+
+def test_spillover_selfuse_at_positive_sell_with_free_headroom_is_zero():
+    spill, outcome = _spillover_of(
+        StorageMode.SelfUse, sell_eur_kwh=0.20, soc_in=0.30, solar_kwh=3.0,
+    )
+    assert outcome.batt_charge_kwh == pytest.approx(3.0)
+    assert spill == 0.0
+
+
+def test_spillover_selfuse_at_positive_sell_counts_only_the_part_the_export_limit_cuts():
+    bc = default_battery_config()
+    spill, outcome = _spillover_of(
+        StorageMode.SelfUse, sell_eur_kwh=0.20, soc_in=bc.max_soc, solar_kwh=3.0,
+        export_limit_kw=1.0,
+    )
+    assert outcome.grid_out_kwh == pytest.approx(1.0)
+    assert spill == pytest.approx(2.0)
+
+
+def test_spillover_discharge_counts_curtailed_solar_only_not_the_battery_export():
+    spill, outcome = _spillover_of(
+        StorageMode.Discharge, sell_eur_kwh=-0.05, soc_in=0.80, solar_kwh=3.0,
+        export_limit_kw=1.0,
+    )
+    assert outcome.grid_out_kwh == pytest.approx(1.0)
+    assert outcome.curtailed_kwh == pytest.approx(2.0)
+    assert spill == pytest.approx(2.0)
+
+
+def test_spillover_plan_slot_at_negative_sell_with_full_battery_is_the_solar():
+    bc = default_battery_config()
+    prices = [make_price(h, 0.05) for h in range(4)]      # sell ~ -0.15
+    result = run(
+        prices, solar=[make_solar(2, 2.0)], soc=bc.max_soc,
+        battery_config=bc, tariff_config=_high_sell_fee_config(),
+    )
+    sunny = next(s for s in result.slots if s.start.hour == 2)
+    assert sunny.spillover_kwh == pytest.approx(2.0)
+    assert all(s.spillover_kwh == 0.0 for s in result.slots if s.start.hour != 2)
+
+
+def test_spillover_plan_slot_at_positive_sell_with_free_headroom_is_zero():
+    prices = [make_price(h, 0.30) for h in range(4)]
+    result = run(prices, solar=[make_solar(2, 2.0)], soc=0.30)
+    assert all(s.spillover_kwh == 0.0 for s in result.slots)
+
+
+def test_spillover_plan_slot_at_positive_sell_counts_solar_cut_by_the_export_limit():
+    bc = default_battery_config()
+    state = default_battery_state(bc.max_soc)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    ps = build_price_series(
+        [make_price(h, 0.30) for h in range(4)], default_tariff_config(), now=NOW,
+    )
+    calc = calculate(ps, _make_gen_series([make_solar(2, 3.0)]), NOW)
+    result = optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+        export_limit_kw=1.0, allow_discharge_to_grid=False,
+    )
+    sunny = next(s for s in result.slots if s.start.hour == 2)
+    assert sunny.spillover_kwh == pytest.approx(2.0)
+
+
+def test_spillover_of_a_slot_that_fills_the_battery_exactly_is_zero_not_rounding_noise():
+    # Reviewer's geometry: SoC 0.55 -> 0.65 -> 0.95 under a fat sell fee with no grid trades.
+    # The 0.65 -> 0.95 slot fills the battery to the last Wh; the surplus arithmetic leaves ~9e-16 kWh.
+    bc = default_battery_config()
+    state = default_battery_state(0.55)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    price_shape = [0.05, 0.04, 0.03, 0.10, 0.20, 0.30, 0.12, -0.02, -0.05, 0.01, 0.15, 0.35, 0.40, 0.25, 0.08, 0.06]
+    solar = [make_solar(h, v) for h, v in [(6, 1.0), (7, 3.0), (8, 6.0), (9, 8.0), (10, 6.0), (11, 2.0)]]
+    ps = build_price_series(
+        [make_price(h, p) for h, p in enumerate(price_shape)], _high_sell_fee_config(), now=NOW,
+    )
+    calc = calculate(ps, _make_gen_series(solar), NOW)
+    result = optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+        allow_grid_charging=False, allow_discharge_to_grid=False, allow_feed_in=False,
+    )
+    filling = next(s for s in result.slots if s.start.hour == 7)
+    assert filling.expected_soc_after == pytest.approx(bc.max_soc)
+    assert filling.spillover_kwh == 0.0
+
+
+def test_spillover_below_one_watt_hour_is_reported_as_zero():
+    outcome = SlotOutcome(
+        soc_out=0.95, grid_in_kwh=0.0, grid_out_kwh=0.0, batt_charge_kwh=1.0,
+        curtailed_kwh=SPILLOVER_EPS_KWH / 2, reward_eur=0.0,
+        batt_discharge_kwh=0.0,
+    )
+    assert spillover_kwh(outcome, mode=StorageMode.NoExport, sell_eur_kwh=0.10) == 0.0
+
+
+def test_spillover_above_one_watt_hour_is_reported_as_it_is():
+    outcome = SlotOutcome(
+        soc_out=0.95, grid_in_kwh=0.0, grid_out_kwh=0.0, batt_charge_kwh=1.0,
+        curtailed_kwh=SPILLOVER_EPS_KWH * 2, reward_eur=0.0,
+        batt_discharge_kwh=0.0,
+    )
+    assert spillover_kwh(outcome, mode=StorageMode.NoExport, sell_eur_kwh=0.10) == pytest.approx(
+        SPILLOVER_EPS_KWH * 2,
+    )
+
+
+def test_spillover_is_never_negative_and_never_above_the_slot_solar():
+    prices = [make_price(h, 0.05 if h % 2 else 0.30) for h in range(8)]
+    solar = [make_solar(h, 1.5) for h in range(2, 6)]
+    result = run(
+        prices, solar=solar, soc=0.90, tariff_config=_high_sell_fee_config(),
+    )
+    solar_by_hour = {sf.start.hour: sf.generation_kwh for sf in solar}
+    for slot in result.slots:
+        assert 0.0 <= slot.spillover_kwh <= solar_by_hour.get(slot.start.hour, 0.0) + 1e-9

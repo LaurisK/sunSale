@@ -60,8 +60,10 @@ from .entity_control import (
     ControlPlan,
     EntityControlDriver,
     EntityWrite,
+    GridStatusSource,
     InverterContext,
     ServiceWrite,
+    decode_labelled,
     number_write,
 )
 
@@ -77,6 +79,14 @@ _WM_FULLY_FED = "Fully fed to grid"
 # inverter keeps forcing if sunSale stops dispatching entirely (crash / restart),
 # mirroring the Solis RC timeout's fail-safe.
 _FORCIBLE_DURATION_MIN = 10
+
+# Grid presence: "State 3" register 32003 bit 0, the diagnostic sensor "Off-grid
+# status" (huawei-solar-lib ``STATE_CODES_3``: bit clear "On-grid", set
+# "Off-grid"). Bit 1 of the same register is a user setting and not read.
+# Outage behaviour of the entity itself is unverified.
+_GRID_STATUS = GridStatusSource(
+    "off_grid_status", decode_labelled(on_grid=("On-grid",), off_grid=("Off-grid",)),
+)
 
 
 def _build_plans(
@@ -174,4 +184,5 @@ def make_huawei_driver(
         mode_role="work_mode_select",
         decode_map=_DECODE,
         mode_label="Working mode",
+        grid_status=(_GRID_STATUS,),
     )

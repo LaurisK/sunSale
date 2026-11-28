@@ -55,7 +55,7 @@ _LOGGER = logging.getLogger(__name__)
 # HA entity domain of a role's target entity. ``device`` is special — the role
 # resolves to a *device id* (Huawei's battery, the target of its forcible
 # services), not an entity id.
-RoleKind = str  # one of: "sensor" | "select" | "number" | "switch" | "device"
+RoleKind = str  # one of: "sensor" | "binary_sensor" | "select" | "number" | "switch" | "device"
 
 
 @dataclass(frozen=True)
@@ -65,13 +65,16 @@ class RoleSpec:
     Attributes:
         role: The role key the driver / controller consumes (e.g.
             ``work_mode_select``).
-        kind: HA entity domain of the target (``sensor`` / ``select`` /
-            ``number`` / ``switch``) or ``device`` for a device-id role.
+        kind: HA entity domain of the target (``sensor`` / ``binary_sensor`` /
+            ``select`` / ``number`` / ``switch``) or ``device`` for a device-id role.
         required: Whether absence should warn (required) or stay quiet
             (optional, gracefully skipped downstream).
         uid_patterns: Unique-id suffixes to match (any one), for auto-detect.
         entity_tails: Entity-id tails to match (any one), as a fallback.
         label: Human label for the manual-mapping form / logs.
+        device_class: Registry device class the entity must declare (as
+            ``device_class`` or ``original_device_class``); ``None`` accepts any.
+            For a role whose name alone is ambiguous.
     """
 
     role: str
@@ -80,6 +83,7 @@ class RoleSpec:
     uid_patterns: tuple[str, ...] = ()
     entity_tails: tuple[str, ...] = ()
     label: str = ""
+    device_class: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,9 @@ _HUAWEI = ControlProfile(
                  "Max feed-in power (W)"),
         # Target of the forcible_charge/discharge services — a DEVICE id.
         RoleSpec("battery_device", "device", False, (), (), "Battery device"),
+        # Grid presence (register 32003 bit 0); the driver's ``grid_available``.
+        RoleSpec("off_grid_status", "sensor", False,
+                 ("state_3#0", "off_grid_status"), ("off_grid_status",), "Off-grid status sensor"),
     ),
 )
 
@@ -190,6 +197,12 @@ _SOLAX = ControlProfile(
         RoleSpec("export_limit", "number", False,
                  ("export_control_user_limit",), ("export_control_user_limit",),
                  "Export control user limit (W)"),
+        # Grid presence, preferred first: ``grid_status`` is disabled by default
+        # (and absent on Gen2/3), so ``run_mode`` backs it up.
+        RoleSpec("grid_status", "sensor", False,
+                 ("grid_status",), ("grid_status",), "Grid status sensor"),
+        RoleSpec("run_mode", "sensor", False,
+                 ("run_mode",), ("run_mode",), "Run mode sensor"),
     ),
 )
 
@@ -204,6 +217,11 @@ _GOODWE = ControlProfile(
                  ("eco_mode_power",), ("eco_mode_power", "eco_power"), "Eco mode power (W)"),
         RoleSpec("export_limit", "number", False,
                  ("grid_export_limit",), ("grid_export_limit",), "Grid export limit (W)"),
+        # Grid presence (ET / EH register 35136); the driver's ``grid_available``.
+        # The label sensor only: the library's numeric "Grid Mode code" (unique id
+        # ending ``grid_mode``) reads 0 / 1 / 2, which the driver cannot decode.
+        RoleSpec("grid_mode", "sensor", False,
+                 ("grid_mode_label",), ("grid_mode", "grid_mode_label"), "Grid mode sensor"),
     ),
 )
 
@@ -227,6 +245,10 @@ _SUNGROW = ControlProfile(
                  "Forced charge/discharge power (W)"),
         RoleSpec("export_power", "number", False,
                  ("export_power_limit",), ("export_power_limit",), "Export power limit (W)"),
+        # Grid presence (running-state template sensor); the driver's ``grid_available``.
+        RoleSpec("inverter_state", "sensor", False,
+                 ("sungrow_inverter_state",), ("sungrow_inverter_state", "inverter_state"),
+                 "Inverter state sensor"),
     ),
 )
 
@@ -243,6 +265,13 @@ _DEYE = ControlProfile(
         RoleSpec("max_sell_power", "number", False,
                  ("max_sell_power", "max_solar_sell_power"),
                  ("max_sell_power", "max_solar_sell_power"), "Max sell power (W)"),
+        # Grid presence (register 0x00C2, on = grid present); the driver's
+        # ``grid_available``. The only binary_sensor role of any profile. Declared
+        # with device class power: that keeps an off-grid flag, which also ends in
+        # "grid" and reads the opposite way, from being bound.
+        RoleSpec("grid_connected", "binary_sensor", False,
+                 ("_grid",), ("grid", "grid_connected"), "Grid connected binary sensor",
+                 device_class="power"),
     ),
 )
 
@@ -365,6 +394,10 @@ def resolve_profile_entities(
         domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
         for spec in entity_roles:
             if spec.role in result or domain != spec.kind:
+                continue
+            if spec.device_class is not None and spec.device_class not in (
+                getattr(entry, "device_class", None), getattr(entry, "original_device_class", None),
+            ):
                 continue
             if _entity_matches(uid, entity_id, spec):
                 result[spec.role] = entity_id

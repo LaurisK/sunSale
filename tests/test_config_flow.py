@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from custom_components.sun_sale.config_flow import SunSaleConfigFlow, SunSaleOptionsFlow
 from custom_components.sun_sale.contract.const import (
     CONF_BATTERY_MAX_CHARGE_POWER,
@@ -29,6 +31,8 @@ from custom_components.sun_sale.contract.const import (
     CONF_PRICE_EXPORT_ENTITY,
     CONF_PRICE_LEVEL_CHEAP_BELOW,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_ABOVE,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
     CONF_PRICE_SELL,
@@ -800,6 +804,40 @@ async def test_price_levels_report_each_problem_on_its_field():
     assert result["errors"] == {CONF_PRICE_LEVEL_EXPENSIVE_SHARE: "level_shares_overlap"}
 
 
+async def test_price_levels_store_the_excess_mark_and_emergency_hours():
+    flow = SunSaleConfigFlow()
+    result = await flow.async_step_price_levels({
+        CONF_PRICE_LEVEL_CHEAP_SHARE: 25.0, CONF_PRICE_LEVEL_EXPENSIVE_SHARE: 25.0,
+        CONF_PRICE_LEVEL_EXCESS_SOC: 65.0, CONF_PRICE_LEVEL_EMERGENCY_HOURS: 12.0,
+    })
+    assert result["step_id"] == "prices"
+    assert flow._data[CONF_PRICE_LEVEL_EXCESS_SOC] == 65.0
+    assert flow._data[CONF_PRICE_LEVEL_EMERGENCY_HOURS] == 12.0
+    assert "excess from 65 % SoC, emergency under 12 h" in _status(result)
+
+
+async def test_price_levels_without_the_new_fields_store_the_defaults():
+    flow = SunSaleConfigFlow()
+    await flow.async_step_price_levels({CONF_PRICE_LEVEL_CHEAP_SHARE: 25.0, CONF_PRICE_LEVEL_EXPENSIVE_SHARE: 25.0})
+    assert flow._data[CONF_PRICE_LEVEL_EXCESS_SOC] == 50.0
+    assert flow._data[CONF_PRICE_LEVEL_EMERGENCY_HOURS] == 24.0
+
+
+@pytest.mark.parametrize(("key", "bad", "error"), [
+    (CONF_PRICE_LEVEL_EXCESS_SOC, -1.0, "invalid_excess_soc"),
+    (CONF_PRICE_LEVEL_EXCESS_SOC, 100.5, "invalid_excess_soc"),
+    (CONF_PRICE_LEVEL_EMERGENCY_HOURS, 0.5, "invalid_emergency_hours"),
+    (CONF_PRICE_LEVEL_EMERGENCY_HOURS, 49.0, "invalid_emergency_hours"),
+])
+async def test_price_levels_refuse_an_excess_mark_or_emergency_limit_out_of_range(key, bad, error):
+    flow = SunSaleConfigFlow()
+    result = await flow.async_step_price_levels({
+        CONF_PRICE_LEVEL_CHEAP_SHARE: 25.0, CONF_PRICE_LEVEL_EXPENSIVE_SHARE: 25.0, key: bad,
+    })
+    assert result["errors"] == {key: error}
+    assert key not in flow._data
+
+
 # ---------------------------------------------------------------------------
 # Inverter section — platform, battery, entity mapping, counters
 # ---------------------------------------------------------------------------
@@ -934,7 +972,7 @@ async def test_both_sources_pages_are_optional_and_return_to_the_inverter_menu()
     assert "○ **Energy counters** — optional: none set" in _status(result)
     result = await flow.async_step_sources({"inverter_entity_pv_power": "sensor.pv"})
     assert result["step_id"] == "inverter"
-    assert "✓ **Inverter power sensors** — 1 of 5 set" in _status(result)
+    assert "✓ **Inverter power sensors** — 1 of 6 set" in _status(result)
     result = await flow.async_step_sources_energy({"inverter_entity_generation_yesterday": "sensor.pv_yesterday"})
     assert "✓ **Energy counters** — 1 of 8 set" in _status(result)
     assert flow._data["inverter_entity_generation_yesterday"] == "sensor.pv_yesterday"
@@ -1030,6 +1068,47 @@ async def test_a_source_can_be_taken_away_again():
     await flow.async_step_sources_energy({"inverter_entity_solar_energy": "sensor.pv_today"})
     await flow.async_step_sources_energy({})
     assert flow._data["inverter_entity_solar_energy"] == ""
+
+
+async def test_the_grid_status_sensor_is_stored_from_the_inverter_power_sensors_page():
+    from custom_components.sun_sale.setup_flow.inverter import SOURCE_POWER_KEYS
+
+    assert "inverter_entity_grid_status" in SOURCE_POWER_KEYS
+    flow = _flow_with_hass()
+    result = await flow.async_step_sources({"inverter_entity_grid_status": "binary_sensor.mains_present"})
+    assert result["step_id"] == "inverter"
+    assert flow._data["inverter_entity_grid_status"] == "binary_sensor.mains_present"
+
+
+async def test_the_grid_status_sensor_is_empty_unless_the_user_picks_one():
+    # Never guessed from what was detected on the inverter: empty means "use the
+    # driver's own signal, or never trip".
+    flow = _with_sources(_flow_with_hass(), {
+        "inverter_entity_pv_power": [("sensor.total_pv_power", True)],
+    })
+    await flow.async_step_sources({"inverter_entity_pv_power": "sensor.total_pv_power"})
+    assert flow._data["inverter_entity_grid_status"] == ""
+
+
+async def test_the_grid_status_sensor_can_be_taken_away_again():
+    flow = _flow_with_hass()
+    await flow.async_step_sources({"inverter_entity_grid_status": "binary_sensor.mains_present"})
+    await flow.async_step_sources({})
+    assert flow._data["inverter_entity_grid_status"] == ""
+
+
+async def test_the_grid_status_sensor_counts_on_the_pages_status_line():
+    flow = _flow_with_hass()
+    result = await flow.async_step_sources({"inverter_entity_grid_status": "binary_sensor.mains_present"})
+    assert "✓ **Inverter power sensors** — 1 of 6 set" in _status(result)
+
+
+async def test_the_grid_status_sensor_does_not_change_what_detection_found():
+    flow = _with_sources(_flow_with_hass(), {
+        "inverter_entity_ac_port_power": [("sensor.ac_grid_port_power", True)],
+    })
+    form = await flow.async_step_sources(None)
+    assert form["description_placeholders"]["detected"].startswith("Found candidates for 1 of 5 sources")
 
 
 async def test_a_sources_page_never_writes_the_other_page_s_keys():
@@ -1704,6 +1783,14 @@ def test_every_solis_entity_key_the_driver_reads_has_a_label_on_the_manual_form(
     for flow_kind in ("config", "options"):
         labels = _STRINGS[flow_kind]["step"]["inverter_solis"]["data"]
         assert [k for k in keys if k not in labels] == [], f"{flow_kind}.inverter_solis misses labels"
+
+
+def test_the_grid_status_sensor_is_labelled_and_described_on_both_pages_that_ask_for_it():
+    for flow_kind in ("config", "options"):
+        for step in ("sources", "sources_manual"):
+            page = _STRINGS[flow_kind]["step"][step]
+            assert "inverter_entity_grid_status" in page["data"], f"{flow_kind}.{step} has no label"
+            assert "inverter_entity_grid_status" in page["data_description"], f"{flow_kind}.{step} has no description"
 
 
 def test_the_inverter_already_in_use_error_names_the_platform():

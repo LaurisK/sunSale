@@ -737,3 +737,13 @@ async def test_an_unresolvable_entry_still_calls_unaddressed(registry) -> None:
     await drv.apply_mode(StorageMode.Discharge, drv.spec_for(StorageMode.Discharge))
     _, payload = _dispatch_calls(hass)[0]
     assert "host" not in payload
+
+
+def test_grid_status_is_delegated_to_the_register_driver():
+    inv = _inverter()
+    inv.get_grid_available = MagicMock(return_value=False)
+    inv.grid_status_entities = MagicMock(return_value=("sensor.solis_grid_fault_status_bits",))
+    base = SolisDriver(inv, default_battery_config(), 10_000, 10_000)
+    drv = SolisDispatchDriver(base, _hass(), dict(_ROLES), soc_min_pct=10)
+    assert drv.grid_available() is False
+    assert drv.grid_status_entities() == ("sensor.solis_grid_fault_status_bits",)

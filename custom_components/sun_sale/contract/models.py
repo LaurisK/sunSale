@@ -255,6 +255,9 @@ class ScheduleSlot:
     ``mode`` is the Solis StorageMode the inverter should enter for this slot.
     The DP scheduler in ``pipeline/schedule.py`` picks it directly from per-slot
     physics (``pipeline/slot_physics.simulate_slot``).
+
+    ``spillover_kwh`` is a planned energy like ``expected_soc_after``, defined by
+    ``slot_physics.spillover_kwh``; it is reported only and no dispatch code reads it.
     """
     start: datetime
     end: datetime
@@ -263,6 +266,7 @@ class ScheduleSlot:
     expected_soc_after: float    # Predicted battery SoC at end of slot
     expected_profit_eur: float   # Profit (negative = cost) from this action
     reason: str                  # Human-readable explanation
+    spillover_kwh: float = 0.0   # Solar kWh the plan cannot store or sell for money (>=0)
 
 
 @dataclass(frozen=True)
@@ -607,6 +611,52 @@ class PriceLevel(Enum):
     EXPENSIVE = "expensive"
 
 
+class EnergyAlert(Enum):
+    """A state that outranks the price class on ``sensor.sunsale_price_level``.
+
+    Order is precedence: ``EMERGENCY`` over ``EXCESS`` (see ``pipeline/energy_alert.py``).
+    """
+    EXCESS = "excess"
+    EMERGENCY = "emergency"
+
+
+class ExcessReason(Enum):
+    """Which rule put the sensor in ``EnergyAlert.EXCESS``."""
+    SPILLOVER = "spillover"        # battery at or above the mark, solar the plan cannot store or sell
+    NEGATIVE_BUY = "negative_buy"  # a negative buy price in view and the plan never reaches min SoC before it
+
+
+@dataclass(frozen=True)
+class ExcessTrigger:
+    """The plan slot that triggered ``EnergyAlert.EXCESS``.
+
+    ``start_soc`` is the planned SoC (0-1) at the start of ``slot_start``'s slot.
+    """
+    reason: ExcessReason
+    slot_start: datetime
+    start_soc: float
+
+
+@dataclass(frozen=True)
+class EnergyAlertStatus:
+    """The verdict of ``pipeline.energy_alert.energy_alert`` and the figures it rested on.
+
+    Every field is ``None`` when its inputs were missing. ``alert`` is what the
+    sensor publishes instead of the price class (``None`` = publish the class).
+    ``runtime_minutes`` is the household-only runtime to the minimum SoC on the
+    learned capacity, ``None`` when it outlasts ``horizon_hours``.
+    """
+    alert: EnergyAlert | None = None
+    excess: ExcessTrigger | None = None
+    grid_available: bool | None = None
+    min_soc: float | None = None
+    remaining_kwh_usable: float | None = None
+    runtime_minutes: float | None = None
+    emergency_limit_hours: float | None = None
+    horizon_hours: int | None = None
+    computed_at: datetime | None = None
+
+
 @dataclass(frozen=True)
 class PriceLevelConfig:
     """How slots are classed cheap / expensive (see ``pipeline/price_level.py``).
@@ -616,11 +666,17 @@ class PriceLevelConfig:
     optional absolute limits override the rank: a buy price at or below
     ``cheap_below`` is always cheap, at or above ``expensive_above`` always
     expensive.
+
+    ``excess_mark_soc`` (fraction 0-1) and ``emergency_hours`` are the settings of
+    the excess and emergency states (``pipeline/energy_alert.py``); they do not
+    touch the price class.
     """
     cheap_share: float = 0.25
     expensive_share: float = 0.25
     cheap_below: float | None = None
     expensive_above: float | None = None
+    excess_mark_soc: float = 0.5
+    emergency_hours: float = 24.0
 
 
 @dataclass(frozen=True)
@@ -1334,8 +1390,8 @@ class BaseLoadProfile:
 class BatteryRuntimeEstimate:
     """How long the battery can sustain household baseload before hitting min_soc.
 
-    Forward-simulates net drain (baseload − forecast solar) from `now` over
-    `horizon_hours`. Intentionally does NOT account for the schedule node's
+    Forward-simulates the baseload drain from `now` over `horizon_hours`, ignoring
+    forecast solar. Intentionally does NOT account for the schedule node's
     scheduled discharge/charge — the output is a "baseload-only reserve".
     `runtime_minutes` and `until` are None when the battery never drains
     within the horizon (e.g. forecast solar covers baseload).

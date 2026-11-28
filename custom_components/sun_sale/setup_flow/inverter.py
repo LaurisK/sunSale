@@ -32,6 +32,7 @@ from ..contract.const import (
     CONF_INVERTER_ENTITY_GRID_IMPORT_POWER,
     CONF_INVERTER_ENTITY_GRID_IMPORT_YESTERDAY,
     CONF_INVERTER_ENTITY_GRID_POWER,
+    CONF_INVERTER_ENTITY_GRID_STATUS,
     CONF_INVERTER_ENTITY_PV_POWER,
     CONF_INVERTER_ENTITY_SOLAR_ENERGY,
     CONF_INVERTER_EXPORT_LIMIT_KW,
@@ -80,6 +81,7 @@ from ..inbound.platform_profiles import ControlProfile, config_entry_key, manual
 from .fields import (
     ANY_ENTITY,
     BATTERY_DEVICE,
+    BINARY_SENSOR,
     DEVICE,
     NONE,
     NUMBER,
@@ -136,6 +138,7 @@ INVERTER_PLATFORMS = [
 # generated manual-mapping form for the entity-driven platforms.
 _PROFILE_KIND_SELECTORS = {
     "sensor": SENSOR,
+    "binary_sensor": BINARY_SENSOR,
     "select": SELECT,
     "number": NUMBER,
     "switch": SWITCH,
@@ -151,8 +154,8 @@ INVERTER_ENTITY_KEYS = (
 )
 
 # The optional inverter sources, split over the pages that collect them:
-# instantaneous readings on "Inverter power sensors", running totals on "Energy
-# counters". Both are optional throughout — every one of these only sharpens a
+# instantaneous readings (and the grid-presence flag) on "Inverter power
+# sensors", running totals on "Energy counters". Both are optional throughout — every one of these only sharpens a
 # chart or a correction, and the pipeline degrades to its own estimate without.
 SOURCE_POWER_KEYS = (
     CONF_INVERTER_ENTITY_PV_POWER,
@@ -160,6 +163,7 @@ SOURCE_POWER_KEYS = (
     CONF_INVERTER_ENTITY_BACKUP_POWER,
     CONF_INVERTER_ENTITY_GRID_IMPORT_POWER,
     CONF_INVERTER_ENTITY_GRID_EXPORT_POWER,
+    CONF_INVERTER_ENTITY_GRID_STATUS,
 )
 # The dedicated battery BMS has its own page: it is separate hardware, picked as
 # a device (see ``inbound/inverter_sources.py``). SoC is what puts the BMS in
@@ -188,6 +192,10 @@ _SOURCE_FALLBACKS = {
     CONF_INVERTER_ENTITY_BACKUP_POWER: SENSOR_POWER,
     CONF_INVERTER_ENTITY_GRID_IMPORT_POWER: SENSOR_POWER,
     CONF_INVERTER_ENTITY_GRID_EXPORT_POWER: SENSOR_POWER,
+    # Never detected (no ``SourceSpec``): grid presence is a ``binary_sensor``,
+    # which the inverter's own device rarely carries, so it is always a plain
+    # picker. Empty is the right value for most installs — see the const.
+    CONF_INVERTER_ENTITY_GRID_STATUS: BINARY_SENSOR,
     CONF_BMS_BATTERY_SOC: SENSOR,
     CONF_BMS_BATTERY_POWER: SENSOR_POWER,
     CONF_INVERTER_ENTITY_SOLAR_ENERGY: SENSOR_ENERGY,

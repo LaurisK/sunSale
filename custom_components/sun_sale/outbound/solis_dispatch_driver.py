@@ -291,6 +291,14 @@ class SolisDispatchDriver:
         """Return grid power in kW, positive = importing (delegated)."""
         return self._base.get_grid_power()
 
+    def grid_available(self) -> bool | None:
+        """Return whether the grid is present (delegated)."""
+        return self._base.grid_available()
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        """Return the grid-status entity ids (delegated)."""
+        return self._base.grid_status_entities()
+
     # --- Write side ------------------------------------------------------ #
 
     async def apply_mode(

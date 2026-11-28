@@ -11,11 +11,15 @@ from ..contract.const import (
     CONF_PRICE_EXPORT_ENTITY,
     CONF_PRICE_LEVEL_CHEAP_BELOW,
     CONF_PRICE_LEVEL_CHEAP_SHARE,
+    CONF_PRICE_LEVEL_EMERGENCY_HOURS,
+    CONF_PRICE_LEVEL_EXCESS_SOC,
     CONF_PRICE_LEVEL_EXPENSIVE_ABOVE,
     CONF_PRICE_LEVEL_EXPENSIVE_SHARE,
     CONF_PRICE_SOURCE,
     CONF_WEATHER_ENTITY,
     DEFAULT_CURRENCY,
+    DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS,
+    DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT,
     DEFAULT_PRICE_LEVEL_SHARE_PCT,
     DEFAULT_PRICE_SOURCE,
     FORMULA_SCHEDULES,
@@ -234,7 +238,7 @@ class PriceSteps(HubCore):
         )
 
     async def async_step_price_levels(self, user_input: dict | None = None) -> FlowResult:
-        """Collect what counts as a cheap / expensive price."""
+        """Collect what counts as a cheap / expensive price, and the excess and emergency settings."""
         if (moved := await self._async_follow(user_input)) is not None:
             return moved
         errors: dict[str, str] = {}
@@ -244,6 +248,12 @@ class PriceSteps(HubCore):
             if not errors:
                 for key in (CONF_PRICE_LEVEL_CHEAP_SHARE, CONF_PRICE_LEVEL_EXPENSIVE_SHARE):
                     self._data[key] = user_input.get(key, DEFAULT_PRICE_LEVEL_SHARE_PCT)
+                self._data[CONF_PRICE_LEVEL_EXCESS_SOC] = user_input.get(
+                    CONF_PRICE_LEVEL_EXCESS_SOC, DEFAULT_PRICE_LEVEL_EXCESS_SOC_PCT,
+                )
+                self._data[CONF_PRICE_LEVEL_EMERGENCY_HOURS] = user_input.get(
+                    CONF_PRICE_LEVEL_EMERGENCY_HOURS, DEFAULT_PRICE_LEVEL_EMERGENCY_HOURS,
+                )
                 # Absent means cleared: store None so an old limit can't linger.
                 for key in (CONF_PRICE_LEVEL_CHEAP_BELOW, CONF_PRICE_LEVEL_EXPENSIVE_ABOVE):
                     self._data[key] = user_input.get(key)

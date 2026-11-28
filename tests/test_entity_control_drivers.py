@@ -85,6 +85,12 @@ _ROLES = {
     "eco_power": "number.x_eco_power",
     "max_sell_power": "number.x_max_sell",
     "battery_device": "device-123",
+    "off_grid_status": "sensor.x_off_grid_status",
+    "grid_status": "sensor.x_grid_status",
+    "run_mode": "sensor.x_run_mode",
+    "grid_mode": "sensor.x_grid_mode",
+    "inverter_state": "sensor.x_inverter_state",
+    "grid_connected": "binary_sensor.x_grid",
 }
 
 _FACTORIES = {
@@ -312,3 +318,102 @@ def test_control_surface_observed_only_without_command() -> None:
     assert len(rows) == 1
     assert rows[0].desired is None
     assert rows[0].match is None
+
+
+# --- Grid status ------------------------------------------------------------ #
+#
+# (driver, {role: state}, expected grid_available). States are the labels each
+# brand's integration documents; an entity that is absent from the state machine
+# is the same as one reading ``unavailable``.
+
+_GRID_CASES = [
+    ("huawei", {"off_grid_status": "On-grid"}, True),
+    ("huawei", {"off_grid_status": "Off-grid"}, False),
+    ("huawei", {"off_grid_status": "unavailable"}, None),
+    ("huawei", {"off_grid_status": "unknown"}, None),
+    ("huawei", {"off_grid_status": "something else"}, None),
+    ("huawei", {}, None),
+    ("solax", {"grid_status": "OnGrid"}, True),
+    ("solax", {"grid_status": "OffGrid"}, False),
+    ("solax", {"grid_status": "unavailable"}, None),
+    # Grid Status is off by default and Gen2/3 have none: run_mode answers instead.
+    ("solax", {"run_mode": "Normal Mode"}, True),
+    ("solax", {"run_mode": "EPS Mode"}, False),
+    ("solax", {"run_mode": "Off-Grid"}, False),
+    ("solax", {"run_mode": "Off-Grid Waiting"}, False),
+    ("solax", {"run_mode": "EPS Check Mode"}, False),
+    # A run mode that does not name the grid says nothing about it.
+    ("solax", {"run_mode": "Standby"}, None),
+    ("solax", {"run_mode": "Fault"}, None),
+    ("solax", {"run_mode": "unavailable"}, None),
+    # Grid Status unreadable while on battery: run_mode still tells.
+    ("solax", {"grid_status": "unavailable", "run_mode": "EPS Mode"}, False),
+    # ... and so does a Grid Status state that names neither on- nor off-grid.
+    ("solax", {"grid_status": "Fault", "run_mode": "EPS Mode"}, False),
+    # Grid Status wins where it has a verdict.
+    ("solax", {"grid_status": "OnGrid", "run_mode": "EPS Mode"}, True),
+    ("goodwe", {"grid_mode": "Connected to grid"}, True),
+    ("goodwe", {"grid_mode": "Not connected to grid"}, False),
+    ("goodwe", {"grid_mode": "Fault"}, None),
+    ("goodwe", {"grid_mode": "unavailable"}, None),
+    ("sungrow", {"inverter_state": "Running"}, True),
+    ("sungrow", {"inverter_state": "Running (off-grid)"}, False),
+    ("sungrow", {"inverter_state": "Off-grid Charge"}, False),
+    ("sungrow", {"inverter_state": "Standby"}, None),
+    ("sungrow", {"inverter_state": "Fault"}, None),
+    ("sungrow", {"inverter_state": "unavailable"}, None),
+    ("deye", {"grid_connected": "on"}, True),
+    ("deye", {"grid_connected": "off"}, False),
+    ("deye", {"grid_connected": "unavailable"}, None),
+    ("deye", {"grid_connected": "unknown"}, None),
+]
+
+
+@pytest.mark.parametrize(("name", "states", "expected"), _GRID_CASES)
+def test_grid_available_reads_each_brands_status_labels(name, states, expected) -> None:
+    drv, hass = _driver(name)
+    for role, value in states.items():
+        hass.set_state(_ROLES[role], value)
+    assert drv.grid_available() is expected
+
+
+@pytest.mark.parametrize("name", list(_FACTORIES))
+def test_grid_available_is_unknown_when_the_role_is_unresolved(name: str) -> None:
+    hass = _Hass()
+    drv = _FACTORIES[name](_fake_context(hass, {}), default_battery_config(), 6000, 10000)
+    assert drv.grid_available() is None
+    assert drv.grid_status_entities() == ()
+
+
+@pytest.mark.parametrize(("name", "role"), [
+    ("huawei", "off_grid_status"), ("goodwe", "grid_mode"),
+    ("sungrow", "inverter_state"), ("deye", "grid_connected"),
+])
+def test_grid_status_entities_name_the_mapped_entity(name: str, role: str) -> None:
+    drv, _ = _driver(name)
+    assert drv.grid_status_entities() == (_ROLES[role],)
+
+
+def test_solax_grid_status_entities_fall_back_to_run_mode_when_grid_status_is_unmapped() -> None:
+    hass = _Hass()
+    ids = {"run_mode": _ROLES["run_mode"]}
+    drv = make_solax_driver(_fake_context(hass, ids), default_battery_config(), 6000, 10000)
+    assert drv.grid_status_entities() == (_ROLES["run_mode"],)
+
+
+def test_solax_grid_status_entities_name_every_mapped_source_in_preference_order() -> None:
+    # grid_status can go unknown in EPS while run_mode keeps answering, so both are followed.
+    hass = _Hass()
+    ids = {"grid_status": _ROLES["grid_status"], "run_mode": _ROLES["run_mode"]}
+    drv = make_solax_driver(_fake_context(hass, ids), default_battery_config(), 6000, 10000)
+    assert drv.grid_status_entities() == (_ROLES["grid_status"], _ROLES["run_mode"])
+
+
+@pytest.mark.parametrize("name", list(_FACTORIES))
+def test_a_driver_with_a_grid_status_reads_no_frequency_or_voltage(name: str) -> None:
+    # A frequency of 0 or an unavailable sensor must never turn into "grid down":
+    # the only thing that can say False is the brand's own status entity.
+    drv, hass = _driver(name)
+    hass.set_state("sensor.x_grid_frequency", "0")
+    hass.set_state("sensor.x_grid_voltage", "0")
+    assert drv.grid_available() is None

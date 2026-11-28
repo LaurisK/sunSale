@@ -13,7 +13,25 @@ from custom_components.sun_sale.contract.const import (
     SCHEDULE_SLOT_MINUTES,
     UPDATE_INTERVAL_MINUTES,
 )
-from custom_components.sun_sale.contract.models import BatteryReading, InverterPlatform
+from custom_components.sun_sale.contract.models import (
+    BaseLoadProfile,
+    BaseLoadSlot,
+    BatteryConfig,
+    BatteryReading,
+    BatteryState,
+    BatteryStatus,
+    EnergyAlert,
+    EnergyAlertStatus,
+    InverterPlatform,
+    PriceLevelConfig,
+    PriceSeries,
+    PriceSlot,
+    Schedule,
+    ScheduleSlot,
+    StorageMode,
+    SunSaleConfig,
+    TariffConfig,
+)
 from custom_components.sun_sale.inbound.pricing import NordpoolTranslator
 from custom_components.sun_sale.inbound.telemetry import GenericCodec, SolisCodec
 from custom_components.sun_sale.orchestration import coordinator as coordinator_module
@@ -731,3 +749,371 @@ async def test_setup_arms_the_tick_once_every_store_has_loaded(monkeypatch):
 
     await coord.async_shutdown()
     unsubscribe.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Grid status — follows the driver's entity, or the user's binary sensor
+# ---------------------------------------------------------------------------
+
+class _GridDriver:
+    """A driver double that answers the grid-status pair from a script."""
+
+    def __init__(self, entity_id: str | tuple[str, ...] | None, value: bool | None) -> None:
+        if entity_id is None:
+            entity_id = ()
+        self.entity_ids = (entity_id,) if isinstance(entity_id, str) else entity_id
+        self.value = value
+
+    def grid_status_entities(self) -> tuple[str, ...]:
+        return self.entity_ids
+
+    def grid_available(self) -> bool | None:
+        return self.value
+
+
+class _Tracker:
+    """Records state-change subscriptions made through the coordinator module."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.entity_ids: list[list[str]] = []
+        self.callbacks: list = []
+        self.unsubscribed = 0
+        monkeypatch.setattr(coordinator_module, "async_track_state_change_event", self._track)
+
+    def _track(self, _hass, entity_ids, callback):
+        self.entity_ids.append(list(entity_ids))
+        self.callbacks.append(callback)
+
+        def unsubscribe() -> None:
+            self.unsubscribed += 1
+
+        return unsubscribe
+
+
+def _grid_coordinator(monkeypatch, driver: _GridDriver, picked: str = ""):
+    coord, hass = _make_coordinator()
+    coord._inverter_driver = driver
+    coord._grid_status_picked_entity_id = picked
+    coord.async_update_listeners = MagicMock()
+    return coord, hass, _Tracker(monkeypatch)
+
+
+def test_grid_status_change_updates_grid_available_and_notifies_once(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+    assert coord.grid_available is True
+    coord.async_update_listeners.assert_not_called()
+
+    driver.value = False
+    track.callbacks[0](MagicMock())
+
+    assert coord.grid_available is False
+    coord.async_update_listeners.assert_called_once()
+
+
+def test_grid_status_event_with_an_unchanged_value_does_not_notify(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+
+    track.callbacks[0](MagicMock())
+    track.callbacks[0](MagicMock())
+
+    assert coord.grid_available is True
+    coord.async_update_listeners.assert_not_called()
+
+
+def test_grid_status_going_unreadable_reads_unknown_not_down(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+
+    driver.value = None
+    track.callbacks[0](MagicMock())
+
+    assert coord.grid_available is None
+    coord.async_update_listeners.assert_called_once()
+
+
+def test_grid_status_subscribes_to_the_drivers_entity(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", None)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+    assert track.entity_ids == [["sensor.solis_grid_fault_status_bits"]]
+
+
+def test_grid_status_subscribes_to_every_source_the_driver_names(monkeypatch):
+    # SolaX: a change of the run_mode fallback must be seen as soon as one of grid_status.
+    driver = _GridDriver(("sensor.solax_grid_status", "sensor.solax_run_mode"), True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+    assert track.entity_ids == [["sensor.solax_grid_status", "sensor.solax_run_mode"]]
+
+    driver.value = False
+    track.callbacks[0](MagicMock())
+    assert coord.grid_available is False
+
+
+def test_no_grid_status_entity_means_no_subscription_and_unknown(monkeypatch):
+    coord, _, track = _grid_coordinator(monkeypatch, _GridDriver(None, None))
+    coord._subscribe_grid_status()
+    assert track.entity_ids == []
+    assert coord.grid_available is None
+    assert coord._unsub_grid_status is None
+
+
+async def test_shutdown_unsubscribes_the_grid_status_listener(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+
+    await coord.async_shutdown()
+
+    assert track.unsubscribed == 1
+    assert coord._unsub_grid_status is None
+
+
+async def test_grid_status_event_after_shutdown_is_ignored(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, track = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+    await coord.async_shutdown()
+
+    driver.value = False
+    track.callbacks[0](MagicMock())
+
+    assert coord.grid_available is True
+    coord.async_update_listeners.assert_not_called()
+
+
+def test_a_driver_that_raises_reads_as_unknown_grid_status(monkeypatch):
+    class _Raising(_GridDriver):
+        def grid_available(self):
+            raise RuntimeError("entity registry gone")
+
+    coord, _, track = _grid_coordinator(monkeypatch, _Raising("sensor.x", None))
+    coord._subscribe_grid_status()
+    assert coord.grid_available is None
+
+
+def _hass_states(hass, states: dict[str, str]) -> None:
+    hass.states.get.side_effect = lambda eid: _state_of(states[eid]) if eid in states else None
+
+
+def _state_of(value: str) -> MagicMock:
+    s = MagicMock()
+    s.state = value
+    return s
+
+
+@pytest.mark.parametrize(("picked_state", "expected"), [
+    ("on", True), ("off", False), ("unavailable", None), ("unknown", None),
+])
+def test_the_picked_grid_sensor_wins_over_the_drivers_signal(monkeypatch, picked_state, expected):
+    # The driver would say "present"; the picked sensor decides regardless.
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, hass, track = _grid_coordinator(monkeypatch, driver, picked="binary_sensor.grid_ok")
+    _hass_states(hass, {"binary_sensor.grid_ok": picked_state})
+
+    coord._subscribe_grid_status()
+
+    assert coord.grid_available is expected
+    assert track.entity_ids == [["binary_sensor.grid_ok"]]
+
+
+def test_the_picked_grid_sensor_is_subscribed_even_when_the_driver_has_no_signal(monkeypatch):
+    coord, hass, track = _grid_coordinator(
+        monkeypatch, _GridDriver(None, None), picked="binary_sensor.grid_ok",
+    )
+    _hass_states(hass, {"binary_sensor.grid_ok": "off"})
+
+    coord._subscribe_grid_status()
+    assert coord.grid_available is False
+    _hass_states(hass, {"binary_sensor.grid_ok": "on"})
+    track.callbacks[0](MagicMock())
+
+    assert coord.grid_available is True
+    coord.async_update_listeners.assert_called_once()
+
+
+def test_with_no_picked_sensor_the_drivers_signal_applies(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", False)
+    coord, _, _ = _grid_coordinator(monkeypatch, driver, picked="")
+    coord._subscribe_grid_status()
+    assert coord.grid_available is False
+
+
+def test_grid_status_entity_ids_name_the_pick_alone_before_the_drivers_entities(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, _ = _grid_coordinator(monkeypatch, driver, picked="binary_sensor.grid_ok")
+    assert coord.grid_status_entity_ids == ("binary_sensor.grid_ok",)
+    coord._grid_status_picked_entity_id = ""
+    assert coord.grid_status_entity_ids == ("sensor.solis_grid_fault_status_bits",)
+
+
+async def _run_cycle_with(coord, monkeypatch) -> None:
+    """Run one cycle on a coordinator whose every other stage is a no-op."""
+    async def translators(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(coordinator_module, "run_translators", translators)
+    coord._sun_sale_config = MagicMock()
+    coord._capacity_estimator = MagicMock()
+    coord._price_feed_watchdog = MagicMock(async_tick=AsyncMock())
+    coord._cycle_steps = ()
+    coord._engine = MagicMock(run=AsyncMock(return_value={}))
+    coord._control_module = MagicMock(tick=AsyncMock())
+    coord._dispatch_inverter_mode = AsyncMock()
+    coord._persist_secondary_outputs = AsyncMock()
+    coord._build_sensor_dict = lambda _primary, _secondary: {}
+    await coord._async_update_data()
+
+
+async def test_a_cycle_repairs_a_grid_status_event_that_never_arrived(monkeypatch):
+    driver = _GridDriver("sensor.solis_grid_fault_status_bits", True)
+    coord, _, _ = _grid_coordinator(monkeypatch, driver)
+    coord._subscribe_grid_status()
+    assert coord.grid_available is True
+
+    driver.value = False  # the inverter integration's event was missed
+    await _run_cycle_with(coord, monkeypatch)
+
+    assert coord.grid_available is False
+
+
+async def test_a_cycle_without_a_grid_status_entity_leaves_it_unknown(monkeypatch):
+    coord, _, _ = _grid_coordinator(monkeypatch, _GridDriver(None, None))
+    await _run_cycle_with(coord, monkeypatch)
+    assert coord.grid_available is None
+
+
+async def test_setup_failing_on_a_store_load_leaves_no_grid_status_listener(monkeypatch):
+    from custom_components.sun_sale.contract import const as c
+
+    coord = _setup_ready_coordinator()
+    coord._entry.data = {**coord._entry.data, c.CONF_INVERTER_ENTITY_GRID_STATUS: "binary_sensor.grid_ok"}
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(
+        coordinator_module.PersistentStore, "load",
+        AsyncMock(side_effect=RuntimeError("store unreadable")),
+    )
+    track = _Tracker(monkeypatch)
+
+    with pytest.raises(RuntimeError):
+        await coord.async_setup()
+
+    assert track.entity_ids == []
+
+
+async def test_setup_follows_the_picked_grid_sensor_and_shutdown_releases_it(monkeypatch):
+    from custom_components.sun_sale.contract import const as c
+
+    coord = _setup_ready_coordinator()
+    coord._entry.data = {**coord._entry.data, c.CONF_INVERTER_ENTITY_GRID_STATUS: "binary_sensor.grid_ok"}
+    coord.hass.states.get.side_effect = lambda eid: _state_of("off") if eid == "binary_sensor.grid_ok" else None
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(coordinator_module.PersistentStore, "load", AsyncMock(return_value=None))
+    monkeypatch.setattr(coordinator_module, "async_track_utc_time_change", MagicMock())
+    track = _Tracker(monkeypatch)
+
+    await coord.async_setup()
+
+    assert ["binary_sensor.grid_ok"] in track.entity_ids
+    assert coord.grid_available is False
+
+    await coord.async_shutdown()
+    assert track.unsubscribed >= 1
+    assert coord._unsub_grid_status is None
+
+
+async def test_setup_with_no_pick_and_no_driver_signal_follows_no_grid_entity(monkeypatch):
+    coord = _setup_ready_coordinator()
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(coordinator_module.PersistentStore, "load", AsyncMock(return_value=None))
+    monkeypatch.setattr(coordinator_module, "async_track_utc_time_change", MagicMock())
+    _Tracker(monkeypatch)
+
+    await coord.async_setup()
+
+    assert coord._unsub_grid_status is None
+    assert coord.grid_available is None
+
+
+# ---------------------------------------------------------------------------
+# energy_alert_status — the one assembler the price-level sensor and debug view read
+# ---------------------------------------------------------------------------
+
+_ALERT_NOW = datetime(2026, 11, 28, 12, 1, tzinfo=UTC)
+_ALERT_BATTERY = BatteryConfig(
+    nominal_capacity_kwh=100.0, purchase_price_eur=3000.0, rated_cycle_life=6000,
+    max_charge_power_kw=5.0, max_discharge_power_kw=5.0, min_soc=0.1, max_soc=1.0,
+    round_trip_efficiency=0.9,
+)
+
+
+def _alert_coordinator(*, grid: bool | None, learned_kwh: float = 46.0, soc: float = 0.6):
+    """Return a coordinator holding a 1 kW flat base load and a battery at ``soc`` on ``learned_kwh``.
+
+    The configured capacity is 100 kWh, so a verdict that used it would differ from the learned one.
+    """
+    coord, _ = _make_coordinator()
+    coord._sun_sale_config = SunSaleConfig(
+        tariff=MagicMock(spec=TariffConfig), battery=_ALERT_BATTERY,
+        price_levels=PriceLevelConfig(excess_mark_soc=0.5, emergency_hours=24.0),
+    )
+    coord.grid_available = grid
+    coord.data = {
+        "battery_state": BatteryState(soc=soc, estimated_capacity_kwh=learned_kwh),
+        "battery_status": BatteryStatus(
+            total_capacity_kwh=100.0, max_charge_power_kw=5.0, max_discharge_power_kw=5.0,
+            soc=soc, remaining_capacity_kwh=soc * 100.0,
+        ),
+        "base_load_profile": BaseLoadProfile(
+            slots=tuple(BaseLoadSlot(hour=h, baseload_kw=1.0, sample_count=9, is_fallback=False) for h in range(24)),
+            fallback_kw=1.0, overall_p10_kw=1.0, overall_median_kw=1.0, confidence=1.0,
+            sample_count=216, distinct_days=9, computed_at=_ALERT_NOW,
+        ),
+    }
+    return coord
+
+
+def test_energy_alert_status_is_empty_before_setup_completes():
+    coord, _ = _make_coordinator()
+    assert coord.energy_alert_status(_ALERT_NOW) == EnergyAlertStatus()
+
+
+def test_energy_alert_status_emergency_when_grid_down_and_learned_capacity_runs_short():
+    # Learned 46 kWh x (0.6 - 0.1) = 23 h at 1 kW; the configured 100 kWh would read 50 h.
+    status = _alert_coordinator(grid=False).energy_alert_status(_ALERT_NOW)
+    assert status.alert is EnergyAlert.EMERGENCY
+    assert status.runtime_minutes == pytest.approx(23 * 60, abs=1.0)
+
+
+@pytest.mark.parametrize("grid", [True, None])
+def test_energy_alert_status_no_emergency_unless_the_grid_is_reported_down(grid):
+    assert _alert_coordinator(grid=grid).energy_alert_status(_ALERT_NOW).alert is None
+
+
+def test_energy_alert_status_follows_the_live_grid_value_without_a_new_cycle():
+    coord = _alert_coordinator(grid=True)
+    assert coord.energy_alert_status(_ALERT_NOW).alert is None
+    coord.grid_available = False
+    assert coord.energy_alert_status(_ALERT_NOW).alert is EnergyAlert.EMERGENCY
+
+
+def test_energy_alert_status_excess_reads_the_cycles_plan_and_prices():
+    step = timedelta(minutes=15)
+    start = _ALERT_NOW.replace(minute=0)
+    coord = _alert_coordinator(grid=True, learned_kwh=46.0, soc=0.8)
+    coord.data["pricing"] = PriceSeries(
+        slots=(PriceSlot(start=start, end=start + step, buy_eur_kwh=0.1, sell_eur_kwh=0.0,
+                         spot_eur_kwh=0.0, sources=("test",)),),
+        resolution=step, computed_at=start,
+    )
+    coord.data["schedule"] = Schedule(
+        slots=[ScheduleSlot(start=start, end=start + step, mode=StorageMode.SelfUse, power_kw=0.0,
+                            expected_soc_after=1.0, expected_profit_eur=0.0, reason="t", spillover_kwh=1.5)],
+        total_expected_profit_eur=0.0, degradation_cost_per_kwh=0.0, computed_at=start,
+    )
+    assert coord.energy_alert_status(_ALERT_NOW).alert is EnergyAlert.EXCESS

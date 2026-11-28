@@ -84,7 +84,7 @@ from ..contract.models import (
     TerminalValuation,
 )
 from .discharge_gate import PRICE_EPS
-from .slot_physics import SlotOutcome, simulate_slot
+from .slot_physics import SlotOutcome, simulate_slot, spillover_kwh
 
 # Action set the DP may pick — the canonical dispatchable-mode tuple shared
 # with the operator override (see contract.models.DISPATCHABLE_MODES). The
@@ -1531,6 +1531,9 @@ def _make_schedule_slot(
         expected_soc_after=outcome.soc_out,
         expected_profit_eur=profit,
         reason=reason if reason is not None else _reason_for(mode, price_slot, outcome),
+        spillover_kwh=spillover_kwh(
+            outcome, mode=mode, sell_eur_kwh=price_slot.sell_eur_kwh,
+        ),
     )
 
 

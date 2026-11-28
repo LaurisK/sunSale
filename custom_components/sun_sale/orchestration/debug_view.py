@@ -17,7 +17,7 @@ from ..contract.const import (
     DEFAULT_EXPORT_LIMIT_W,
     DOMAIN,
 )
-from ..contract.models import PriceLevel
+from ..contract.models import EnergyAlertStatus, PriceLevel
 from ..pipeline.price_level import price_level_status
 
 
@@ -161,6 +161,8 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
             "solar_energy_today_entity_id": getattr(coordinator, "_solar_energy_today_entity_id", ""),
             "ac_port_power_entity_id": getattr(coordinator, "_ac_port_power_entity_id", ""),
             "backup_power_entity_id": getattr(coordinator, "_backup_power_entity_id", ""),
+            # The entity ``inputs.grid_available`` is read from ("" when none).
+            "grid_status_entity_ids": list(coordinator.grid_status_entity_ids),
         },
         "inputs": {
             "nordpool_prices": [
@@ -177,6 +179,9 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 "capacity_estimator": data.get("capacity_observations"),
             } if battery_state is not None else None,
             "grid_power_kw": data.get("grid_power_kw"),
+            # Utility grid present (True), lost (False) or unknown (None) — the
+            # driver's own status, or the user's grid-status sensor when set.
+            "grid_available": coordinator.grid_available,
             "grid_import_power_history": {
                 "sample_count": len(grid_import_power_history.samples),
                 "samples": [
@@ -268,6 +273,7 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 ],
             } if pricing is not None else None,
             "price_level": _price_level_block(price_level),
+            "energy_alert": _energy_alert_block(coordinator.energy_alert_status(datetime.now(UTC))),
             "forecast": {
                 "slot_count": len(forecast.slots),
                 **forecast.daily_totals_kwh(4),
@@ -540,6 +546,7 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                         "power_kw": s.power_kw,
                         "expected_soc_after": round(s.expected_soc_after, 4),
                         "expected_profit_eur": s.expected_profit_eur,
+                        "spillover_kwh": round(s.spillover_kwh, 4),
                         "reason": s.reason,
                     }
                     for s in schedule.slots
@@ -626,6 +633,8 @@ def _price_level_block(series: Any) -> dict | None:
             "expensive_share": cfg.expensive_share,
             "cheap_below": cfg.cheap_below,
             "expensive_above": cfg.expensive_above,
+            "excess_mark_soc": cfg.excess_mark_soc,
+            "emergency_hours": cfg.emergency_hours,
         },
         "computed_at": series.computed_at.isoformat(),
         "current": price_level_status(series, datetime.now(UTC)),
@@ -649,6 +658,46 @@ def _price_level_block(series: Any) -> dict | None:
             }
             for s in series.slots
         ],
+    }
+
+
+def _energy_alert_block(status: EnergyAlertStatus) -> dict:
+    """Serialise the excess / emergency verdict the price-level sensor publishes.
+
+    It sits beside ``price_level`` rather than inside it because the verdict
+    exists without prices (emergency needs none). ``state`` is what the sensor
+    shows when an alert holds, else None (the price class shows).
+
+    Args:
+        status: ``coordinator.energy_alert_status(now)``.
+
+    Returns:
+        JSON-safe dict carrying the state, the minimum SoC (exposed nowhere
+        else), the emergency limit and walk horizon, the excess trigger and the
+        runtime the emergency rested on.
+    """
+    excess = status.excess
+    return {
+        "state": status.alert.value if status.alert is not None else None,
+        "computed_at": status.computed_at.isoformat() if status.computed_at is not None else None,
+        "min_soc": status.min_soc,
+        "excess": {
+            "active": excess is not None,
+            "reason": excess.reason.value if excess is not None else None,
+            "slot_start": excess.slot_start.isoformat() if excess is not None else None,
+            "start_soc": round(excess.start_soc, 4) if excess is not None else None,
+        },
+        "emergency": {
+            "grid_available": status.grid_available,
+            "limit_hours": status.emergency_limit_hours,
+            "horizon_hours": status.horizon_hours,
+            "remaining_kwh_usable": (
+                round(status.remaining_kwh_usable, 4) if status.remaining_kwh_usable is not None else None
+            ),
+            "runtime_minutes": (
+                round(status.runtime_minutes, 1) if status.runtime_minutes is not None else None
+            ),
+        },
     }
 
 
