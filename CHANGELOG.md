@@ -10,6 +10,8 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-11-28
+
 ### Added
 - **Buy order.** Enter the energy to buy (kWh) and within how many hours. sunSale buys it
   in the cheapest slots before then, on top of what the battery reaches without buying
@@ -1446,7 +1448,8 @@ against real hardware — see the status note in [`README.md`](README.md).
   in the chart, and left out of the series-level statistics and every EMA quality
   bucket.
 
-[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/LaurisK/sunSale/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/LaurisK/sunSale/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/LaurisK/sunSale/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/LaurisK/sunSale/compare/v0.9.0...v0.9.1
