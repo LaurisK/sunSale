@@ -95,6 +95,10 @@ class SunSaleOptionsFlow(SetupHub, config_entries.OptionsFlow):
         self._confirmed: set[str] = set()
         self._seed_confirmed()
 
+    def _own_entry_id(self) -> str | None:
+        """Return the id of the entry being reconfigured."""
+        return self._entry.entry_id
+
     async def async_step_init(self, user_input: dict | None = None) -> FlowResult:
         """Open the options flow on the root menu (also every ``← Back`` target)."""
         return await self._async_show_hub()

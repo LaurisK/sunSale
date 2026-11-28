@@ -53,6 +53,7 @@ from custom_components.sun_sale.contract.install_capabilities import (
     CAP_SOLAR_FORECAST,
     resolve_install_capabilities,
 )
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound.forecast_resolver import (
     DetectedForecast,
     combine_forecast_entities,
@@ -65,9 +66,8 @@ from custom_components.sun_sale.inbound.pricing import (
     is_export_feed,
     price_source_of,
 )
+from custom_components.sun_sale.inbound.tariff import ALL_SCHEDULE_KEYS
 from custom_components.sun_sale.inbound.weather import DetectedWeather
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
-from custom_components.sun_sale.pipeline.tariff import ALL_SCHEDULE_KEYS
 from custom_components.sun_sale.setup_flow.fields import GO_TO, NONE, OTHER, SAVE, detected_options
 from custom_components.sun_sale.setup_flow.forecast import FORECAST_DETECTED
 from custom_components.sun_sale.setup_flow.inverter import source_rows
@@ -79,6 +79,7 @@ from custom_components.sun_sale.setup_flow.prices import (
     detected_label,
     export_choice_default,
     price_choice_default,
+    weather_choice_default,
 )
 from custom_components.sun_sale.setup_flow.tariffs import schedule_form_values
 
@@ -119,24 +120,28 @@ _ROOT_EMPTY = ["prices", "inverter", "installation_name", "finish"]
 
 def _flow_with_hass(
     solis_entries: list | None = None, forecast_entries: list | None = None,
+    sunsale_entries: list | None = None,
 ) -> SunSaleConfigFlow:
     """Return a SunSaleConfigFlow with a mock hass pre-configured with entries.
 
     ``async_entries`` is domain-aware: solis_modbus returns ``solis_entries``;
+    sun_sale returns ``sunsale_entries`` (the other installations);
     recognised forecast domains return ``forecast_entries`` (default empty).
     """
     flow = SunSaleConfigFlow()
-    flow.hass = _mock_hass(solis_entries or [], forecast_entries or [])
+    flow.hass = _mock_hass(solis_entries or [], forecast_entries or [], sunsale_entries or [])
     return flow
 
 
-def _mock_hass(solis_entries: list, forecast_entries: list) -> MagicMock:
+def _mock_hass(solis_entries: list, forecast_entries: list, sunsale_entries: list | None = None) -> MagicMock:
     """Return a hass mock whose ``async_entries`` answers per domain."""
     mock_hass = MagicMock()
 
     def _async_entries(domain):
         if domain == "solis_modbus":
             return solis_entries
+        if domain == "sun_sale":
+            return sunsale_entries or []
         return [e for e in forecast_entries if getattr(e, "domain", None) == domain]
 
     mock_hass.config_entries.async_entries.side_effect = _async_entries
@@ -270,6 +275,54 @@ async def test_the_weather_correction_can_be_turned_off():
     result = await flow.async_step_price_forecast({CONF_WEATHER_ENTITY: NONE})
     assert flow._data[CONF_WEATHER_ENTITY] == ""
     assert "✓ **Price forecast weather** — no weather" in _status(result)
+
+
+async def test_confirming_the_page_with_no_weather_entity_stores_nothing():
+    """An empty plain picker is no choice: weather must stay on auto-detect, not off."""
+    flow = _with_weather(_flow_with_hass(), [])
+
+    await flow.async_step_price_forecast({})
+
+    assert CONF_WEATHER_ENTITY not in flow._data
+
+
+async def test_confirming_the_empty_picker_clears_a_stored_off_so_detection_resumes():
+    """A "" an earlier release stored from the empty picker must not keep weather off."""
+    flow = _with_weather(_flow_with_hass(), [])
+    flow._data[CONF_WEATHER_ENTITY] = ""
+
+    await flow.async_step_price_forecast({})
+
+    assert flow._data.get(CONF_WEATHER_ENTITY) is None
+
+
+async def test_picking_a_weather_entity_while_none_were_found_by_hand_stores_it():
+    """The plain picker still takes an entity typed in by hand."""
+    flow = _with_weather(_flow_with_hass(), [])
+
+    await flow.async_step_price_forecast({CONF_WEATHER_ENTITY: "weather.mine"})
+
+    assert flow._data[CONF_WEATHER_ENTITY] == "weather.mine"
+
+
+def test_the_weather_row_preselects_none_only_for_an_explicit_off():
+    """Stored "" is the user's off; absent or None is auto-detect and shows the detected entity."""
+    detected = [DetectedWeather("weather.home", "", True)]
+
+    assert weather_choice_default({CONF_WEATHER_ENTITY: ""}, detected) == NONE
+    assert weather_choice_default({CONF_WEATHER_ENTITY: None}, detected) == "weather.home"
+    assert weather_choice_default({}, detected) == "weather.home"
+    assert weather_choice_default({CONF_WEATHER_ENTITY: "weather.other"}, detected) == "weather.other"
+
+
+async def test_the_status_line_tells_auto_detect_from_off():
+    flow = _with_weather(_flow_with_hass(), [])
+    flow._confirmed.add("price_forecast")
+
+    flow._data[CONF_WEATHER_ENTITY] = ""
+    assert "no weather" in flow._page_summary("price_forecast")
+    flow._data[CONF_WEATHER_ENTITY] = None
+    assert "automatically" in flow._page_summary("price_forecast")
 
 
 async def test_with_no_weather_integration_the_page_says_the_forecast_uses_history_alone():
@@ -1203,13 +1256,16 @@ _LEGACY_SOLIS_ENTRY = {
 }
 
 
-def _options_flow(data: dict, options: dict | None = None) -> SunSaleOptionsFlow:
+def _options_flow(
+    data: dict, options: dict | None = None, sunsale_entries: list | None = None, solis_entries: list | None = None,
+) -> SunSaleOptionsFlow:
     """Return an options flow over an entry with this data/options."""
     entry = MagicMock()
+    entry.entry_id = "this_entry"
     entry.data = data
     entry.options = options or {}
     flow = SunSaleOptionsFlow(entry)
-    flow.hass = _mock_hass(_single_solis_entry(), [])
+    flow.hass = _mock_hass(solis_entries or _single_solis_entry(), [], [entry, *(sunsale_entries or [])])
     return flow
 
 
@@ -1439,3 +1495,221 @@ def test_legacy_entry_infers_prices_inverter_and_forecast():
     caps = resolve_install_capabilities({CONF_INVERTER_PLATFORM: "solis"})
     assert caps == {CAP_PRICES: True, CAP_INVERTER: True, CAP_SOLAR_FORECAST: True}
 
+
+
+# ---------------------------------------------------------------------------
+# One inverter, one sunSale entry
+# ---------------------------------------------------------------------------
+
+def _sunsale_entry(entry_id: str, data: dict, options: dict | None = None) -> MagicMock:
+    """Return another sunSale config entry holding ``data`` (and ``options``)."""
+    entry = MagicMock()
+    entry.entry_id = entry_id
+    entry.data = data
+    entry.options = options or {}
+    return entry
+
+
+def _vendor_entry(domain: str, entry_id: str) -> MagicMock:
+    """Return a discovered vendor-integration config entry."""
+    return MagicMock(domain=domain, entry_id=entry_id, title=f"{domain} {entry_id}")
+
+
+async def test_platform_solis_single_entry_held_by_another_installation_is_refused():
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"})
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[other])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["step_id"] == "inverter_platform"
+    assert result["errors"] == {CONF_INVERTER_PLATFORM: "inverter_already_in_use"}
+    assert CONF_SOLIS_CONFIG_ENTRY_ID not in flow._data
+    assert CONF_INVERTER_PLATFORM not in flow._data
+    assert "inverter_mapping" not in flow._confirmed
+
+
+async def test_platform_solis_entry_held_by_another_installations_options_is_refused():
+    other = _sunsale_entry("other", {}, {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"})
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[other])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["errors"] == {CONF_INVERTER_PLATFORM: "inverter_already_in_use"}
+
+
+async def test_platform_solis_other_installation_controls_a_different_inverter_is_accepted():
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "some_other_solis"})
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[other])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["type"] == "menu"
+    assert flow._data[CONF_SOLIS_CONFIG_ENTRY_ID] == "solis_entry_abc"
+
+
+async def test_solis_mapping_single_entry_held_by_another_installation_shows_the_inverter_with_an_error():
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"})
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[other])
+    flow._data[CONF_INVERTER_PLATFORM] = InverterPlatform.SOLIS.value
+    result = await flow.async_step_inverter_mapping()
+    assert result["step_id"] == "inverter_solis"
+    assert result["errors"] == {CONF_SOLIS_CONFIG_ENTRY_ID: "inverter_already_in_use"}
+    assert "inverter_mapping" not in flow._confirmed
+
+
+async def test_solis_picker_choosing_an_inverter_held_by_another_installation_is_refused():
+    entries = [MagicMock(entry_id="e1", title="Solis 1"), MagicMock(entry_id="e2", title="Solis 2")]
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "e2"})
+    flow = _flow_with_hass(entries, sunsale_entries=[other])
+    refused = await flow.async_step_inverter_solis({CONF_SOLIS_CONFIG_ENTRY_ID: "e2"})
+    assert refused["step_id"] == "inverter_solis"
+    assert refused["errors"] == {CONF_SOLIS_CONFIG_ENTRY_ID: "inverter_already_in_use"}
+    assert CONF_SOLIS_CONFIG_ENTRY_ID not in flow._data
+    accepted = await flow.async_step_inverter_solis({CONF_SOLIS_CONFIG_ENTRY_ID: "e1"})
+    assert accepted["step_id"] == "inverter"
+    assert flow._data[CONF_SOLIS_CONFIG_ENTRY_ID] == "e1"
+
+
+async def test_solis_manual_mapping_is_not_blocked_by_another_installation():
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"})
+    flow = _flow_with_hass(sunsale_entries=[other])
+    result = await flow.async_step_inverter_solis({"inverter_entity_battery_soc": "sensor.soc"})
+    assert result["step_id"] == "inverter"
+
+
+async def test_platform_profile_vendor_entry_held_by_another_installation_is_refused():
+    other = _sunsale_entry("other", {"huawei_solar_config_entry_id": "hw1"})
+    flow = _flow_with_hass(forecast_entries=[_vendor_entry("huawei_solar", "hw1")], sunsale_entries=[other])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.HUAWEI_SOLAR.value})
+    assert result["errors"] == {CONF_INVERTER_PLATFORM: "inverter_already_in_use"}
+    assert "huawei_solar_config_entry_id" not in flow._data
+
+
+async def test_profile_picker_choosing_a_vendor_entry_held_by_another_installation_is_refused():
+    vendor = [_vendor_entry("huawei_solar", "hw1"), _vendor_entry("huawei_solar", "hw2")]
+    other = _sunsale_entry("other", {"huawei_solar_config_entry_id": "hw1"})
+    flow = _flow_with_hass(forecast_entries=vendor, sunsale_entries=[other])
+    flow._data[CONF_INVERTER_PLATFORM] = InverterPlatform.HUAWEI_SOLAR.value
+    refused = await flow.async_step_inverter_generic({"huawei_solar_config_entry_id": "hw1"})
+    assert refused["step_id"] == "inverter_generic"
+    assert refused["errors"] == {"huawei_solar_config_entry_id": "inverter_already_in_use"}
+    accepted = await flow.async_step_inverter_generic({"huawei_solar_config_entry_id": "hw2"})
+    assert accepted["step_id"] == "inverter"
+    assert flow._data["huawei_solar_config_entry_id"] == "hw2"
+
+
+async def test_profile_single_vendor_entry_held_by_another_installation_shows_the_inverter_with_an_error():
+    other = _sunsale_entry("other", {"huawei_solar_config_entry_id": "hw1"})
+    flow = _flow_with_hass(forecast_entries=[_vendor_entry("huawei_solar", "hw1")], sunsale_entries=[other])
+    flow._data[CONF_INVERTER_PLATFORM] = InverterPlatform.HUAWEI_SOLAR.value
+    result = await flow.async_step_inverter_generic()
+    assert result["errors"] == {"huawei_solar_config_entry_id": "inverter_already_in_use"}
+    assert "inverter_mapping" not in flow._confirmed
+
+
+async def test_profile_manual_mapping_is_not_blocked_by_another_installation():
+    other = _sunsale_entry("other", {"inverter_sungrow_ems_mode_select": "select.ems"})
+    flow = _flow_with_hass(sunsale_entries=[other])
+    flow._data[CONF_INVERTER_PLATFORM] = InverterPlatform.SUNGROW.value
+    required = {
+        "inverter_sungrow_battery_soc": "sensor.soc", "inverter_sungrow_battery_power": "sensor.bp",
+        "inverter_sungrow_grid_power": "sensor.gp", "inverter_sungrow_ems_mode_select": "select.ems",
+        "inverter_sungrow_forced_cmd_select": "select.cmd",
+    }
+    assert (await flow.async_step_inverter_generic(required))["step_id"] == "inverter"
+
+
+async def test_a_stale_vendor_key_of_an_installation_that_changed_platform_does_not_block():
+    """It moved from Solis to Sungrow; the Solis inverter it left is free to take."""
+    left_solis = _sunsale_entry(
+        "other",
+        {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"},
+        {CONF_INVERTER_PLATFORM: InverterPlatform.SUNGROW.value},
+    )
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[left_solis])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["type"] == "menu"
+    assert flow._data[CONF_SOLIS_CONFIG_ENTRY_ID] == "solis_entry_abc"
+
+
+async def test_a_vendor_key_of_an_installation_still_on_that_platform_blocks():
+    solis = _sunsale_entry(
+        "other",
+        {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc", CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value},
+    )
+    flow = _flow_with_hass(_single_solis_entry(), sunsale_entries=[solis])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["errors"] == {CONF_INVERTER_PLATFORM: "inverter_already_in_use"}
+
+
+async def test_a_stale_vendor_key_does_not_block_the_picker_either():
+    entries = [MagicMock(entry_id="e1", title="Solis 1"), MagicMock(entry_id="e2", title="Solis 2")]
+    left_solis = _sunsale_entry(
+        "other", {CONF_SOLIS_CONFIG_ENTRY_ID: "e2", CONF_INVERTER_PLATFORM: InverterPlatform.SUNGROW.value},
+    )
+    flow = _flow_with_hass(entries, sunsale_entries=[left_solis])
+    accepted = await flow.async_step_inverter_solis({CONF_SOLIS_CONFIG_ENTRY_ID: "e2"})
+    assert accepted["step_id"] == "inverter"
+
+
+async def test_options_entry_keeps_its_own_inverter():
+    flow = _options_flow(_LEGACY_SOLIS_ENTRY)
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["type"] == "menu"
+    assert flow._data[CONF_SOLIS_CONFIG_ENTRY_ID] == "solis_entry_abc"
+
+
+async def test_options_entry_that_already_shares_an_inverter_stays_editable():
+    """An entry made before the check existed is not locked out of its own settings."""
+    other = _sunsale_entry("other", {CONF_SOLIS_CONFIG_ENTRY_ID: "solis_entry_abc"})
+    flow = _options_flow(_LEGACY_SOLIS_ENTRY, sunsale_entries=[other])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.SOLIS.value})
+    assert result["type"] == "menu"
+    assert (await flow.async_step_finish())["title"] == ""
+
+
+async def test_options_switching_to_an_inverter_held_by_another_installation_is_refused():
+    other = _sunsale_entry("other", {"huawei_solar_config_entry_id": "hw1"})
+    flow = _options_flow(_LEGACY_SOLIS_ENTRY, sunsale_entries=[other])
+    flow.hass.config_entries.async_entries.side_effect = lambda domain: {
+        "huawei_solar": [_vendor_entry("huawei_solar", "hw1")], "sun_sale": [other],
+    }.get(domain, [])
+    result = await flow.async_step_inverter_platform({CONF_INVERTER_PLATFORM: InverterPlatform.HUAWEI_SOLAR.value})
+    assert result["errors"] == {CONF_INVERTER_PLATFORM: "inverter_already_in_use"}
+    assert flow._data[CONF_INVERTER_PLATFORM] == InverterPlatform.SOLIS.value
+
+
+# ---------------------------------------------------------------------------
+# strings.json — what HA shows
+# ---------------------------------------------------------------------------
+
+_STRINGS_DIR = Path(__file__).resolve().parents[1] / "custom_components/sun_sale"
+
+
+def test_strings_json_and_the_english_translation_are_identical():
+    english = json.loads((_STRINGS_DIR / "translations/en.json").read_text())
+    assert _STRINGS == english
+
+
+def test_every_profile_manual_field_is_labelled_with_its_role_label():
+    from custom_components.sun_sale.inbound.platform_profiles import _PROFILES, manual_role_key
+
+    for flow_kind in ("config", "options"):
+        labels = _STRINGS[flow_kind]["step"]["inverter_generic"]["data"]
+        for profile in _PROFILES.values():
+            for spec in profile.roles:
+                key = manual_role_key(profile.platform, spec.role)
+                assert labels.get(key) == spec.label, f"{flow_kind}.inverter_generic has no label for {key}"
+
+
+def test_every_solis_entity_key_the_driver_reads_has_a_label_on_the_manual_form():
+    from custom_components.sun_sale.contract import const
+
+    keys = [value for name, value in vars(const).items() if name.startswith("CONF_INVERTER_SOLIS_")]
+    assert "inverter_solis_rc_grid_adjustment_select" in keys and "inverter_solis_rc_timeout" in keys
+    for flow_kind in ("config", "options"):
+        labels = _STRINGS[flow_kind]["step"]["inverter_solis"]["data"]
+        assert [k for k in keys if k not in labels] == [], f"{flow_kind}.inverter_solis misses labels"
+
+
+def test_the_inverter_already_in_use_error_names_the_platform():
+    for flow_kind in ("config", "options"):
+        assert "{platform}" in _STRINGS[flow_kind]["error"]["inverter_already_in_use"]
+
+
+def test_strings_declare_no_entity_names_that_no_entity_uses():
+    assert "entity" not in _STRINGS

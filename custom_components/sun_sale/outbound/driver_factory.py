@@ -15,10 +15,10 @@ from __future__ import annotations
 import importlib
 import math
 
-from ..contract.models import BatteryConfig
+from ..contract.models import BatteryConfig, InverterPlatform
 from .driver import InverterControlDriver
 from .entity_control import InverterContext
-from .inverter import InverterController, InverterPlatform
+from .inverter import InverterController
 from .solis_driver import SolisDriver
 
 # Platform → (relative module, factory function name) for the entity-driven

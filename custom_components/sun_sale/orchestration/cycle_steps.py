@@ -34,6 +34,24 @@ from typing import TYPE_CHECKING
 
 from ..contract.const import (
     COUNTER_SNAPSHOT_HISTORY_RETENTION_DAYS,
+    DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID,
+    DEFAULT_SCHEDULE_ALLOW_FEED_IN,
+    DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
+    DEFAULT_SCHEDULE_DISCHARGE_GATE,
+    DEFAULT_SCHEDULE_FEED_IN_FLOOR,
+    DEFAULT_SCHEDULE_LOAD_RESERVE,
+    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
+    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
+    DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW,
+    DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
+    DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
+    DEFAULT_SCHEDULE_PRECHARGE,
+    DEFAULT_SCHEDULE_PRECHARGE_DAYS,
+    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
+    DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
+    DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
+    DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
+    DEFAULT_SCHEDULE_USE_STANDBY,
     SCHEDULE_LOAD_RESERVE_DAYS_MAX,
     SCHEDULE_LOAD_RESERVE_DAYS_MIN,
     SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX,
@@ -137,36 +155,42 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return v
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class ScheduleKnobs:
-    """Snapshot of the coordinator's user-set schedule knobs for one cycle.
+    """The user-set schedule knobs, owned by the coordinator.
 
-    Read from the switch/number entities via the coordinator's knob-reader so
-    :class:`SchedulePolicyStep` can build (and clamp) the policy without holding
-    the coordinator.
+    One mutable instance lives on the coordinator; the switch and number
+    entities write it by field name and restore their persisted state into it.
+    ``slots=True`` makes a misspelt field name raise instead of silently
+    creating a new attribute that nothing reads. Defaults come only from
+    ``contract.const``. :meth:`SunSaleCoordinator.read_schedule_knobs` returns a
+    per-cycle copy with the capability-derived fields below filled in, which
+    :class:`SchedulePolicyStep` then clamps into a ``SchedulePolicy``.
     """
 
-    use_standby: bool
-    allow_grid_charging: bool
-    allow_feed_in: bool
-    allow_discharge_to_grid: bool
-    mode_change_penalty_eur_per_kwh: float
-    profitability_tilt_alpha: float
-    terminal_value_discount: float
-    max_discharge_to_grid_kw: float | None
+    use_standby: bool = DEFAULT_SCHEDULE_USE_STANDBY
+    allow_grid_charging: bool = DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING
+    allow_feed_in: bool = DEFAULT_SCHEDULE_ALLOW_FEED_IN
+    allow_discharge_to_grid: bool = DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID
+    mode_change_penalty_eur_per_kwh: float = DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH
+    profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA
+    terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT
+    max_discharge_to_grid_kw: float | None = DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW
+    load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
+    load_reserve_days: float = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS
+    load_reserve_extra_kwh: float = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH
+    discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
+    overfill_boost_pct: float = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
+    feed_in_floor_enabled: bool = DEFAULT_SCHEDULE_FEED_IN_FLOOR
+    precharge_enabled: bool = DEFAULT_SCHEDULE_PRECHARGE
+    precharge_days: float = DEFAULT_SCHEDULE_PRECHARGE_DAYS
+    precharge_target_soc_pct: float = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT
+    precharge_haircut_pct: float = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT
+    # Filled per cycle from the deployment config and the driver's live
+    # capability; never written by an entity.
     export_limit_kw: float | None = None
     max_battery_charge_kw: float | None = None
     max_battery_discharge_kw: float | None = None
-    load_reserve_enabled: bool = False
-    load_reserve_days: float = 3
-    load_reserve_extra_kwh: float = 0.0
-    discharge_gate_enabled: bool = False
-    overfill_boost_pct: float = 20.0
-    feed_in_floor_enabled: bool = False
-    precharge_enabled: bool = False
-    precharge_days: float = 3
-    precharge_target_soc_pct: float = 80.0
-    precharge_haircut_pct: float = 0.0
 
 
 class CycleStep:
@@ -247,7 +271,10 @@ class YesterdayRotationStep(CycleStep):
             if e.start.astimezone(local).date().isoformat() == today_str
         ]
         new_buckets = rotate_yesterday_buckets(buckets, today_str, today_nordpool, today_solar)
-        await self._store.save(new_buckets)
+        # The slice changes a few times a day; a rewrite of an equal value is
+        # a 38 KiB flash write that records nothing.
+        if new_buckets != self._store.value:
+            await self._store.save(new_buckets)
 
 
 class SampleHistoryStep(CycleStep):

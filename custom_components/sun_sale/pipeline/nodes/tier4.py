@@ -1,6 +1,7 @@
 """Tier 4 DAG nodes — consume Tier 1–3 outputs."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import timedelta
@@ -133,16 +134,16 @@ class ScheduleNode(DagNode):
         # With no history at all the averages start at the favourable end of the
         # confirmed prices: the lowest buy, the highest sell.
         priced = price_series.priced_slots
-        running_average = discharge_gate.fold_running_average(
-            stored_sell, realized.sell, today,
+        running_average = discharge_gate.fold_running(
+            RunningSellAverage, stored_sell, realized.sell, today,
             seed=max((s.sell_eur_kwh for s in priced), default=None),
         )
 
         # The buy twin of the average above; the precharge decision itself is
         # made only when the feature is on and the planner may grid-charge at
         # all.
-        running_buy = precharge.fold_running_buy_average(
-            stored_buy, realized.buy, today,
+        running_buy = discharge_gate.fold_running(
+            RunningBuyAverage, stored_buy, realized.buy, today,
             seed=min((s.buy_eur_kwh for s in priced), default=None),
         )
         precharge_plan = Precharge(average=running_buy)
@@ -154,8 +155,8 @@ class ScheduleNode(DagNode):
                 haircut=policy.precharge_haircut,
             )
 
-        # Charge the house will need after the horizon, valued at buy price —
-        # see docs/load_reserve_plan.md. The horizon ends where the DP's slots
+        # Charge the house will need after the horizon, valued at buy price
+        # (see estimate_load_reserve_kwh). The horizon ends where the DP's slots
         # do: the last slot the calculation priced.
         load_reserve = 0.0
         if policy.load_reserve_enabled and calc.slots:
@@ -169,7 +170,12 @@ class ScheduleNode(DagNode):
                 extra_kwh=policy.load_reserve_extra_kwh,
             )
 
-        schedule = schedule_module.optimize_schedule(
+        # The solve is 0.2-0.6 s of pure CPU; run it in a worker thread so the
+        # event loop keeps serving Home Assistant. Safe because optimize_schedule
+        # reads only its arguments (frozen dataclasses, plus BatteryState which
+        # nothing writes during a cycle) and touches no module state.
+        schedule = await asyncio.to_thread(
+            schedule_module.optimize_schedule,
             price_series=price_series,
             calc=calc,
             battery_config=battery,

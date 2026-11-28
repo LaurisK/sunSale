@@ -557,6 +557,17 @@ def test_dead_feed_reports_the_resolution_the_slots_actually_use():
     assert ps.slots[1].start - ps.slots[0].start == ps.resolution
 
 
+def test_dead_feed_resolution_ignores_a_gap_after_the_first_stored_slot():
+    """One missing stored slot must not double the resolution of the whole series."""
+    dead = NordpoolData(entries=[], resolution=timedelta(hours=1))
+    quarters = _quarters(-1, 0.05)
+    with_hole = quarters[:1] + quarters[2:]      # the second slot is missing
+    ps = build_price_series_72h(
+        dead, YesterdayPrices(entries=with_hole), default_tariff_config(), now=NOW,
+    )
+    assert ps.resolution == timedelta(minutes=15)
+
+
 def test_live_feed_resolution_still_wins_over_the_derived_spacing():
     """With data present the translator stays the source of truth."""
     today = [_entry(0, h, 0.10) for h in range(24)]
@@ -586,3 +597,59 @@ def test_zero_filled_tomorrow_is_not_presented_as_a_real_price():
     assert len(filled) == 48
     assert all(e.priced for e in filled[:24])
     assert not any(e.priced for e in filled[24:])
+
+
+# ---------------------------------------------------------------------------
+# Slot resolution survives a hole at the start of the feed
+# ---------------------------------------------------------------------------
+
+def _hourly_rows_missing_the_second_hour() -> list[dict]:
+    """Hourly feed rows 00:00, 02:00, 03:00 ... 07:00 (01:00 is missing)."""
+    return [
+        {"time": (BASE_DT + timedelta(hours=h)).isoformat(), "price": 0.10 + h / 100}
+        for h in (0, 2, 3, 4, 5, 6, 7)
+    ]
+
+
+def test_feed_resolution_ignores_a_missing_leading_slot():
+    """One missing slot among the first two must not turn an hourly feed into a 2 h one."""
+    from custom_components.sun_sale.inbound.pricing import EntsoeTranslator
+
+    state = _FakeState({"prices_today": _hourly_rows_missing_the_second_hour()})
+    feed = EntsoeTranslator("sensor.e").parse(_FakeHass({"sensor.e": state}), now=NOW)
+    assert feed.resolution == timedelta(hours=1)
+    assert {e.end - e.start for e in feed.entries} == {timedelta(hours=1)}
+
+
+def test_nordpool_feed_resolution_ignores_a_missing_leading_slot():
+    """The Nordpool raw_today path takes the dominant spacing, not the first gap."""
+    from custom_components.sun_sale.inbound.pricing import NordpoolTranslator
+
+    state = _FakeState({"raw_today": [
+        {"start": r["time"], "value": r["price"]} for r in _hourly_rows_missing_the_second_hour()
+    ]})
+    feed = NordpoolTranslator("sensor.n").parse(_FakeHass({"sensor.n": state}), now=NOW)
+    assert feed.resolution == timedelta(hours=1)
+
+
+def test_price_series_resolution_ignores_a_missing_leading_slot():
+    """build_price_series derives 1 h from slots 00:00, 02:00, 03:00, ... as well."""
+    prices = [make_price(h, 0.10) for h in (0, 2, 3, 4, 5)]
+    ps = build_price_series(prices, default_tariff_config(), now=NOW)
+    assert ps.resolution == timedelta(hours=1)
+
+
+def test_feed_resolution_of_a_single_entry_defaults_to_one_hour():
+    """With nothing to measure a spacing from, the default applies."""
+    from custom_components.sun_sale.inbound.pricing import EntsoeTranslator
+
+    state = _FakeState({"prices_today": _hourly_rows_missing_the_second_hour()[:1]})
+    feed = EntsoeTranslator("sensor.e").parse(_FakeHass({"sensor.e": state}), now=NOW)
+    assert feed.resolution == timedelta(hours=1)
+
+
+def test_dominant_spacing_ties_go_to_the_shorter_gap():
+    from custom_components.sun_sale.inbound.slot_spacing import dominant_spacing
+
+    starts = [BASE_DT, BASE_DT + timedelta(hours=1), BASE_DT + timedelta(hours=3)]
+    assert dominant_spacing(starts, timedelta(minutes=5)) == timedelta(hours=1)

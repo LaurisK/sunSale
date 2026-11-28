@@ -41,13 +41,20 @@
   'use strict';
 
   // ── Entity IDs ─────────────────────────────────────────────────────────────
-  // Update these to match your Home Assistant instance.
+  // The bare ids of a single install; _scopeEntitiesToEntry() replaces them with
+  // this panel's own entry's ids.
   const BUY_PRICE_ENTITY  = 'sensor.sunsale_current_buy_price';
   const SELL_PRICE_ENTITY = 'sensor.sunsale_current_sell_price';
   const PRICING_ENTITY    = 'sensor.sunsale_pricing';
   const DASHBOARD_ENTITY      = 'sensor.sunsale_dashboard';
   const MONTHLY_BILL_ENTITY   = 'sensor.sunsale_monthly_bill';
-  const ECHARTS_CDN           = 'https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js';
+  // ECharts 5.5.1 (Apache-2.0), vendored beside this file and served from the
+  // integration's own static path (/sun_sale, see __init__.py). The ?v= is the
+  // library version, for cache-busting only.
+  const ECHARTS_URL           = '/sun_sale/echarts.min.js?v=5.5.1';
+  const ECHARTS_RETRY_MS      = 15000;
+  const CHART_NOW_BUCKET_MS   = 15 * 60 * 1000;   // the chart redraws at least this often
+  const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -58,15 +65,36 @@
     return d.getTime();
   }
 
+  // Format an instant as "DD Mon HH:mm" in the browser's local zone, 24-hour,
+  // independent of the browser locale (toLocaleString's hour12:false prints
+  // "24:15" for midnight in en-US).
+  function formatStamp(ms) {
+    const d = new Date(ms);
+    const dd  = String(d.getDate()).padStart(2, '0');
+    const hh  = String(d.getHours()).padStart(2, '0');
+    const mm  = String(d.getMinutes()).padStart(2, '0');
+    return `${dd} ${MONTH_NAMES[d.getMonth()]} ${hh}:${mm}`;
+  }
+
+  // One load shared by every panel on the page (multi-install); a failed load
+  // is forgotten so the next attempt retries instead of replaying the failure.
+  let echartsLoad = null;
+
   function loadECharts() {
     if (window.echarts) return Promise.resolve();
-    return new Promise((resolve, reject) => {
+    if (echartsLoad) return echartsLoad;
+    echartsLoad = new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = ECHARTS_CDN;
+      s.src = ECHARTS_URL;
       s.onload = resolve;
-      s.onerror = () => reject(new Error('Could not load ECharts from CDN'));
+      s.onerror = () => {
+        s.remove();
+        echartsLoad = null;
+        reject(new Error('Could not load the bundled ECharts library (' + ECHARTS_URL + ')'));
+      };
       document.head.appendChild(s);
     });
+    return echartsLoad;
   }
 
   // ── Panel element ──────────────────────────────────────────────────────────
@@ -85,6 +113,10 @@
       this._sellPriceEid   = SELL_PRICE_ENTITY;
       this._entryEntityIds = null;   // Set of this entry's entity_ids, or null = no scoping
       this._eidByKey       = null;   // logical key (sunsale_<key>) → scoped entity_id
+      this._scopeKey       = null;   // inputs the scoping above was computed from
+      this._findCache      = new Map();   // _findEntityId results, valid for one scope
+      this._lastDashState  = undefined;   // dashboard state object the slow rows were drawn from
+      this._lastChartSignature = null;    // chart inputs of the last render
       this._chart        = null;
       this._resizeObs    = null;
       this._resizeRaf    = 0;
@@ -105,11 +137,19 @@
         this._initialized = true;
         this._boot();
       } else {
-        const dashAttrs = hass.states[this._dashboardEid]?.attributes;
+        const dashState = hass.states[this._dashboardEid];
+        const dashAttrs = dashState?.attributes;
+        // Battery row and flow diagram read live inverter sensors, so they are
+        // recomputed on every push (and write the DOM only when their HTML
+        // changed). The averages and generation rows read the dashboard sensor
+        // alone, so they wait for a new state object.
         this._renderBatteryRow(dashAttrs);
-        this._renderAveragesRow(dashAttrs);
-        this._renderGenerationRow(dashAttrs);
         this._renderFlowDiagram(dashAttrs);
+        if (dashState !== this._lastDashState) {
+          this._lastDashState = dashState;
+          this._renderAveragesRow(dashAttrs);
+          this._renderGenerationRow(dashAttrs);
+        }
         const panel = this.shadowRoot?.querySelector('#schedule-panel');
         if (panel?.classList.contains('open')) this._syncScheduleDrawer();
         this._maybeRefreshCharts(hass);
@@ -141,26 +181,56 @@
       const stamp = ds ? (ds.last_updated || ds.last_changed) : null;
       if (!stamp || stamp === this._lastDashStamp) return;
       this._lastDashStamp = stamp;
+      // A write that changed nothing the chart draws (a verify-loop tick only
+      // moves the timestamps) must not cost a history fetch and a rebuild.
+      if (this._chartSignature(hass) === this._lastChartSignature) return;
       clearTimeout(this._chartRefreshTimer);
       this._chartRefreshTimer = setTimeout(() => { this._render(); }, 400);
+    }
+
+    // The chart's inputs as one string: the dashboard sensor's attributes minus
+    // the one that changes on every write, plus the quarter hour that attribute
+    // falls in (the now line, the bill line and the SoC history move with it, and
+    // a prices-only install may publish nothing else that changes), plus the write
+    // times of the two other sensors the chart reads.
+    _chartSignature(hass) {
+      const ds = hass.states[this._dashboardEid];
+      if (!ds) return null;
+      const { now_ts, ...inputs } = ds.attributes || {};
+      return JSON.stringify([
+        ds.state,
+        inputs,
+        Math.floor(Number(now_ts) / CHART_NOW_BUCKET_MS),
+        hass.states[this._pricingEid]?.last_updated,
+        hass.states[this._monthlyBillEid]?.last_updated,
+      ]);
     }
 
     disconnectedCallback() {
       if (this._resizeObs) { this._resizeObs.disconnect(); this._resizeObs = null; }
       if (this._resizeRaf) { cancelAnimationFrame(this._resizeRaf); this._resizeRaf = 0; }
       if (this._chart) { this._chart.dispose(); this._chart = null; }
+      clearTimeout(this._echartsRetryTimer);
     }
 
     // ── Boot ──────────────────────────────────────────────────────────────────
 
     async _boot() {
       this._buildShell();
+      await this._loadChartsAndRender();
+    }
+
+    // Load ECharts and draw. A failed load shows its message and tries again
+    // every ECHARTS_RETRY_MS until it succeeds or the panel is detached.
+    async _loadChartsAndRender() {
       try {
         await loadECharts();
       } catch (e) {
-        this._setStatus('⚠ ' + e.message + ' — check network or install ECharts via HACS.');
+        this._setStatus('⚠ ' + e.message + ' — retrying.');
+        this._echartsRetryTimer = setTimeout(() => { this._loadChartsAndRender(); }, ECHARTS_RETRY_MS);
         return;
       }
+      this._clearStatus();
       await this._render();
     }
 
@@ -722,10 +792,19 @@
       });
     }
 
+    // Assign innerHTML only when it differs from what the element already
+    // shows. Re-creating the nodes would restart the flow arrows' CSS
+    // animation on every HA state push.
+    _setHtml(el, html) {
+      if (el._shownHtml === html) return;
+      el._shownHtml = html;
+      el.innerHTML = html;
+    }
+
     _renderBatteryRow(dashAttrs) {
       const el = this.shadowRoot.querySelector('#battery');
       if (!el) return;
-      if (!dashAttrs) { el.innerHTML = ''; return; }
+      if (!dashAttrs) { this._setHtml(el, ''); return; }
 
       // SoC and state are read live from the raw inverter sensors (every HA state
       // push) rather than the ~5-min coordinator snapshot in dashAttrs, so the row
@@ -755,14 +834,14 @@
         : '';
       const setTxt = (typeof setCap === 'number') ? `set ${setCap.toFixed(1)} kWh` : '';
 
-      el.innerHTML = `
+      this._setHtml(el, `
         <span class="label">Battery:</span>
         <span class="state ${state}">${stateLabel}</span>
         <span class="soc">${socTxt}</span>
         ${maxTxt ? `<span class="soc-max" title="Estimated peak state-of-charge for today, from the scheduler plan">${maxTxt}</span>` : ''}
         ${capTxt ? `<span class="capacity" title="Remaining / learned (estimated) usable capacity">${capTxt}</span>` : ''}
         ${setTxt ? `<span class="capacity-set" title="Configured nameplate (set) capacity">${setTxt}</span>` : ''}
-      `;
+      `);
     }
 
     // The running buy / sell price averages the plan was built with: the buy one
@@ -775,9 +854,9 @@
       const buy  = dashAttrs?.buy_average_eur_kwh;
       const sell = dashAttrs?.sell_average_eur_kwh;
       const fmt  = (v) => (typeof v === 'number' ? v.toFixed(4) : '—');
-      if (typeof buy !== 'number' && typeof sell !== 'number') { el.innerHTML = ''; return; }
+      if (typeof buy !== 'number' && typeof sell !== 'number') { this._setHtml(el, ''); return; }
 
-      el.innerHTML = `
+      this._setHtml(el, `
         <span class="label">Running avg:</span>
         <span title="Running buy-price average: the price the battery really paid charging from the grid (0.9 × previous + 0.1 × yesterday's, updated daily). Precharge buys only in slots priced under it.">
           <span class="label">buy</span> <span class="buy">${fmt(buy)}</span>
@@ -786,7 +865,7 @@
           <span class="label">sell</span> <span class="sell">${fmt(sell)}</span>
         </span>
         <span class="unit">${this._currencySymbol}/kWh</span>
-      `;
+      `);
     }
 
     // Read a single live inverter leg (kW) from dashAttrs.live_flow_sources: the
@@ -852,10 +931,10 @@
     _renderGenerationRow(dashAttrs) {
       const el = this.shadowRoot.querySelector('#generation');
       if (!el) return;
-      if (!dashAttrs) { el.innerHTML = ''; return; }
+      if (!dashAttrs) { this._setHtml(el, ''); return; }
 
       const daily = dashAttrs.forecast_daily_kwh;
-      if (!daily) { el.innerHTML = ''; return; }
+      if (!daily) { this._setHtml(el, ''); return; }
 
       const prices = dashAttrs.forecast_daily_price || {};
       const fmt = (v) => (typeof v === 'number' ? v.toFixed(2) : '—');
@@ -916,7 +995,7 @@
         return `<span class="day ${cls}">${inner}</span>`;
       });
 
-      el.innerHTML = parts.join('');
+      this._setHtml(el, parts.join(''));
     }
 
     // ── Live energy-flow readout ─────────────────────────────────────────────
@@ -995,7 +1074,7 @@
       if (!section || !el) return;
 
       const f = this._computeLiveFlows(dashAttrs);
-      if (!f) { section.style.display = 'none'; el.innerHTML = ''; return; }
+      if (!f) { section.style.display = 'none'; this._setHtml(el, ''); return; }
       section.style.display = '';
 
       const EPS     = 0.02;
@@ -1045,7 +1124,7 @@
       const lossCls  = losses  >  EPS ? 'loss' : 'idle';
       const battSub  = (soc != null) ? `${soc.toFixed(0)}%` : '';
 
-      el.innerHTML = `
+      this._setHtml(el, `
         <div class="flow-grid" role="img"
              aria-label="Live energy flow: solar and battery feed the inverter losses from above; grid feeds from the left, home draws from the right">
           <span class="fg-cell fg-solar">${node('☀', kw(solar), solarCls, '', solarArr)}</span>
@@ -1055,7 +1134,7 @@
           <span class="fg-cell fg-loss">${node('⚙', watt(losses), lossCls, '', '', 'W')}</span>
           <span class="fg-cell fg-l2h">${homeArr}</span>
           <span class="fg-cell fg-home">${node('🏠', kw(home), homeCls)}</span>
-        </div>`;
+        </div>`);
     }
 
     // ── Schedule parameters drawer ────────────────────────────────────────────
@@ -1141,14 +1220,18 @@
 
     _findEntityId(domain, matchAll) {
       if (!this._hass?.states) return null;
+      const cacheKey = `${domain}|${matchAll.join('|')}`;
+      if (this._findCache.has(cacheKey)) return this._findCache.get(cacheKey);
+      let found = null;
       // The slug may carry a device-name prefix (`switch.garadge_sunsale_load_reserve`).
       for (const eid of Object.keys(this._hass.states)) {
         if (!eid.startsWith(`${domain}.`) || !eid.includes('sunsale_')) continue;
         // When scoped to a config entry, ignore entities of sibling entries.
         if (this._entryEntityIds && !this._entryEntityIds.has(eid)) continue;
-        if (matchAll.every(m => eid.includes(m))) return eid;
+        if (matchAll.every(m => eid.includes(m))) { found = eid; break; }
       }
-      return null;
+      this._findCache.set(cacheKey, found);
+      return found;
     }
 
     // ── Per-entry entity scoping ──────────────────────────────────────────────
@@ -1162,6 +1245,13 @@
     // resolution applies — so the common single-entry case is never affected.
     _scopeEntitiesToEntry(hass) {
       const entryId = this.panel?.config?.entry_id;
+      // Rescanning every entity is wasted work on the many pushes that change
+      // none of the registries: redo it only when the entry, the registries
+      // (HA replaces the objects when they change) or the number of states did.
+      const scopeKey = [entryId, hass?.entities, hass?.devices, Object.keys(hass?.states || {}).length];
+      if (this._scopeKey && scopeKey.every((v, i) => v === this._scopeKey[i])) return;
+      this._scopeKey = scopeKey;
+      this._findCache.clear();
       let deviceIds = null;
       if (entryId && hass?.devices) {
         deviceIds = new Set();
@@ -1801,7 +1891,7 @@
       if (!dashAttrs) return slots;
       for (const f of (dashAttrs.forecast_slots || [])) {
         if (f.t >= windowStart && f.t <= windowEnd)
-          slots.set(f.t, f.forecast_kwh ?? f.forecast_w / 1000 * 0.25);
+          slots.set(f.t, f.forecast_kwh);
       }
       return slots;
     }
@@ -1941,6 +2031,7 @@
       // until the coordinator pushes the next one.
       const ds = this._hass.states[this._dashboardEid];
       this._lastDashStamp = ds ? (ds.last_updated || ds.last_changed) : null;
+      this._lastChartSignature = this._chartSignature(this._hass);
       const socEntityId   = dashAttrs?.battery_soc_entity_id || '';
       const history       = await this._fetchHistory(windowStart, socEntityId);
       const pricingSlots  = this._readPricingSlots(windowEnd);
@@ -2523,14 +2614,7 @@
             color:    '#aaa',
             fontSize: 10,
             rotate:   -30,
-            formatter: (val) => {
-              const d = new Date(val);
-              const dd  = String(d.getDate()).padStart(2, '0');
-              const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getMonth()];
-              const hh  = String(d.getHours()).padStart(2, '0');
-              const mm  = String(d.getMinutes()).padStart(2, '0');
-              return `${dd} ${mon} ${hh}:${mm}`;
-            },
+            formatter: formatStamp,
           },
         },
         // Six y-axes, banded into vertical thirds (see bandAxis above):
@@ -2632,10 +2716,7 @@
             if (hoveredX == null) return '';
             const xMs   = typeof hoveredX === 'number' ? hoveredX : new Date(hoveredX).getTime();
             const slotT = Math.floor(xMs / SLOT_MS) * SLOT_MS;
-            const timeStr = new Date(xMs).toLocaleString([], {
-              day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
-              hour12: false,
-            });
+            const timeStr = formatStamp(xMs);
             const lines = [];
 
             const buyPt = findSteplineAt(buyData, xMs);

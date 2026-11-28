@@ -7,6 +7,8 @@ These tests pin that math against the live behaviour so the two paths can't
 drift, and cover the forward-fill union-timeline composition + the merge.
 """
 import asyncio
+import sys
+import types
 from datetime import UTC, datetime, timedelta
 
 import custom_components.sun_sale.inbound.observer.recorder_resample as rr
@@ -17,9 +19,9 @@ from custom_components.sun_sale.contract.models import (
     PvPowerReading,
 )
 from custom_components.sun_sale.inbound.observer.derived import (
-    _consumption_extract,
-    _losses_extract,
     build_derived_power_sample,
+    consumption_kw,
+    losses_kw,
 )
 from custom_components.sun_sale.inbound.observer.recorder_resample import (
     RecorderResampler,
@@ -138,8 +140,8 @@ def test_build_derived_matches_live_composition_solis():
     assert s.battery_kw_signed == live.battery_kw_signed == -2.5
 
     # The downstream extracts agree too.
-    assert _consumption_extract(s) == _consumption_extract(live)
-    assert _losses_extract(s) == _losses_extract(live)
+    assert consumption_kw(s) == consumption_kw(live)
+    assert losses_kw(s) == losses_kw(live)
 
 
 def test_build_derived_forward_fills_union_timeline():
@@ -266,7 +268,7 @@ def test_resampler_trims_to_window(monkeypatch):
 
 
 def test_resampler_overlap_recovers_failed_cycle(monkeypatch):
-    """A cycle that fetched nothing (recorder hiccup) is healed by the next overlap."""
+    """A row committed after the previous fetch ran is picked up by the next fetch's overlap."""
     data = {"sensor.pv": [(_m(0), 1000.0, "W"), (_m(12), 1200.0, "W"), (_m(25), 2500.0, "W")]}
     calls: list = []
     _patch_fetch(monkeypatch, data, calls)
@@ -295,3 +297,61 @@ def test_resampler_omits_streams_without_data(monkeypatch):
     r = RecorderResampler(_pv_only_sources())
     out = asyncio.run(r.update(None, _m(0), _m(30)))
     assert out == {}
+
+
+# --- A failing recorder is not a recorded gap --------------------------------
+
+class _FakeRecorder:
+    """Stand-in for HA's recorder: serves ``rows`` unless ``failing`` is set."""
+
+    def __init__(self, rows: list) -> None:
+        self.rows = rows
+        self.failing = False
+
+    def install(self, monkeypatch) -> None:
+        """Make ``fetch_series`` import this fake as ``homeassistant.components.recorder``."""
+        def state_changes_during_period(hass, start, end, entity_id):
+            states = [
+                types.SimpleNamespace(state=str(v), last_updated=ts, attributes={"unit_of_measurement": "W"})
+                for (ts, v) in self.rows if start <= ts <= end
+            ]
+            return {entity_id: states}
+
+        async def add_executor_job(fn, *args):
+            if self.failing:
+                raise RuntimeError("database is locked")
+            return fn(*args)
+
+        recorder = types.ModuleType("homeassistant.components.recorder")
+        recorder.get_instance = lambda hass: types.SimpleNamespace(async_add_executor_job=add_executor_job)
+        history = types.ModuleType("homeassistant.components.recorder.history")
+        history.state_changes_during_period = state_changes_during_period
+        monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", recorder)
+        monkeypatch.setitem(sys.modules, "homeassistant.components.recorder.history", history)
+
+
+def test_resampler_recovers_rows_lost_to_an_outage_longer_than_the_overlap(monkeypatch):
+    """Rows written while the recorder errored for 30 minutes are read once it answers again."""
+    recorder = _FakeRecorder([(_m(0), 1000.0), (_m(12), 1200.0), (_m(22), 2200.0), (_m(35), 3500.0)])
+    recorder.install(monkeypatch)
+    r = RecorderResampler(_pv_only_sources())
+
+    asyncio.run(r.update(None, _m(0), _m(5)))
+    recorder.failing = True
+    for minute in (10, 15, 20, 25, 30):
+        asyncio.run(r.update(None, _m(0), _m(minute)))
+    recorder.failing = False
+    out = asyncio.run(r.update(None, _m(0), _m(40)))
+
+    assert [x.timestamp for x in out["pv"]] == [_m(0), _m(12), _m(22), _m(35)]
+
+
+def test_resampler_keeps_what_it_buffered_while_the_recorder_errors(monkeypatch):
+    """A failing fetch leaves the earlier rows in the readings rather than blanking them."""
+    recorder = _FakeRecorder([(_m(0), 1000.0)])
+    recorder.install(monkeypatch)
+    r = RecorderResampler(_pv_only_sources())
+    asyncio.run(r.update(None, _m(0), _m(5)))
+    recorder.failing = True
+    out = asyncio.run(r.update(None, _m(0), _m(10)))
+    assert [x.power_w for x in out["pv"]] == [1000.0]

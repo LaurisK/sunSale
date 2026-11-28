@@ -1,7 +1,7 @@
 """Tests for inbound/observer/bake_in.py — pure Python."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from custom_components.sun_sale.contract.const import (
@@ -48,6 +48,7 @@ class _Slot:
 @dataclass(frozen=True)
 class _State:
     state: str
+    attributes: dict = field(default_factory=dict)
 
 
 class _Hass:

@@ -9,17 +9,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .contract.const import (
-    DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID,
-    DEFAULT_SCHEDULE_ALLOW_FEED_IN,
-    DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
-    DEFAULT_SCHEDULE_DISCHARGE_GATE,
-    DEFAULT_SCHEDULE_FEED_IN_FLOOR,
-    DEFAULT_SCHEDULE_LOAD_RESERVE,
-    DEFAULT_SCHEDULE_PRECHARGE,
-    DEFAULT_SCHEDULE_USE_STANDBY,
-    DOMAIN,
-)
+from .contract.const import DOMAIN
 from .orchestration.coordinator import SunSaleCoordinator
 
 
@@ -53,14 +43,17 @@ class _SunSaleSwitchBase(CoordinatorEntity, RestoreEntity, SwitchEntity):
     """Common scaffolding for sunSale switches that mirror a coordinator flag.
 
     Subclasses set ``_attr_name``, ``_attr_icon``, ``_unique_suffix`` (used to
-    build the entity unique_id), ``_coord_attr`` (name of the bool attribute on
-    the coordinator), and ``_default_on`` (state assumed on first install when
-    nothing is restored).
+    build the entity unique_id) and ``_flag`` (name of the bool field it mirrors
+    on :attr:`_owner`). First install keeps the flag's own default.
     """
 
     _unique_suffix: str = ""
-    _coord_attr: str = ""
-    _default_on: bool = False
+    _flag: str = ""
+
+    @property
+    def _owner(self) -> object:
+        """Return the object holding the flag: the coordinator's schedule knobs."""
+        return self.coordinator.knobs
 
     def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
         """Initialise the switch and pin its unique_id to the config entry.
@@ -77,14 +70,13 @@ class _SunSaleSwitchBase(CoordinatorEntity, RestoreEntity, SwitchEntity):
         """Restore the persisted on/off state when available.
 
         HA may restore the entity with ``unknown``/``unavailable`` during boot
-        — those states carry no policy decision, so we keep the coordinator's
-        init default (which already mirrors the class ``_default_on``) instead
-        of forcing the flag to False.
+        — those states carry no policy decision, so we keep the flag's default
+        instead of forcing it to False.
         """
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state in (STATE_ON, STATE_OFF):
-            setattr(self.coordinator, self._coord_attr, last.state == STATE_ON)
+            setattr(self._owner, self._flag, last.state == STATE_ON)
 
     @property
     def device_info(self) -> dict:
@@ -98,16 +90,16 @@ class _SunSaleSwitchBase(CoordinatorEntity, RestoreEntity, SwitchEntity):
     @property
     def is_on(self) -> bool:
         """Return the current value of the backing coordinator flag."""
-        return bool(getattr(self.coordinator, self._coord_attr))
+        return bool(getattr(self._owner, self._flag))
 
     async def async_turn_on(self, **kwargs) -> None:
         """Flip the backing flag on and push the new state to HA."""
-        setattr(self.coordinator, self._coord_attr, True)
+        setattr(self._owner, self._flag, True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
         """Flip the backing flag off and push the new state to HA."""
-        setattr(self.coordinator, self._coord_attr, False)
+        setattr(self._owner, self._flag, False)
         self.async_write_ha_state()
 
 
@@ -121,8 +113,12 @@ class AutomationSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Automation"
     _attr_icon = "mdi:auto-fix"
     _unique_suffix = "enabled"
-    _coord_attr = "automation_enabled"
-    _default_on = False
+    _flag = "automation_enabled"
+
+    @property
+    def _owner(self) -> object:
+        """Return the coordinator itself: automation is not a schedule knob."""
+        return self.coordinator
 
 
 class UseStandbySwitch(_SunSaleSwitchBase):
@@ -136,8 +132,7 @@ class UseStandbySwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Use Standby"
     _attr_icon = "mdi:battery-clock"
     _unique_suffix = "use_standby"
-    _coord_attr = "use_standby"
-    _default_on = DEFAULT_SCHEDULE_USE_STANDBY
+    _flag = "use_standby"
 
 
 class AllowGridChargingSwitch(_SunSaleSwitchBase):
@@ -151,8 +146,7 @@ class AllowGridChargingSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Allow Grid Charging"
     _attr_icon = "mdi:transmission-tower-import"
     _unique_suffix = "allow_grid_charging"
-    _coord_attr = "allow_grid_charging"
-    _default_on = DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING
+    _flag = "allow_grid_charging"
 
 
 class AllowFeedInSwitch(_SunSaleSwitchBase):
@@ -166,8 +160,7 @@ class AllowFeedInSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Allow Feed-In"
     _attr_icon = "mdi:transmission-tower-export"
     _unique_suffix = "allow_feed_in"
-    _coord_attr = "allow_feed_in"
-    _default_on = DEFAULT_SCHEDULE_ALLOW_FEED_IN
+    _flag = "allow_feed_in"
 
 
 class AllowDischargeToGridSwitch(_SunSaleSwitchBase):
@@ -181,8 +174,7 @@ class AllowDischargeToGridSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Allow Discharge to Grid"
     _attr_icon = "mdi:battery-arrow-up"
     _unique_suffix = "allow_discharge_to_grid"
-    _coord_attr = "allow_discharge_to_grid"
-    _default_on = DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID
+    _flag = "allow_discharge_to_grid"
 
 
 class LoadReserveSwitch(_SunSaleSwitchBase):
@@ -198,8 +190,7 @@ class LoadReserveSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Load Reserve"
     _attr_icon = "mdi:home-battery"
     _unique_suffix = "load_reserve"
-    _coord_attr = "load_reserve_enabled"
-    _default_on = DEFAULT_SCHEDULE_LOAD_RESERVE
+    _flag = "load_reserve_enabled"
 
 
 class DischargeGateSwitch(_SunSaleSwitchBase):
@@ -219,8 +210,7 @@ class DischargeGateSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Discharge Above Average"
     _attr_icon = "mdi:battery-arrow-up-outline"
     _unique_suffix = "discharge_gate"
-    _coord_attr = "discharge_gate_enabled"
-    _default_on = DEFAULT_SCHEDULE_DISCHARGE_GATE
+    _flag = "discharge_gate_enabled"
 
 
 class FeedInFloorSwitch(_SunSaleSwitchBase):
@@ -238,8 +228,7 @@ class FeedInFloorSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Feed-in Above Average"
     _attr_icon = "mdi:transmission-tower-export"
     _unique_suffix = "feed_in_floor"
-    _coord_attr = "feed_in_floor_enabled"
-    _default_on = DEFAULT_SCHEDULE_FEED_IN_FLOOR
+    _flag = "feed_in_floor_enabled"
 
 
 class PrechargeSwitch(_SunSaleSwitchBase):
@@ -259,5 +248,4 @@ class PrechargeSwitch(_SunSaleSwitchBase):
     _attr_name = "sunSale Precharge Below Average"
     _attr_icon = "mdi:battery-plus-outline"
     _unique_suffix = "precharge"
-    _coord_attr = "precharge_enabled"
-    _default_on = DEFAULT_SCHEDULE_PRECHARGE
+    _flag = "precharge_enabled"

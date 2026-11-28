@@ -6,17 +6,47 @@ one shared file.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any, Generic, TypeVar
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from ..contract.const import DOMAIN, STORE_SAVE_DELAY_SECONDS
+from ..contract.const import (
+    DOMAIN,
+    STORAGE_VERSION,
+    STORE_SAVE_DELAY_SECONDS,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 T = TypeVar("T")
 JSONDict = dict[str, Any]
+
+
+REJECTED_KEY_SUFFIX = "_rejected"
+
+
+class StoreReadError(Exception):
+    """The storage layer could not read a store file (I/O error, unmigratable version).
+
+    Raised instead of treating the file as empty: an empty start would be saved
+    over the good file on the next cycle. Setup turns it into a retry.
+    """
+
+
+def rejected_storage_key(base_key: str) -> str:
+    """Return the base key under which a payload the codec rejected is kept.
+
+    Args:
+        base_key: The domain-global base key of the store (``f"{DOMAIN}_..."``).
+
+    Returns:
+        The domain-global base key of the sibling store holding the rejected copy.
+    """
+    return f"{base_key}{REJECTED_KEY_SUFFIX}"
 
 
 def entry_storage_key(entry_id: str, base_key: str) -> str:
@@ -34,6 +64,57 @@ def entry_storage_key(entry_id: str, base_key: str) -> str:
         The per-entry storage key.
     """
     return base_key.replace(f"{DOMAIN}_", f"{DOMAIN}_{entry_id}_", 1)
+
+
+async def remove_stores(
+    hass: HomeAssistant, entry_id: str, base_keys: Iterable[str],
+) -> None:
+    """Delete the entry's store file for every base key.
+
+    Idempotent: a file that is already gone is a no-op. A failure is logged and
+    never raised, so a stale file can never block setup or entry removal.
+
+    Args:
+        hass: Home Assistant instance.
+        entry_id: Config entry whose per-entry store files are removed.
+        base_keys: Domain-global base keys (``f"{DOMAIN}_..."``) to remove.
+    """
+    for base_key in base_keys:
+        key = entry_storage_key(entry_id, base_key)
+        try:
+            await Store(hass, STORAGE_VERSION, key).async_remove()
+        except Exception:
+            _LOGGER.warning("Could not remove store %s", key, exc_info=True)
+
+
+def decode_rows(rows: Any, decode: Callable[[Any], T], what: str) -> list[T]:
+    """Decode a stored list row by row, dropping the rows that cannot be decoded.
+
+    A container that is not a list (missing, null, a dict) is an empty list. The
+    dropped rows are counted in one warning, so a systematic schema break is
+    visible instead of silently losing history.
+
+    Args:
+        rows: The stored container, as read from the payload.
+        decode: Builds one value from one stored row; raises ``KeyError``,
+            ``ValueError``, ``TypeError`` or ``AttributeError`` for a bad row.
+        what: Name of the rows, for the warning.
+
+    Returns:
+        The decoded rows, in stored order.
+    """
+    if not isinstance(rows, list):
+        return []
+    decoded: list[T] = []
+    dropped = 0
+    for row in rows:
+        try:
+            decoded.append(decode(row))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            dropped += 1
+    if dropped:
+        _LOGGER.warning("Dropped %d malformed %s row(s) from stored data", dropped, what)
+    return decoded
 
 
 class PersistentStore(Generic[T]):
@@ -67,11 +148,17 @@ class PersistentStore(Generic[T]):
         save_delay: float = STORE_SAVE_DELAY_SECONDS,
     ) -> None:
         """Initialise store with serialisation callbacks; does not perform I/O."""
+        self._hass = hass
+        self._version = version
+        self._key = key
         self._store: Store = Store(hass, version, key)
         self._serialize = serialize
         self._deserialize = deserialize
         self._save_delay = save_delay
         self._value: T | None = None
+        # True from a delayed save until its write runs or flush writes it:
+        # the one state in which the cache holds something the disk does not.
+        self._write_pending = False
 
     @property
     def value(self) -> T | None:
@@ -81,14 +168,63 @@ class PersistentStore(Generic[T]):
     async def load(self) -> T | None:
         """Load from disk, deserialise, cache, and return.
 
+        A payload the codec rejects (written by another release in another
+        shape) starts the store from nothing, like a first install, after one
+        copy of the raw payload is written to the sibling ``<key>_rejected``
+        store: the next save replaces the file, and the copy is what a downgrade
+        can restore. A file the storage layer cannot read at all is a different
+        case: the data may be fine, so the error propagates and nothing
+        overwrites it.
+
         Returns:
-            Deserialised value, or None if the store is empty.
+            Deserialised value, or None if the store is empty or its payload
+            was rejected.
+
+        Raises:
+            StoreReadError: When the storage layer cannot read the file.
         """
-        raw = await self._store.async_load()
+        try:
+            raw = await self._store.async_load()
+        except Exception as exc:
+            raise StoreReadError(f"Store {self._key} cannot be read: {exc!r}") from exc
         if raw is None:
             return None
-        self._value = self._deserialize(raw)
+        try:
+            self._value = self._deserialize(raw)
+        except Exception:
+            _LOGGER.warning(
+                "Store %s holds a payload this release cannot decode; starting from "
+                "its default and keeping the payload in %s%s",
+                self._key, self._key, REJECTED_KEY_SUFFIX, exc_info=True,
+            )
+            self._value = None
+            await self._keep_rejected(raw)
         return self._value
+
+    async def _keep_rejected(self, raw: Any) -> None:
+        """Write the raw payload to the ``_rejected`` sibling store; never raises."""
+        key = f"{self._key}{REJECTED_KEY_SUFFIX}"
+        try:
+            await Store(self._hass, self._version, key).async_save(raw)
+        except Exception:
+            _LOGGER.warning("Could not keep the rejected payload of %s", self._key, exc_info=True)
+
+    async def flush(self) -> None:
+        """Write the cached value now if a delayed save is still pending.
+
+        Called at unload so a save made within the debounce window is not lost on
+        a reload, and cannot recreate a file that entry removal deletes next. A
+        store with no pending save writes nothing: the disk already holds its
+        value, and rewriting it on every unload and every failed setup retry
+        would be pure flash wear. Never raises.
+        """
+        if self._value is None or not self._write_pending:
+            return
+        try:
+            await self._store.async_save(self._serialize(self._value))
+            self._write_pending = False
+        except Exception:
+            _LOGGER.warning("Could not flush store %s", self._key, exc_info=True)
 
     async def save(self, value: T) -> None:
         """Update the in-memory cache and persist the value.
@@ -107,9 +243,15 @@ class PersistentStore(Generic[T]):
         """
         self._value = value
         if self._save_delay > 0:
-            self._store.async_delay_save(lambda: self._serialize(value), self._save_delay)
+            def _data_at_write_time() -> JSONDict:
+                self._write_pending = False
+                return self._serialize(value)
+
+            self._write_pending = True
+            self._store.async_delay_save(_data_at_write_time, self._save_delay)
         else:
             await self._store.async_save(self._serialize(value))
+            self._write_pending = False
 
     async def append_and_trim(
         self,

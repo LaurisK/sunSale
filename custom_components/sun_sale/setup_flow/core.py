@@ -29,6 +29,7 @@ from ..contract.const import (
     DEFAULT_INVERTER_MAX_POWER_KW,
     DEFAULT_PRICE_LEVEL_SHARE_PCT,
     DEFAULT_PRICE_SOURCE,
+    DOMAIN,
     ENERGY_DYNAMIC,
     FORMULA_ENERGY,
     FORMULA_SCHEDULES,
@@ -39,10 +40,10 @@ from ..contract.install_capabilities import (
     CAP_SOLAR_FORECAST,
     resolve_install_capabilities,
 )
+from ..contract.models import InverterPlatform
 from ..inbound.forecast_resolver import manual_forecast_entities
 from ..inbound.platform_profiles import config_entry_key, profile_for
-from ..outbound.inverter import InverterPlatform
-from ..pipeline.tariff import default_formula_config, price_config, schedule_keys
+from ..inbound.tariff import default_formula_config, price_config, schedule_keys
 from .fields import GO_TO, SAVE, next_options, with_next
 from .inverter import PROFILE_PLATFORMS, SOURCE_ENERGY_KEYS, SOURCE_POWER_KEYS, platform_label
 from .prices import PRICE_SOURCE_SHORT_LABELS
@@ -154,25 +155,83 @@ class HubCore:
             return ""
         return device.name_by_user or device.name or ""
 
-    def _auto_mapping(self) -> tuple[str, str] | None:
+    @staticmethod
+    def _vendor_domain_and_key(platform: str | None) -> tuple[str, str] | None:
+        """Return ``(vendor config-entry domain, config key)`` for a platform, or None.
+
+        Args:
+            platform: The platform value; None or one with no vendor config entry gives None.
+        """
+        if platform == InverterPlatform.SOLIS.value:
+            return "solis_modbus", CONF_SOLIS_CONFIG_ENTRY_ID
+        if platform in PROFILE_PLATFORMS:
+            profile = profile_for(InverterPlatform(platform))
+            if profile is None or not profile.config_entry_domain:
+                return None
+            return profile.config_entry_domain, config_entry_key(profile.platform)
+        return None
+
+    def _auto_mapping(self, platform: str | None = None) -> tuple[str, str] | None:
         """Return ``(config key, entry id)`` when the platform's inverter is auto-detected.
 
         Solis and the profile platforms with a vendor config-entry domain are
         auto-detected when exactly one such entry exists; there is then nothing
         to map by hand.
+
+        Args:
+            platform: The platform to detect for; the chosen one when omitted.
         """
-        platform = self._platform()
-        if platform == InverterPlatform.SOLIS.value:
-            domain, key = "solis_modbus", CONF_SOLIS_CONFIG_ENTRY_ID
-        elif platform in PROFILE_PLATFORMS:
-            profile = profile_for(InverterPlatform(platform))
-            if profile is None or not profile.config_entry_domain:
-                return None
-            domain, key = profile.config_entry_domain, config_entry_key(profile.platform)
-        else:
+        vendor = self._vendor_domain_and_key(platform or self._platform())
+        if vendor is None:
             return None
+        domain, key = vendor
         entries = self.hass.config_entries.async_entries(domain)  # type: ignore[attr-defined]
         return (key, entries[0].entry_id) if len(entries) == 1 else None
+
+    def _own_entry_id(self) -> str | None:
+        """Return the id of the entry this flow edits, None while creating one."""
+        return None
+
+    def _inverter_held_elsewhere(self, key: str, vendor_entry_id: str) -> bool:
+        """Return True when this flow would hand an inverter to a second sunSale entry.
+
+        Two entries dispatching to one inverter fight over its registers, so a
+        vendor config entry already stored by another sunSale entry is refused.
+        A value this flow's own data already holds is not a change and passes,
+        which keeps an entry that predates this check editable.
+
+        Args:
+            key: The storage key of the vendor config-entry id (``solis_config_entry_id`` ...).
+            vendor_entry_id: The vendor config entry about to be stored.
+        """
+        if vendor_entry_id == self._data.get(key):
+            return False
+        own = self._own_entry_id()
+        return any(
+            entry.entry_id != own and self._entry_holds(entry, key, vendor_entry_id)
+            for entry in self.hass.config_entries.async_entries(DOMAIN)  # type: ignore[attr-defined]
+        )
+
+    def _entry_holds(self, entry: Any, key: str, vendor_entry_id: str) -> bool:
+        """Return True when a sunSale entry controls the vendor entry through ``key``.
+
+        An entry that switched platform keeps the previous platform's vendor key
+        in its data; that key controls nothing, so it does not count. An entry
+        that names no platform is counted, to stay on the side of refusing.
+
+        Args:
+            entry: The other sunSale config entry.
+            key: The storage key of the vendor config-entry id.
+            vendor_entry_id: The vendor config entry about to be stored.
+        """
+        merged = {**entry.data, **entry.options}
+        if merged.get(key) != vendor_entry_id:
+            return False
+        platform = merged.get(CONF_INVERTER_PLATFORM)
+        if platform is None:
+            return True
+        vendor = self._vendor_domain_and_key(platform)
+        return vendor is not None and vendor[1] == key
 
     def _required_pages(self, section: str) -> list[str]:
         """Return the pages a section needs before it is complete.
@@ -274,7 +333,10 @@ class HubCore:
                 return fees_summary(formula)
             return schedule_summary(formula, SCHEDULE_PAGES[page][1])
         if page == PAGE_PRICE_FORECAST:
-            return f"weather {d[CONF_WEATHER_ENTITY]}" if d.get(CONF_WEATHER_ENTITY) else "no weather"
+            weather = d.get(CONF_WEATHER_ENTITY)
+            if weather == "":
+                return "no weather"
+            return f"weather {weather}" if weather else "weather detected automatically"
         if page == PAGE_PRICE_LEVELS:
             cheap = d.get(CONF_PRICE_LEVEL_CHEAP_SHARE, DEFAULT_PRICE_LEVEL_SHARE_PCT)
             expensive = d.get(CONF_PRICE_LEVEL_EXPENSIVE_SHARE, DEFAULT_PRICE_LEVEL_SHARE_PCT)

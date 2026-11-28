@@ -104,8 +104,9 @@ def build_forecast_error_series(
 ) -> ForecastErrorSeries:
     """Align forecast and observed slots by (start, end) and compute error statistics.
 
-    Unmatched forecast slots (no corresponding observation) receive sentinel
-    values of -1.0 so the chart can render "no data yet" for future slots.
+    Unmatched forecast slots (no corresponding observation) and the slot still
+    running (it ends after ``now``, so its observation is partial) receive
+    sentinel values of -1.0 so the chart can render "no data yet".
 
     Slots that ran under a no-export regime and under-generated are marked
     ``censored`` (see ``_NO_EXPORT_MODES``): their observed/error values are
@@ -138,7 +139,9 @@ def build_forecast_error_series(
     matched = 0
     for fc in forecast.slots:
         obs_kwh = observed_by_key.get((fc.start, fc.end))
-        if obs_kwh is None:
+        # A slot still running holds only the energy observed up to ``now``;
+        # against its full forecast that reads as a large under-generation.
+        if obs_kwh is None or fc.end > now:
             slots.append(ForecastErrorSlot(
                 start=fc.start,
                 end=fc.end,

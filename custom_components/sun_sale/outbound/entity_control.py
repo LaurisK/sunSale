@@ -50,13 +50,13 @@ from ..contract.models import (
     UNKNOWN_LIMIT,
     InverterCapability,
     InverterModeReading,
+    InverterPlatform,
     Limit,
     StorageMode,
 )
 from ..ha_state import available_state, read_float_state
 from .driver import ControlRow, ControlStatus
 from .heartbeat import Heartbeat
-from .inverter import InverterPlatform
 
 _LOGGER = logging.getLogger(__name__)
 

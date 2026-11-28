@@ -21,12 +21,12 @@ from custom_components.sun_sale.contract.models import (
 from custom_components.sun_sale.inbound.observer.derived import (
     CONSUMPTION_SIDE_ID,
     LOSSES_SIDE_ID,
-    _consumption_extract,
-    _losses_extract,
     build_derived_engine,
     build_derived_power_sample,
     build_observed_consumption_series,
     build_observed_losses_series,
+    consumption_kw,
+    losses_kw,
 )
 from custom_components.sun_sale.inbound.pricing import build_price_series
 from tests.conftest import BASE_DT, default_tariff_config
@@ -82,7 +82,7 @@ def test_consumption_solar_excess_exporting():
     Expected: 5 + 0 + (−2) = 3 kW home consumption.
     """
     s = _sample(NOW, ac=5.0, bu=0.0, gn=-2.0)
-    assert _consumption_extract(s) == pytest.approx(3.0)
+    assert consumption_kw(s) == pytest.approx(3.0)
 
 
 def test_consumption_grid_import_home_load():
@@ -91,7 +91,7 @@ def test_consumption_grid_import_home_load():
     AC_port=0, backup=0, grid_net=+4 (import).
     """
     s = _sample(NOW, ac=0.0, bu=0.0, gn=4.0)
-    assert _consumption_extract(s) == pytest.approx(4.0)
+    assert consumption_kw(s) == pytest.approx(4.0)
 
 
 def test_consumption_backup_supplies_during_outage():
@@ -100,13 +100,13 @@ def test_consumption_backup_supplies_during_outage():
     AC_port=0, backup=2, grid_net=0.
     """
     s = _sample(NOW, ac=0.0, bu=2.0, gn=0.0)
-    assert _consumption_extract(s) == pytest.approx(2.0)
+    assert consumption_kw(s) == pytest.approx(2.0)
 
 
 def test_consumption_clamps_at_zero_for_signed_inconsistency():
     """Cross-cycle inconsistency that would yield a negative is clamped."""
     s = _sample(NOW, ac=1.0, bu=0.0, gn=-3.0)
-    assert _consumption_extract(s) == pytest.approx(0.0)
+    assert consumption_kw(s) == pytest.approx(0.0)
 
 
 def test_losses_solar_charging_battery_no_export():
@@ -115,7 +115,7 @@ def test_losses_solar_charging_battery_no_export():
     losses = solar − battery − ac − backup = 5 − 2 − 3 − 0 = 0.
     """
     s = _sample(NOW, sol=5.0, bat=2.0, ac=3.0, bu=0.0)
-    assert _losses_extract(s) == pytest.approx(0.0)
+    assert losses_kw(s) == pytest.approx(0.0)
 
 
 def test_losses_discharging_to_home_no_solar():
@@ -124,7 +124,7 @@ def test_losses_discharging_to_home_no_solar():
     losses = solar − battery − ac − backup = 0 − (−2) − 2 − 0 = 0.
     """
     s = _sample(NOW, sol=0.0, bat=-2.0, ac=2.0, bu=0.0)
-    assert _losses_extract(s) == pytest.approx(0.0)
+    assert losses_kw(s) == pytest.approx(0.0)
 
 
 def test_losses_with_real_inverter_efficiency():
@@ -134,13 +134,13 @@ def test_losses_with_real_inverter_efficiency():
     loss, not a sign-error spike.
     """
     s = _sample(NOW, sol=5.0, bat=2.0, ac=2.9, bu=0.0)
-    assert _losses_extract(s) == pytest.approx(0.1)
+    assert losses_kw(s) == pytest.approx(0.1)
 
 
 def test_losses_clamps_at_zero_for_signed_inconsistency():
     """A spurious negative result (sensor lag) is clamped to 0."""
     s = _sample(NOW, sol=0.0, bat=0.0, ac=2.0, bu=0.0)
-    assert _losses_extract(s) == pytest.approx(0.0)
+    assert losses_kw(s) == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -353,3 +353,20 @@ def test_slots_include_yesterday_window():
     assert yest_slot.consumed_kwh == pytest.approx(2.0)
     assert today_slot.consumed_kwh == pytest.approx(1.5)
     assert series.total_yesterday_kwh == pytest.approx(2.0, abs=1e-3)
+
+
+def test_consumption_series_weighs_a_held_load_by_how_long_it_was_held():
+    """Change-only samples: 10 kW held 50 min then 0.5 kW for the last 10 min -> 8.5 kW x 1 h."""
+    hour = NOW.replace(hour=10)
+    samples = (
+        _sample(hour, ac=10.0),
+        _sample(hour + timedelta(minutes=50), ac=0.5),
+        _sample(hour + timedelta(minutes=55), ac=0.5),
+    )
+    series = build_observed_consumption_series(
+        DerivedPowerHistory(samples=samples),
+        _hourly_72h_price_series().slots,
+        now=NOW.replace(hour=13),
+    )
+    slot = next(s for s in series.slots if s.start == hour)
+    assert slot.consumed_kwh == pytest.approx((10.0 * 50 + 0.5 * 10) / 60, abs=1e-4)

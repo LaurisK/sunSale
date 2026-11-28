@@ -17,12 +17,13 @@ from custom_components.sun_sale.number import (
     ProfitabilityTiltAlphaNumber,
     TerminalValueDiscountNumber,
 )
+from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 
 
 def _make_number(cls, attr: str, initial: float):
-    """Construct a Number entity bound to a MagicMock coordinator."""
+    """Construct a Number entity bound to a coordinator holding real ScheduleKnobs."""
     coord = MagicMock()
-    setattr(coord, attr, initial)
+    coord.knobs = ScheduleKnobs(**{attr: initial})
     entry = MagicMock()
     entry.entry_id = "test_entry"
     return cls(coord, entry), coord
@@ -65,7 +66,7 @@ def test_native_value_mirrors_coordinator(cls, attr, suffix, initial):
 async def test_set_native_value_writes_to_coordinator(cls, attr):
     n, coord = _make_number(cls, attr, 0.0)
     await n.async_set_native_value(0.25)
-    assert getattr(coord, attr) == pytest.approx(0.25)
+    assert getattr(coord.knobs, attr) == pytest.approx(0.25)
 
 
 @pytest.mark.parametrize(
@@ -73,7 +74,7 @@ async def test_set_native_value_writes_to_coordinator(cls, attr):
     [ModeChangePenaltyNumber, ProfitabilityTiltAlphaNumber, TerminalValueDiscountNumber],
 )
 def test_device_info_groups_under_sunsale(cls):
-    n, _ = _make_number(cls, "x", 0.0)
+    n, _ = _make_number(cls, cls._knob, 0.0)
     info = n.device_info
     assert any("sun_sale" in str(ident) for ident in info["identifiers"])
 
@@ -94,7 +95,7 @@ async def test_restore_unknown_state_preserves_default(monkeypatch):
     monkeypatch.setattr(n, "async_get_last_state", _fake_last_state)
     await n.async_added_to_hass()
 
-    assert coord.mode_change_penalty_eur_per_kwh == pytest.approx(0.005)
+    assert coord.knobs.mode_change_penalty_eur_per_kwh == pytest.approx(0.005)
 
 
 async def test_restore_non_numeric_state_preserves_default(monkeypatch):
@@ -108,7 +109,7 @@ async def test_restore_non_numeric_state_preserves_default(monkeypatch):
     monkeypatch.setattr(n, "async_get_last_state", _fake_last_state)
     await n.async_added_to_hass()
 
-    assert coord.profitability_tilt_alpha == pytest.approx(0.5)
+    assert coord.knobs.profitability_tilt_alpha == pytest.approx(0.5)
 
 
 async def test_restore_numeric_state_overrides_default(monkeypatch):
@@ -122,7 +123,7 @@ async def test_restore_numeric_state_overrides_default(monkeypatch):
     monkeypatch.setattr(n, "async_get_last_state", _fake_last_state)
     await n.async_added_to_hass()
 
-    assert coord.terminal_value_discount == pytest.approx(0.25)
+    assert coord.knobs.terminal_value_discount == pytest.approx(0.25)
 
 
 def test_load_reserve_knob_bounds():
@@ -143,7 +144,7 @@ def test_overfill_boost_knob_is_a_percentage_defaulting_to_twenty():
         boost._attr_native_min_value, boost._attr_native_max_value, boost._attr_native_step,
     ) == (0.0, 100.0, 5)
     assert boost._attr_native_unit_of_measurement == "%"
-    assert boost._default_value == 20.0
+    assert ScheduleKnobs().overfill_boost_pct == 20.0
 
 
 def test_precharge_knobs_span_a_week_and_a_percent_scale():
@@ -153,12 +154,12 @@ def test_precharge_knobs_span_a_week_and_a_percent_scale():
     assert (
         days._attr_native_min_value, days._attr_native_max_value, days._attr_native_step,
     ) == (1, 7, 1)
-    assert days._default_value == 3
+    assert ScheduleKnobs().precharge_days == 3
     assert (
         target._attr_native_min_value, target._attr_native_max_value, target._attr_native_step,
     ) == (10.0, 100.0, 5)
     assert target._attr_native_unit_of_measurement == "%"
-    assert target._default_value == 80.0
+    assert ScheduleKnobs().precharge_target_soc_pct == 80.0
 
 
 def test_precharge_haircut_is_a_percent_that_defaults_to_trusting_the_forecast():
@@ -168,4 +169,4 @@ def test_precharge_haircut_is_a_percent_that_defaults_to_trusting_the_forecast()
         haircut._attr_native_min_value, haircut._attr_native_max_value, haircut._attr_native_step,
     ) == (0.0, 50.0, 5)
     assert haircut._attr_native_unit_of_measurement == "%"
-    assert haircut._default_value == 0.0
+    assert ScheduleKnobs().precharge_haircut_pct == 0.0

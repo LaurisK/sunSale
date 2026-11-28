@@ -103,7 +103,6 @@ SENSOR = EntitySelector(EntitySelectorConfig(domain="sensor"))
 SENSOR_POWER = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="power"))
 SENSOR_SOC = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="battery"))
 SENSOR_ENERGY = EntitySelector(EntitySelectorConfig(domain="sensor", device_class=["energy", "power"]))
-SENSOR_ENERGY_ONLY = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="energy"))
 # Any number of forecast sensors — a property can have many arrays.
 SENSOR_ENERGY_MULTI = EntitySelector(
     EntitySelectorConfig(domain="sensor", device_class=["energy", "power"], multiple=True)
@@ -141,7 +140,6 @@ __all__ = [
     "SENSOR",
     "SENSOR_ENERGY",
     "SENSOR_ENERGY_MULTI",
-    "SENSOR_ENERGY_ONLY",
     "SENSOR_POWER",
     "SENSOR_SOC",
     "SWITCH",

@@ -1,6 +1,7 @@
 """Tests for inbound.inverter_discovery — the vendor-pluggable discovery registry."""
 from __future__ import annotations
 
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound.inverter_discovery import (
     GenericEntityDiscovery,
     InverterEntityDiscovery,
@@ -9,7 +10,6 @@ from custom_components.sun_sale.inbound.inverter_discovery import (
 )
 from custom_components.sun_sale.inbound.platform_profiles import ProfileEntityDiscovery
 from custom_components.sun_sale.inbound.solis_entity_resolver import SolisEntityDiscovery
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 
 
 def test_builtin_strategies_satisfy_protocol():

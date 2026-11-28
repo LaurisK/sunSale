@@ -15,7 +15,6 @@ from custom_components.sun_sale.pipeline.profitability import (
     classify_day,
     compute_class_medians,
     compute_profitability_score,
-    daily_peak_from_entries,
     percentile_rank,
     today_peak_from_price_series,
 )
@@ -202,6 +201,25 @@ def test_score_sparse_history_returns_none():
     assert result.today_peak_eur_kwh == pytest.approx(0.30)
 
 
+def test_score_is_none_when_today_has_no_priced_slot():
+    """Missing today's prices (feed outage) is "no score", not "cheapest day"."""
+    today = date(2024, 1, 15)
+    now = datetime(2024, 1, 15, 20, 0, tzinfo=UTC)
+    history = _build_30d_weekday_only_history(today, peak_value=0.20)
+    series = _price_series_for_day(date(2024, 1, 20), peak_at_hour=18, peak_value=0.35)
+    result = compute_profitability_score(series, history, now=now)
+    assert result.score is None
+
+
+def test_score_is_none_when_price_series_is_empty():
+    today = date(2024, 1, 15)
+    now = datetime(2024, 1, 15, 20, 0, tzinfo=UTC)
+    history = _build_30d_weekday_only_history(today, peak_value=0.20)
+    series = build_price_series([], default_tariff_config(), now=now)
+    result = compute_profitability_score(series, history, now=now)
+    assert result.score is None
+
+
 def test_score_today_far_above_history():
     today = date(2024, 1, 15)  # Monday
     now = datetime(2024, 1, 15, 20, 0, tzinfo=UTC)
@@ -371,28 +389,3 @@ def test_score_resolves_today_in_local_time():
     # Without local_tz the scorer falls back to the UTC date → Friday.
     utc_result = compute_profitability_score(series, history, now=now)
     assert utc_result.today_class == DayClass.WEEKDAY
-
-
-# ---------------------------------------------------------------------------
-# daily_peak_from_entries
-# ---------------------------------------------------------------------------
-
-def test_daily_peak_from_entries_picks_max():
-    day = date(2024, 1, 15)
-    base = datetime.combine(day, datetime.min.time()).replace(tzinfo=UTC)
-    entries = [
-        PriceEntry(start=base + timedelta(hours=h), end=base + timedelta(hours=h + 1), price_eur_kwh=v)
-        for h, v in [(0, 0.10), (12, 0.25), (18, 0.40), (23, 0.15)]
-    ]
-    peak = daily_peak_from_entries(day, entries)
-    assert peak is not None
-    assert peak.day == day
-    assert peak.peak_eur_kwh == pytest.approx(0.40)
-    assert peak.day_class == DayClass.WEEKDAY
-
-
-def test_daily_peak_from_entries_none_when_no_match():
-    day = date(2024, 1, 15)
-    other = datetime(2024, 1, 16, 12, tzinfo=UTC)
-    entries = [PriceEntry(start=other, end=other + timedelta(hours=1), price_eur_kwh=0.20)]
-    assert daily_peak_from_entries(day, entries) is None

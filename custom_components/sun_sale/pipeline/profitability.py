@@ -2,7 +2,7 @@
 
 Pure Python — no Home Assistant imports, no third-party deps.
 
-Algorithm (see docs in `memory/project_profitability_scoring.md`):
+Algorithm:
 
   1. Classify each historical day into WEEKDAY / HOLIDAY / WEEKEND.
   2. Compute per-class median peak across the full history window.
@@ -214,7 +214,8 @@ def compute_profitability_score(
             to UTC.
 
     Returns:
-        ProfitabilityScore with a 0–1 percentile score (None when history is sparse).
+        ProfitabilityScore with a 0–1 percentile score (None when history is
+        sparse or today has no priced slot; ``today_peak_eur_kwh`` is then 0.0).
     """
     if now is None:
         now = datetime.now(UTC)
@@ -224,7 +225,7 @@ def compute_profitability_score(
     # (UTC) would misclassify the first UTC-offset hours of each local day.
     today = now.astimezone(local_tz).date()
     today_class = classify_day(today, is_holiday)
-    today_peak = today_peak_from_price_series(price_series, today, local_tz) or 0.0
+    today_peak = today_peak_from_price_series(price_series, today, local_tz)
 
     peaks = promote_holidays(history.peaks, is_holiday)
     medians = compute_class_medians(peaks)
@@ -235,10 +236,12 @@ def compute_profitability_score(
     # itself — today's peak is the value being scored.
     window_peaks = [p for p in peaks if p.day != today][-rank_window_days:]
 
-    if len(window_peaks) < MIN_HISTORY_DAYS:
+    # No priced slot today (feed outage, first fetch pending) leaves nothing to
+    # rank: report no score rather than 0.0, which reads as "cheapest day".
+    if today_peak is None or len(window_peaks) < MIN_HISTORY_DAYS:
         return ProfitabilityScore(
             score=None,
-            today_peak_eur_kwh=today_peak,
+            today_peak_eur_kwh=0.0 if today_peak is None else today_peak,
             today_class=today_class,
             class_medians=medians,
             window_days=len(window_peaks),
@@ -259,39 +262,4 @@ def compute_profitability_score(
         class_medians=medians,
         window_days=len(window_peaks),
         computed_at=now,
-    )
-
-
-def daily_peak_from_entries(
-    day: date,
-    entries: Iterable,
-    is_holiday: Callable[[date], bool] | None = None,
-    local_tz: tzinfo = UTC,
-) -> DailyPeak | None:
-    """Build a DailyPeak snapshot for a given day from PriceEntry-like objects.
-
-    Convenience for the coordinator when persisting today's peak at day rollover.
-    Each entry must expose `.start` (datetime) and `.price_eur_kwh` attributes.
-
-    Args:
-        day: The local date to summarise.
-        entries: Iterable of price entries (PriceEntry or compatible). Starts
-            are stored in UTC and projected into `local_tz` before matching.
-        is_holiday: Optional holiday predicate for day classification.
-        local_tz: Timezone used to map each entry's UTC start to a local date.
-            Defaults to UTC.
-
-    Returns:
-        DailyPeak with the maximum spot price, or None if no entries fall on day.
-    """
-    matching = [
-        e.price_eur_kwh for e in entries
-        if e.start.astimezone(local_tz).date() == day
-    ]
-    if not matching:
-        return None
-    return DailyPeak(
-        day=day,
-        peak_eur_kwh=max(matching),
-        day_class=classify_day(day, is_holiday),
     )

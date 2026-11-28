@@ -21,7 +21,7 @@ from ..inbound.forecast_resolver import (
     discover_forecast_entries,
     resolve_forecast_entities,
 )
-from ..pipeline.tariff import LEGACY_PRICE_KEYS, price_config
+from ..inbound.tariff import LEGACY_PRICE_KEYS, price_config
 from .fields import suggest
 from .forecast import FORECAST_DETECTED, forecast_schema, forecast_summary
 from .inverter_steps import InverterSteps

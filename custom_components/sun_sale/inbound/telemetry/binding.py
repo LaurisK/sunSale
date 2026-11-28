@@ -32,8 +32,6 @@ class TelemetrySignal(Enum):
         ``derived.py`` flips it). Carried in vendor convention deliberately.
       * ``BACKUP_POWER``                  — kW magnitude, ≥ 0.
       * ``BATTERY_SOC``                   — 0.0–1.0 fraction.
-      * ``GENERATION_DAILY`` / ``GRID_IMPORT_DAILY`` / ``GRID_EXPORT_DAILY``
-        — kWh, daily-resetting counters.
 
     Non-scalar signals (the inverter clock, mode-state registers) are parsed
     elsewhere and are intentionally absent — the codec handles scalar
@@ -48,9 +46,6 @@ class TelemetrySignal(Enum):
     AC_PORT_POWER = auto()
     BACKUP_POWER = auto()
     BATTERY_SOC = auto()
-    GENERATION_DAILY = auto()
-    GRID_IMPORT_DAILY = auto()
-    GRID_EXPORT_DAILY = auto()
 
 
 class SignalRole(Enum):

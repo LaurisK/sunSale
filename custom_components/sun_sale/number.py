@@ -1,7 +1,7 @@
 """Number entities for sunSale schedule-policy tuning knobs.
 
-Each entity is a thin proxy over a single ``float`` attribute on
-``SunSaleCoordinator``. The coordinator clamps the value into the bounds
+Each entity is a thin proxy over a single ``float`` field of the coordinator's
+``ScheduleKnobs``. The coordinator clamps the value into the bounds
 declared in ``contract.const`` before packing it into ``SchedulePolicy``
 each cycle, so an out-of-range write here never reaches the DP unclamped.
 
@@ -19,15 +19,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .contract.const import (
-    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
-    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
-    DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
-    DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
-    DEFAULT_SCHEDULE_PRECHARGE_DAYS,
-    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
-    DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
-    DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
-    DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
     DOMAIN,
     SCHEDULE_LOAD_RESERVE_DAYS_MAX,
     SCHEDULE_LOAD_RESERVE_DAYS_MIN,
@@ -85,16 +76,15 @@ class _SunSalePolicyNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
     """Common scaffolding for a Number entity mirroring a float coordinator attr.
 
     Subclasses set ``_attr_name``, ``_attr_icon``, ``_unique_suffix``
-    (entity unique_id suffix), ``_coord_attr`` (float attribute on the
-    coordinator), ``_attr_native_min_value`` / ``_attr_native_max_value`` /
-    ``_attr_native_step``, and ``_default_value`` (first-install fallback).
+    (entity unique_id suffix), ``_knob`` (float field on the coordinator's
+    ``ScheduleKnobs``) and ``_attr_native_min_value`` / ``_attr_native_max_value``
+    / ``_attr_native_step``. First install keeps the knob's own default.
     """
 
     _attr_mode = NumberMode.BOX
     _attr_entity_category = None    # surface as a primary control, not diagnostic.
     _unique_suffix: str = ""
-    _coord_attr: str = ""
-    _default_value: float = 0.0
+    _knob: str = ""
 
     def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
         """Pin the unique_id to the config entry and stash the entry for device_info.
@@ -110,10 +100,10 @@ class _SunSalePolicyNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
             self._attr_native_unit_of_measurement = per_kwh_unit(resolve_currency(entry))
 
     async def async_added_to_hass(self) -> None:
-        """Restore the persisted setpoint; otherwise keep the coordinator's init default.
+        """Restore the persisted setpoint; otherwise keep the knob's default.
 
         ``unknown`` / ``unavailable`` restore states do not encode a setpoint,
-        so we leave the coordinator's init default in place rather than
+        so we leave the knob's default in place rather than
         overwriting it with NaN.
         """
         await super().async_added_to_hass()
@@ -124,7 +114,7 @@ class _SunSalePolicyNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
             value = float(last.state)
         except (TypeError, ValueError):
             return
-        setattr(self.coordinator, self._coord_attr, value)
+        setattr(self.coordinator.knobs, self._knob, value)
 
     @property
     def device_info(self) -> dict:
@@ -138,7 +128,7 @@ class _SunSalePolicyNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
     @property
     def native_value(self) -> float:
         """Return the current value of the backing coordinator attribute."""
-        return float(getattr(self.coordinator, self._coord_attr))
+        return float(getattr(self.coordinator.knobs, self._knob))
 
     async def async_set_native_value(self, value: float) -> None:
         """Persist the new value and push state to HA.
@@ -146,7 +136,7 @@ class _SunSalePolicyNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
         Args:
             value: The new setpoint requested by the user.
         """
-        setattr(self.coordinator, self._coord_attr, float(value))
+        setattr(self.coordinator.knobs, self._knob, float(value))
         self.async_write_ha_state()
 
 
@@ -160,8 +150,7 @@ class ModeChangePenaltyNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_MODE_CHANGE_PENALTY_MAX
     _attr_native_step = 0.001
     _unique_suffix = "mode_change_penalty"
-    _coord_attr = "mode_change_penalty_eur_per_kwh"
-    _default_value = DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH
+    _knob = "mode_change_penalty_eur_per_kwh"
 
 
 class ProfitabilityTiltAlphaNumber(_SunSalePolicyNumber):
@@ -173,8 +162,7 @@ class ProfitabilityTiltAlphaNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_PROFITABILITY_TILT_ALPHA_MAX
     _attr_native_step = 0.05
     _unique_suffix = "profitability_tilt_alpha"
-    _coord_attr = "profitability_tilt_alpha"
-    _default_value = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA
+    _knob = "profitability_tilt_alpha"
 
 
 class TerminalValueDiscountNumber(_SunSalePolicyNumber):
@@ -186,8 +174,7 @@ class TerminalValueDiscountNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_TERMINAL_VALUE_DISCOUNT_MAX
     _attr_native_step = 0.05
     _unique_suffix = "terminal_value_discount"
-    _coord_attr = "terminal_value_discount"
-    _default_value = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT
+    _knob = "terminal_value_discount"
 
 
 class LoadReserveDaysNumber(_SunSalePolicyNumber):
@@ -200,8 +187,7 @@ class LoadReserveDaysNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_LOAD_RESERVE_DAYS_MAX
     _attr_native_step = 1
     _unique_suffix = "load_reserve_days"
-    _coord_attr = "load_reserve_days"
-    _default_value = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS
+    _knob = "load_reserve_days"
 
 
 class LoadReserveExtraKwhNumber(_SunSalePolicyNumber):
@@ -214,8 +200,7 @@ class LoadReserveExtraKwhNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_LOAD_RESERVE_EXTRA_KWH_MAX
     _attr_native_step = 0.5
     _unique_suffix = "load_reserve_extra_kwh"
-    _coord_attr = "load_reserve_extra_kwh"
-    _default_value = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH
+    _knob = "load_reserve_extra_kwh"
 
 
 class OverfillBoostNumber(_SunSalePolicyNumber):
@@ -228,8 +213,7 @@ class OverfillBoostNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_OVERFILL_BOOST_PCT_MAX
     _attr_native_step = 5
     _unique_suffix = "overfill_boost_pct"
-    _coord_attr = "overfill_boost_pct"
-    _default_value = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
+    _knob = "overfill_boost_pct"
 
 
 class PrechargeDaysNumber(_SunSalePolicyNumber):
@@ -242,8 +226,7 @@ class PrechargeDaysNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_PRECHARGE_DAYS_MAX
     _attr_native_step = 1
     _unique_suffix = "precharge_days"
-    _coord_attr = "precharge_days"
-    _default_value = DEFAULT_SCHEDULE_PRECHARGE_DAYS
+    _knob = "precharge_days"
 
 
 class PrechargeTargetSocNumber(_SunSalePolicyNumber):
@@ -256,8 +239,7 @@ class PrechargeTargetSocNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_PRECHARGE_TARGET_SOC_PCT_MAX
     _attr_native_step = 5
     _unique_suffix = "precharge_target_soc_pct"
-    _coord_attr = "precharge_target_soc_pct"
-    _default_value = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT
+    _knob = "precharge_target_soc_pct"
 
 
 class PrechargeHaircutNumber(_SunSalePolicyNumber):
@@ -270,8 +252,7 @@ class PrechargeHaircutNumber(_SunSalePolicyNumber):
     _attr_native_max_value = SCHEDULE_PRECHARGE_HAIRCUT_PCT_MAX
     _attr_native_step = 5
     _unique_suffix = "precharge_haircut_pct"
-    _coord_attr = "precharge_haircut_pct"
-    _default_value = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT
+    _knob = "precharge_haircut_pct"
 
 
 class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity):
@@ -284,7 +265,7 @@ class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity)
 
     This knob can only ever *reduce* the planned export rate. The coordinator
     additionally reduces it by the driver's live ``capability()`` before the DP
-    sees it (``_read_schedule_knobs``), so a value above what the inverter's
+    sees it (``read_schedule_knobs``), so a value above what the inverter's
     control registers will accept has no effect — the binding cap wins. Raising
     this to its maximum therefore means "no planner-side cap beyond the
     hardware's own", not "export faster than the hardware allows".
@@ -324,9 +305,9 @@ class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity)
             return
         # Treat max value as "unlimited" sentinel → None
         if value >= SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX:
-            self.coordinator.max_discharge_to_grid_kw = None
+            self.coordinator.knobs.max_discharge_to_grid_kw = None
         else:
-            self.coordinator.max_discharge_to_grid_kw = value
+            self.coordinator.knobs.max_discharge_to_grid_kw = value
 
     @property
     def device_info(self) -> dict:
@@ -340,7 +321,7 @@ class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity)
     @property
     def native_value(self) -> float:
         """Return kW cap; maps None (unlimited) to the entity maximum."""
-        v = self.coordinator.max_discharge_to_grid_kw
+        v = self.coordinator.knobs.max_discharge_to_grid_kw
         return v if v is not None else SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX
 
     async def async_set_native_value(self, value: float) -> None:
@@ -350,7 +331,7 @@ class MaxDischargeToGridKwNumber(CoordinatorEntity, RestoreEntity, NumberEntity)
             value: New kW setpoint from HA UI.
         """
         if value >= SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX:
-            self.coordinator.max_discharge_to_grid_kw = None
+            self.coordinator.knobs.max_discharge_to_grid_kw = None
         else:
-            self.coordinator.max_discharge_to_grid_kw = value
+            self.coordinator.knobs.max_discharge_to_grid_kw = value
         self.async_write_ha_state()

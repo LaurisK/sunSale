@@ -135,32 +135,20 @@ def _rep_price_history() -> list[DailyPeak]:
 def _rep_price_curve_history() -> PriceCurveHistory:
     """Return settled day records plus a pending vintage.
 
-    Covers every optional field in both directions: one record with the full
-    weather/solar feature set and one with none of it (an install with no
-    weather entity), so a codec that drops ``None`` handling is caught.
+    Covers the optional fields in both directions: one record with weather
+    features and one with none of it (an install with no weather entity), so a
+    codec that drops ``None`` handling is caught. The golden payload this must
+    equal is an older shape that still carries keys of fields since removed.
     """
     return PriceCurveHistory(
         records=(
-            PriceDayRecord(
-                day=date(2026, 7, 9), day_class=DayClass.WEEKDAY,
-                peak_1h_eur_kwh=0.2531, peak_4h_eur_kwh=0.2104,
-                trough_1h_eur_kwh=0.0031, trough_4h_eur_kwh=0.0142,
-                negative_hours=3.25, mean_eur_kwh=0.0912,
-                wind_speed_kmh=21.4, temperature_c=17.5, solar_kwh=42.9,
-                negative_generation_kwh=8.4,
-            ),
-            PriceDayRecord(
-                day=date(2026, 7, 11), day_class=DayClass.WEEKEND,
-                # A record saved before the 4 h band existed.
-                peak_1h_eur_kwh=0.1, peak_4h_eur_kwh=None,
-                trough_1h_eur_kwh=-0.014, trough_4h_eur_kwh=None,
-                negative_hours=0.0, mean_eur_kwh=0.05,
-            ),
+            PriceDayRecord(day=date(2026, 7, 9), wind_speed_kmh=21.4, temperature_c=17.5),
+            PriceDayRecord(day=date(2026, 7, 11)),
         ),
         vintages=(
             DayFeatureVintage(
                 day=date(2026, 7, 15), lead_days=2,
-                wind_speed_kmh=12.0, temperature_c=19.25, solar_kwh=38.1,
+                wind_speed_kmh=12.0, temperature_c=19.25,
             ),
         ),
     )
@@ -357,27 +345,54 @@ def test_capacity_stale_schema_purges_to_nominal():
     assert restored.estimated_capacity_kwh == pytest.approx(28.0)
 
 
-def test_price_curve_3h_band_records_load_without_the_4h_band():
-    """A record settled while the wide band was 3 h keeps everything but that band.
-
-    The store holds daily statistics, not curves, so a 3 h value can neither be
-    reused as a 4 h one nor recomputed: ``p3`` / ``t3`` are ignored and the 4 h
-    band loads as None, while the rest of the record — the 1 h band, negative
-    hours, weather features — survives to keep feeding the other targets.
-    """
-    fixture = FIXTURE_DIR / "price_curve_history_3h_bands.json"
-    payload = json.loads(fixture.read_text())
-    assert "p3" in payload["records"][0] and "p4" not in payload["records"][0]
-
-    spec = next(
+def _price_curve_spec():
+    """Return the price-curve history store spec."""
+    return next(
         s for s in SINGLETON_STORE_SPECS if s.storage_key == STORAGE_KEY_PRICE_CURVE_HISTORY
     )
-    restored = spec.deserialize(payload)
 
-    assert len(restored.records) == 2
-    first = restored.records[0]
-    assert first.peak_4h_eur_kwh is None and first.trough_4h_eur_kwh is None
-    assert first.peak_1h_eur_kwh == 0.2531
-    assert first.negative_hours == 3.25
-    assert first.wind_speed_kmh == 21.4
-    assert len(restored.vintages) == 1
+
+def test_price_curve_payload_with_retired_keys_loads_and_keeps_its_curve():
+    """A payload written when records carried bands, negative hours and solar still loads.
+
+    The keys of the retired fields (``cls``, ``p1``, ``p3``, ``p4``, ``t1``, ``t3``, ``t4``,
+    ``nh``, ``mean``, ``solar``, ``ngen``) are ignored, and what the engine trains
+    on — the day, its weather and its curve — survives.
+    """
+    curve = [round(0.05 + hour / 100, 4) for hour in range(24)]
+    payload = {
+        "records": [{
+            "day": "2026-07-09", "cls": "weekday", "p1": 0.2531, "p3": 0.2, "p4": 0.2104,
+            "t1": 0.0031, "t3": 0.01, "t4": 0.0142, "nh": 3.25, "mean": 0.0912,
+            "solar": 42.9, "ngen": 8.4, "wind": 21.4, "temp": 17.5, "cloud": 40.0,
+            "curve": curve, "pcurve": None,
+        }],
+        "vintages": [{"day": "2026-07-15", "lead": 1, "wind": 12.0, "temp": 19.25,
+                      "solar": 38.1, "cloud": 10.0}],
+        "predictions": [], "errors": [], "shape": None,
+    }
+
+    restored = _price_curve_spec().deserialize(json.loads(json.dumps(payload)))
+
+    assert len(restored.records) == 1, "a record with retired keys was dropped"
+    record = restored.records[0]
+    assert record.curve == tuple(curve)
+    assert (record.wind_speed_kmh, record.temperature_c, record.cloud_coverage_pct) == (21.4, 17.5, 40.0)
+    assert restored.vintages[0].wind_speed_kmh == 12.0
+
+
+def test_price_curve_history_with_curves_round_trips_without_the_retired_keys():
+    """What is written now carries none of the retired keys and reads back equal."""
+    spec = _price_curve_spec()
+    history = PriceCurveHistory(records=(
+        PriceDayRecord(
+            day=date(2026, 7, 9), wind_speed_kmh=21.4, temperature_c=17.5,
+            cloud_coverage_pct=40.0, curve=tuple(round(0.05 + hour / 100, 4) for hour in range(24)),
+            predicted_curve=tuple(round(0.04 + hour / 100, 4) for hour in range(24)),
+        ),
+    ))
+
+    payload = _json_roundtrip(spec.serialize(history))
+
+    assert set(payload["records"][0]) == {"day", "wind", "temp", "cloud", "curve", "pcurve"}
+    assert spec.deserialize(payload) == history

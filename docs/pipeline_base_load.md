@@ -76,7 +76,7 @@ Module-level tunables, all importable for tests:
 | `DEFAULT_FALLBACK_PERCENTILE` | `0.20` | Cross-bucket fallback percentile — wider than P15 because it pools every hour (less signal per hour kept). |
 | `DEFAULT_STUB_KW` | `0.2` | Last-resort floor on a fresh install with no qualified history. Matches `inbound/battery._DEFAULT_HOUSEHOLD_LOAD_KW`. |
 | `DEFAULT_WINDOW_DAYS` | `30` | Rolling window of finalised days considered. Aligned with `CONSUMPTION_DAILY_WINDOW_DAYS`, passed explicitly to keep this module free of storage-layer coupling. |
-| `CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS` | (`const.py`) | Per-day per-hour minimum fraction of expected coordinator cycles that must have produced a derived sample for that hour's contribution to qualify. |
+| `CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS` | (`const.py`) | Per-day per-hour minimum share of the hour that held derived samples must cover (each sample holds its value until the next) for that hour's contribution to qualify. |
 | `DEFAULT_HORIZON_HOURS` | `48` | How far ahead `estimate_battery_runtime` simulates before giving up and returning `until=None`. |
 | `SIMULATION_STEP_MINUTES` | `5` | Simulation step. Matches the coordinator update interval and gives sub-percent precision on the `until` timestamp. |
 
@@ -87,10 +87,10 @@ Module-level tunables, all importable for tests:
 **`ConsumptionDailyBuckets`** (`contract/models.py`) — `records: tuple[ConsumptionDayRecord, ...]` sorted ascending by `local_date`. Each `ConsumptionDayRecord` is one finalised local day:
 
 - `local_date: date`
-- `hour_kwh: tuple[float, ...]` — length 24, kWh consumed by local hour 0..23 (the sum of `consumed_kwh` across the price-grid slots whose local start-hour equals `h`).
-- `hour_completeness: tuple[float, ...]` — length 24, the fraction (0..1) of expected price-grid slots in that hour that contributed at least one derived sample.
+- `hour_kwh: tuple[float, ...]` — length 24, kWh consumed by local hour 0..23: the time-weighted mean consumption power of the hour (each derived sample held until the next, the way `inbound/observer/engine.py` holds its samples) times one hour.
+- `hour_completeness: tuple[float, ...]` — length 24, the share (0..1) of that hour the held samples cover.
 
-Records are produced once per day by `inbound/consumption_daily.try_finalise_yesterday_consumption` from the day's `ObservedConsumptionSeries`. The coordinator persists the rolling list (`STORAGE_KEY_CONSUMPTION_DAILY`), trims it to `CONSUMPTION_DAILY_WINDOW_DAYS`, and deposits the full `ConsumptionDailyBuckets` as primary each cycle. Because consumption is a *derived* observed series (see `CLAUDE.md` → *Derived-power observers*), there is no separate household-load sensor or per-cycle translator feeding this profile.
+Records are produced once per day by `inbound/consumption_daily.try_finalise_yesterday_consumption` from the day's derived-power samples. The coordinator persists the rolling list (`STORAGE_KEY_CONSUMPTION_DAILY`), trims it to `CONSUMPTION_DAILY_WINDOW_DAYS`, and deposits the full `ConsumptionDailyBuckets` as primary each cycle. Because consumption is a *derived* observed series (see `CLAUDE.md` → *Derived-power observers*), there is no separate household-load sensor or per-cycle translator feeding this profile.
 
 **`local_tz`** — a `tzinfo` (typically `ZoneInfo("Europe/Riga")`). The window cutoff and all hour-of-day bucketing happen in local time; the persisted records already key on local `date`, so DST and timezone changes are unambiguous. The coordinator pulls this from `hass.config.time_zone` via `SunSaleCoordinator._resolve_local_tz` and threads it through `SunSaleConfig.local_tz`, which the DAG node reads as `ctx.config.local_tz`.
 
@@ -180,7 +180,7 @@ for h in 0..23:
 confidence = min(1.0, distinct_days / window_days)
 ```
 
-**Per-hour completeness gate** — a day contributes its `hour_kwh[h]` to bucket `h` only when `hour_completeness[h] >= min_hour_completeness`. This drops hours where the inverter was offline (few derived samples), so a comms outage cannot artificially depress the floor.
+**Per-hour completeness gate** — a day contributes its `hour_kwh[h]` to bucket `h` only when `hour_completeness[h] >= min_hour_completeness`. This drops hours where the inverter was offline (the samples cover too little of the hour), so a comms outage cannot artificially depress the floor.
 
 **Percentile interpolation** — `_percentile(values, p)` is a linear-interpolation quantile (same convention as `numpy.percentile` with `interpolation="linear"`): rank `= p * (n - 1)`, then interpolate between the two flanking sorted values. Empty input returns `0.0`; single-element input returns that element.
 

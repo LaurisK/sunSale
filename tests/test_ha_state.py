@@ -11,6 +11,7 @@ from custom_components.sun_sale.ha_state import (
     normalize_energy_to_kwh,
     normalize_power_to_kw,
     power_unit_scale,
+    read_energy_kwh,
     read_float_state,
     read_power_kw,
 )
@@ -168,3 +169,25 @@ def test_normalize_energy_to_kwh_handles_units():
     assert normalize_energy_to_kwh(3.92, "kWh") == pytest.approx(3.92)
     assert normalize_energy_to_kwh(0.0039, "MWh") == pytest.approx(3.9)
     assert normalize_energy_to_kwh(5.0, "") == pytest.approx(5.0)
+
+
+# --- read_energy_kwh ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("raw", "unit", "expected"),
+    [("1500", "Wh", 1.5), ("0.0015", "MWh", 1.5), ("1.5", "kWh", 1.5), ("1.5", "", 1.5)],
+)
+def test_read_energy_kwh_converts_the_published_unit(raw, unit, expected):
+    hass = _Hass({"sensor.e": _State(state=raw, attributes={"unit_of_measurement": unit})})
+    assert read_energy_kwh(hass, "sensor.e") == pytest.approx(expected)
+
+
+def test_read_energy_kwh_without_attributes_is_taken_as_kwh():
+    hass = _Hass({"sensor.e": _State(state="2.5", attributes=None)})
+    assert read_energy_kwh(hass, "sensor.e") == 2.5
+
+
+@pytest.mark.parametrize("raw", ["unavailable", "unknown", "", "abc"])
+def test_read_energy_kwh_none_when_not_a_number(raw):
+    hass = _Hass({"sensor.e": _State(state=raw)})
+    assert read_energy_kwh(hass, "sensor.e") is None

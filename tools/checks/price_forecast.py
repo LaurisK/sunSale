@@ -9,14 +9,8 @@ Validates everything ``pipeline.price_forecast`` exposes:
   band lacks history, a settled day never;
 * days marked ``actual`` are recomputed from ``pipeline.pricing`` and must
   match — this is the cross-check against the upstream source;
-* the negative-hours and negative-generation figures are within range, and
-  generation exposed to negative prices never exceeds that day's forecast
-  total from ``pipeline.forecast``;
-* the absorbable/surplus split adds back up to the negative-price generation
-  it partitions, and neither half is negative;
-* the model's blend weight is consistent with its measured skill, since a
-  positive weight on non-positive skill would mean the guard that makes this
-  safe in hydro/nuclear markets has failed.
+* every day's confidence is within 0..1;
+* the shape engine cannot have learned from more days than the store holds.
 """
 from __future__ import annotations
 
@@ -31,9 +25,6 @@ from .snapshot import Snapshot
 
 # Tolerance for recomputed band means; the payload rounds to 4 decimals.
 _PRICE_TOL = 1e-3
-
-# Tolerance for the negative-generation cross-check against the day's total.
-_KWH_TOL = 1e-2
 
 
 def _resolve_local_tz(tz_name: str | None) -> tzinfo:
@@ -75,11 +66,6 @@ def _band_mean(values: list[float], hours: float, slot_hours: float, top: bool) 
     return sum(band) / len(band)
 
 
-def _fmt(value: float | None) -> str:
-    """Render an optional kWh figure, or an em dash when it was not computed."""
-    return "—" if value is None else f"{value:.2f}"
-
-
 def _fmt_price(value: float | None) -> str:
     """Render an optional price, or an em dash when it was not estimated."""
     return "—" if value is None else f"{value:.4f}"
@@ -98,7 +84,6 @@ class PriceForecastCheckResult:
     shape_days: int = 0
     history_days: int = 0
     computed_at: str = ""
-    surplus_kwh_total: float = 0.0
     days: list[dict] = field(default_factory=list)
     mismatches: list[str] = field(default_factory=list)
     overall_ok: bool = True
@@ -108,8 +93,7 @@ def check_price_forecast(snap: Snapshot) -> PriceForecastCheckResult:
     """Validate the published week-ahead price forecast against its sources.
 
     Args:
-        snap: Coordinator snapshot with pipeline.price_forecast, pipeline.pricing
-            and pipeline.forecast.
+        snap: Coordinator snapshot with pipeline.price_forecast and pipeline.pricing.
 
     Returns:
         PriceForecastCheckResult with per-day detail and overall pass/fail.
@@ -151,7 +135,6 @@ def check_price_forecast(snap: Snapshot) -> PriceForecastCheckResult:
             continue
         spots_by_day.setdefault(day, []).append(slot.get("spot", 0.0))
 
-    forecast = snap.pipeline.get("forecast") or {}
     horizons_seen: set[int] = set()
 
     for entry in days:
@@ -197,35 +180,9 @@ def check_price_forecast(snap: Snapshot) -> PriceForecastCheckResult:
         if spread is not None and (not has_4h or abs(spread - (p4 - t4)) > _PRICE_TOL):
             result.mismatches.append(f"{day}:spread_mismatch")
 
-        neg_h = entry.get("negative_hours", 0.0)
-        if not (0.0 <= neg_h <= 24.0 + _PRICE_TOL):
-            result.mismatches.append(f"{day}:negative_hours_range")
-
         confidence = entry.get("confidence", 0.0)
         if not (0.0 <= confidence <= 1.0):
             result.mismatches.append(f"{day}:confidence_range")
-
-        # Generation exposed to negative prices can never exceed that day's
-        # total forecast generation.
-        neg_gen = entry.get("negative_generation_kwh", 0.0)
-        if neg_gen < -_KWH_TOL:
-            result.mismatches.append(f"{day}:negative_generation_negative")
-        label = {0: "total_today_kwh", 1: "total_tomorrow_kwh"}.get(horizon, f"total_d{horizon}_kwh")
-        day_total = forecast.get(label)
-        if day_total is not None and neg_gen > day_total + _KWH_TOL:
-            result.mismatches.append(f"{day}:negative_generation_exceeds_total")
-
-        # The split must partition the figure it describes, exactly.
-        absorbable = entry.get("absorbable_kwh")
-        surplus = entry.get("surplus_kwh")
-        if (absorbable is None) != (surplus is None):
-            result.mismatches.append(f"{day}:split_half_missing")
-        elif absorbable is not None and surplus is not None:
-            if absorbable < -_KWH_TOL or surplus < -_KWH_TOL:
-                result.mismatches.append(f"{day}:split_negative")
-            if abs((absorbable + surplus) - neg_gen) > _KWH_TOL:
-                result.mismatches.append(f"{day}:split_mismatch")
-            result.surplus_kwh_total += max(0.0, surplus)
 
         # Settled days must reproduce exactly from the upstream price slots.
         if source == "actual":
@@ -283,14 +240,12 @@ class PriceForecastCheckWidget(Static):
             f"[{color}]{mark}[/{color}]  price_forecast_check   [{color}]{status}[/{color}]"
             f"   {pr.day_count}d  actual={pr.actual_days}"
             f"  engine={skill_str}  hist={pr.history_days}d"
-            f"  surplus={pr.surplus_kwh_total:.1f}kWh"
         )
 
         with Collapsible(title=title, collapsed=True):
             lines = [
                 f"  {'day':12s} {'source':11s} {'peak1':>8s} {'peak4':>8s} "
-                f"{'trgh4':>8s} {'trgh1':>8s} {'negh':>6s} {'negkWh':>8s} "
-                f"{'absorb':>8s} {'surplus':>8s} {'conf':>5s}"
+                f"{'trgh4':>8s} {'trgh1':>8s} {'conf':>5s}"
             ]
             for d in pr.days:
                 lines.append(
@@ -298,9 +253,6 @@ class PriceForecastCheckWidget(Static):
                     f"{d.get('peak_1h_eur_kwh', 0.0):8.4f} {_fmt_price(d.get('peak_4h_eur_kwh')):>8s} "
                     f"{_fmt_price(d.get('trough_4h_eur_kwh')):>8s} "
                     f"{d.get('trough_1h_eur_kwh', 0.0):8.4f} "
-                    f"{d.get('negative_hours', 0.0):6.2f} "
-                    f"{d.get('negative_generation_kwh', 0.0):8.2f} "
-                    f"{_fmt(d.get('absorbable_kwh')):>8s} {_fmt(d.get('surplus_kwh')):>8s} "
                     f"{d.get('confidence', 0.0):5.2f}"
                 )
             lines.append(f"  Shape engine: {skill_str}")

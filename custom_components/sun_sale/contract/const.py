@@ -2,6 +2,10 @@
 
 DOMAIN = "sun_sale"
 
+# Price slots start on the quarter hour; price-level entities re-evaluate then
+# instead of waiting for the next (~5-min) coordinator refresh.
+SLOT_BOUNDARY_MINUTES = (0, 15, 30, 45)
+
 # Config entry keys — tariff
 CONF_TARIFF_DISTRIBUTION_FEE = "distribution_fee"
 CONF_TARIFF_TAX_RATE = "tax_rate"
@@ -11,7 +15,7 @@ CONF_TARIFF_SELL_TAX_RATE = "sell_tax_rate"
 CONF_TARIFF_SELL_MARKUP = "sell_markup"
 
 # Config entry keys — price formulas. Buy and sell each hold one formula dict
-# (see pipeline/tariff.py:formula_from_config):
+# (see inbound/tariff.py:formula_from_config):
 #   price = (energy + markup + grid_fee[T]) × (1 + vat)        buy
 #   price = (energy − markup − grid_fee[T]) × (1 − vat)        sell
 # where energy is the market price (dynamic) or a fixed price, and T is the
@@ -54,7 +58,7 @@ DEFAULT_WINTER_START = "11-01"
 CONF_CURRENCY = "currency"
 DEFAULT_CURRENCY = "EUR"
 
-# Sell-price model (see pipeline/tariff.py:sell_price and TariffConfig.sell_mode).
+# Sell-price model (see inbound/tariff.py:sell_price and TariffConfig.sell_mode).
 CONF_TARIFF_SELL_MODE = "sell_mode"
 CONF_TARIFF_FIXED_SELL_PRICE = "fixed_sell_price"
 
@@ -225,19 +229,36 @@ CONF_INVERTER_ENTITY_GRID_EXPORT_YESTERDAY = "inverter_entity_grid_export_yester
 # Persistent storage
 STORAGE_KEY_CAPACITY = f"{DOMAIN}_capacity"
 STORAGE_KEY_YESTERDAY = f"{DOMAIN}_yesterday"
-STORAGE_KEY_GENERATION = f"{DOMAIN}_generation"
 STORAGE_KEY_PV_POWER = f"{DOMAIN}_pv_power"
 STORAGE_KEY_CONSUMPTION_DAILY = f"{DOMAIN}_consumption_daily"
 STORAGE_KEY_PRICE_HISTORY = f"{DOMAIN}_price_history"
 STORAGE_KEY_GRID_IMPORT_POWER = f"{DOMAIN}_grid_import_power"
 STORAGE_KEY_GRID_EXPORT_POWER = f"{DOMAIN}_grid_export_power"
-STORAGE_KEY_GRID_IMPORT_TOTAL = f"{DOMAIN}_grid_import_total"
-STORAGE_KEY_GRID_EXPORT_TOTAL = f"{DOMAIN}_grid_export_total"
 STORAGE_KEY_DERIVED_POWER = f"{DOMAIN}_derived_power"
 STORAGE_KEY_MONTHLY_BILL = f"{DOMAIN}_monthly_bill"
 STORAGE_KEY_MODE_HISTORY = f"{DOMAIN}_mode_history"
 STORAGE_KEY_PRICE_CURVE_HISTORY = f"{DOMAIN}_price_curve_history"
 STORAGE_VERSION = 1
+
+# Base keys of stores no code reads or writes any more; their per-entry files are
+# deleted at setup (see ``persistent_store.remove_stores``).
+RETIRED_STORAGE_KEYS = (
+    # Forecast quality buckets and the fitted array calibration, removed together.
+    f"{DOMAIN}_forecast_quality",
+    f"{DOMAIN}_array_calibration",
+    # Rolling counter and generation histories nothing read.
+    f"{DOMAIN}_generation",
+    f"{DOMAIN}_grid_import_total",
+    f"{DOMAIN}_grid_export_total",
+    # The running averages before they were renamed to ``realized_*``.
+    f"{DOMAIN}_sell_average",
+    f"{DOMAIN}_buy_average",
+)
+
+# Sensor unique-id suffixes (``<entry_id>_<key>``) of entities no platform creates
+# any more; their entity-registry entries are removed at setup so they do not
+# linger as unavailable.
+RETIRED_SENSOR_KEYS = ("forecast_pipeline", "calculation_pipeline")
 
 # Debounce window (seconds) for PersistentStore writes. A single coordinator
 # tick fans out ~10–14 logical saves (the rolling sample histories plus the
@@ -253,10 +274,6 @@ STORAGE_VERSION = 1
 # most recent (reconstructible) sample.
 STORE_SAVE_DELAY_SECONDS = 30
 
-# Rolling generation-sample retention (days). Anything older than this is
-# trimmed before persistence each cycle.
-GENERATION_HISTORY_RETENTION_DAYS = 2
-
 # Rolling PV-power-sample retention (days). Covers yesterday + today slots.
 PV_POWER_HISTORY_RETENTION_DAYS = 2
 
@@ -264,12 +281,6 @@ PV_POWER_HISTORY_RETENTION_DAYS = 2
 # to both the import and export history stores. Covers yesterday + today for
 # billing.
 GRID_POWER_HISTORY_RETENTION_DAYS = 2
-
-# Rolling import/export today-total counter retention (days). Same window as
-# grid power so end-of-day correction always has yesterday's final value
-# available alongside today's samples.
-GRID_IMPORT_TOTAL_HISTORY_RETENTION_DAYS = 2
-GRID_EXPORT_TOTAL_HISTORY_RETENTION_DAYS = 2
 
 # Rolling derived-power-sample retention (days). Mirrors GRID_POWER history;
 # enough to cover yesterday + today for the bake-in window.
@@ -313,9 +324,9 @@ SNAPSHOT_WINDOW_LOCAL = ((23, 30), (23, 59))
 CONSUMPTION_DAILY_WINDOW_DAYS = 30
 
 # Per-day per-hour completeness gate. A day's hour bucket only feeds the P15
-# profile when at least this fraction of the price-grid slots in that hour
-# had a derived sample — drops days where the inverter was offline for part
-# of the hour and the sum would otherwise underestimate the floor.
+# profile when at least this fraction of the hour is covered by derived samples
+# (each held until the next) — drops days where the inverter was offline for part
+# of the hour and the mean would otherwise rest on too little of it.
 CONSUMPTION_DAILY_MIN_HOUR_COMPLETENESS = 0.8
 
 # Rolling price-history retention (days) for profitability scoring.
@@ -464,6 +475,9 @@ DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID = True
 DEFAULT_SCHEDULE_LOAD_RESERVE = False
 # Days after the horizon end the load reserve covers, and extra AC kWh held on
 # top of the house load (e.g. an EV charge the baseload profile does not see).
+# Three matched the 2026-09-28 backtest (a winter reserve of 3 days at buy price
+# gained €10-27 per winter at ≤ €3 summer cost): long enough to span a dark
+# winter spell, short enough that the forecast's daily totals still mean something.
 DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS = 3
 DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH = 0.0
 # Discharge gate: sell stored energy only above the running sell-price average,
@@ -488,11 +502,18 @@ DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT = 80.0
 # and buys (0 = trust the forecast, the opposite bet of the overfill boost).
 DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT = 0.0
 
-# Numeric schedule-policy knobs. Values mirror the in-module DEFAULT_* used by
-# pipeline/schedule.py so that the user-facing entities start at the same
-# operating point the planner used before they were exposed.
+# Numeric schedule-policy knobs; also the defaults of ``optimize_schedule``.
+# Mode-change penalty: EUR per storage-side kWh the battery moves when the mode
+# differs from the previous slot's, so passive transitions are free and flapping
+# between GridCharge and Discharge is punished.
 DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH = 0.005
+# Strength of the profitability tilt on the terminal value: score 1 (a peak day)
+# adds nothing, score 0 (an unusually cheap day) adds this fraction, biasing the
+# DP toward holding charge for a better day.
 DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA = 0.5
+# Multiplier on the end-of-horizon SoC value: the integration runs forever, so
+# next horizon's prices are not guaranteed to match this horizon's median.
+# Without it the DP hoards charge past every horizon boundary.
 DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT = 0.5
 # Default planner cap on Discharge-to-grid power. Pinned to the RC active-power
 # setpoint the dispatcher actually writes for Discharge

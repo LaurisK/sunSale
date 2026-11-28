@@ -1,6 +1,6 @@
 """Multi-region feasibility study for week-ahead price forecasting.
 
-Reproduces every empirical claim in ``docs/price_forecast_week_ahead.md``.
+Reproduces the empirical claims about the week-ahead price forecast.
 Downloads ~20 months of day-ahead prices and ERA5 reanalysis weather for eight
 structurally different European bidding zones, then measures whether a simple
 weather-anomaly model beats a day-class climatology baseline out of sample.
@@ -233,7 +233,7 @@ def main() -> None:
     for zone in ZONES:
         skill = evaluate_zone(zone, prices[zone], weather[zone])
         print(f"{zone:9s} {skill['peak3']:+7.1f}% {skill['trough3']:+7.1f}% {skill['neg_h']:+7.1f}%")
-    print("\nPositive = model beats climatology. See docs/price_forecast_week_ahead.md")
+    print("\nPositive = model beats climatology.")
 
 
 if __name__ == "__main__":

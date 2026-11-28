@@ -6,3 +6,9 @@ the terms of the GNU Affero General Public License as published by the Free
 Software Foundation, either version 3 of the License, or (at your option) any
 later version. This program is distributed WITHOUT ANY WARRANTY; see the GNU
 Affero General Public License in LICENSE for details.
+
+Third-party component: Apache ECharts 5.5.1, custom_components/sun_sale/www/echarts.min.js,
+Copyright 2017-2024 The Apache Software Foundation, licensed under the Apache
+License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The file is the
+unmodified npm release (https://www.npmjs.com/package/echarts/v/5.5.1) and carries
+its licence header.

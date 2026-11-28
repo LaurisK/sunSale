@@ -138,7 +138,7 @@ def test_parse_preserves_timestamp():
 async def test_translate_async_wraps_parse():
     inv = _make_inverter(reg=33, charge_a=10.0, discharge_a=0.0, rc_w=-1000)
     result = await InverterModeTranslator(_driver(inv)).translate(
-        hass=None, config=None, raw_config={}, now=NOW,
+        hass=None, config=None, now=NOW,
     )
     assert result.mode == StorageMode.GridCharge
     assert result.timestamp == NOW

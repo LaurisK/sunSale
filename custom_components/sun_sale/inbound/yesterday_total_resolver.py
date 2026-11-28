@@ -1,6 +1,6 @@
 """Yesterday-total resolver — picks a counter total source for the bake-in.
 
-The bake-in (Phase 3) needs an authoritative ``yesterday_total_kwh`` per side
+The once-per-day bake-in needs an authoritative ``yesterday_total_kwh`` per side
 to compute its proportional correction. Two sources are supported, in order
 of preference:
 
@@ -29,7 +29,7 @@ from ..contract.const import (
     SOURCE_KIND_SNAPSHOT,
 )
 from ..contract.models import CounterSnapshotHistory
-from ..ha_state import read_float_state
+from ..ha_state import read_energy_kwh
 
 # Per-side config key for the dedicated yesterday-total entity mapping. The
 # coordinator populates ``raw_config`` from the config entry; missing keys
@@ -106,7 +106,7 @@ def _read_dedicated_sensor(
     entity_id = raw_config.get(key)
     if not entity_id:
         return None
-    return read_float_state(hass, entity_id)
+    return read_energy_kwh(hass, entity_id)
 
 
 def _latest_snapshot_for(

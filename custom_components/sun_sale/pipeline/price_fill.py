@@ -38,8 +38,8 @@ from ..contract.models import (
     PriceSlot,
     TariffConfig,
 )
+from ..inbound import tariff as tariff_module
 from . import online_shape
-from . import tariff as tariff_module
 
 # Provenance tag added to a slot the engine filled, so the sources tuple says
 # where the number came from without anyone having to read the flags.

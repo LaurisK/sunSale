@@ -8,21 +8,21 @@ independently derived algorithms agreeing to a hundredth of a degree is much
 stronger evidence than any hand-copied table of expected values, and it cannot
 drift into agreement the way a golden fixture regenerated from the code can.
 
-Physical invariants (solstice/equinox noon elevations, azimuth quadrants,
-sunrise/sunset symmetry) cover the cases the oracle shares assumptions with.
+Physical invariants (solstice/equinox noon elevations, polar night and
+midnight sun) cover the cases the oracle shares assumptions with.
 """
 from __future__ import annotations
 
 import math
 import random
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from custom_components.sun_sale.pipeline.solar_geometry import (
-    SolarPosition,
     _refraction_deg,
-    solar_position,
+    solar_elevation_deg,
 )
 
 # Real deployment site (HA /api/config), used so the fixtures describe a
@@ -76,7 +76,7 @@ def _almanac_elevation_deg(when: datetime, lat: float, lon: float) -> float:
 def _geometric_elevation(when: datetime, lat: float, lon: float) -> float:
     """Return the module's elevation with its refraction correction undone.
 
-    ``solar_position`` reports *apparent* elevation; the oracle is geometric.
+    ``solar_elevation_deg`` reports *apparent* elevation; the oracle is geometric.
     Refraction is a function of the geometric value, so it is inverted by fixed
     point iteration (monotonic and rapidly convergent over visible elevations).
 
@@ -88,15 +88,15 @@ def _geometric_elevation(when: datetime, lat: float, lon: float) -> float:
     Returns:
         Geometric (unrefracted) elevation in degrees.
     """
-    apparent = solar_position(when, lat, lon).elevation_deg
+    apparent = solar_elevation_deg(when, lat, lon)
     geometric = apparent
     for _ in range(40):
         geometric = apparent - _refraction_deg(geometric)
     return geometric
 
 
-def _peak_of_day(day: datetime, lat: float, lon: float) -> SolarPosition:
-    """Return the highest solar position reached on a UTC calendar day.
+def _peak_elevation_of_day(day: datetime, lat: float, lon: float) -> float:
+    """Return the highest solar elevation reached on a UTC calendar day.
 
     Args:
         day: Midnight UTC of the day to scan.
@@ -104,12 +104,9 @@ def _peak_of_day(day: datetime, lat: float, lon: float) -> SolarPosition:
         lon: Longitude in degrees.
 
     Returns:
-        The SolarPosition of maximum elevation, sampled at 1-minute steps.
+        The maximum elevation in degrees, sampled at 1-minute steps.
     """
-    return max(
-        (solar_position(day + timedelta(minutes=m), lat, lon) for m in range(1440)),
-        key=lambda p: p.elevation_deg,
-    )
+    return max(solar_elevation_deg(day + timedelta(minutes=m), lat, lon) for m in range(1440))
 
 
 # ---------------------------------------------------------------------------
@@ -150,8 +147,8 @@ def test_matches_independent_almanac_algorithm_across_a_year():
 def test_agrees_with_oracle_at_varied_sites(lat: float, lon: float):
     """The agreement must hold away from the deployment site too.
 
-    Guards the hemisphere-dependent branches — southern latitudes flip the
-    azimuth quadrant logic and the sign of the declination term.
+    Guards the hemisphere-dependent term — southern latitudes flip the sign of
+    the declination.
     """
     start = datetime(2026, 4, 10, tzinfo=UTC)
     worst = max(
@@ -179,52 +176,22 @@ def test_noon_elevation_tracks_declination(day: datetime, expected_offset: float
     This is independent of the algorithm's internals: it is the definition of
     solar noon at a known declination.
     """
-    peak = _peak_of_day(day, SITE_LAT, SITE_LON)
+    peak = _peak_elevation_of_day(day, SITE_LAT, SITE_LON)
     expected = 90.0 - SITE_LAT + expected_offset
-    assert peak.elevation_deg == pytest.approx(expected, abs=0.25)
-
-
-def test_sun_is_due_south_at_local_noon_in_northern_hemisphere():
-    """At a northern site the sun peaks due south (azimuth ≈ 180°)."""
-    peak = _peak_of_day(datetime(2026, 6, 21, tzinfo=UTC), SITE_LAT, SITE_LON)
-    assert peak.azimuth_deg == pytest.approx(180.0, abs=0.5)
-
-
-def test_sun_is_due_north_at_local_noon_in_southern_hemisphere():
-    """At a southern site the sun peaks due north — the mirrored branch."""
-    peak = _peak_of_day(datetime(2026, 6, 21, tzinfo=UTC), -33.87, 151.21)
-    assert peak.azimuth_deg == pytest.approx(0.0, abs=0.5) or \
-           peak.azimuth_deg == pytest.approx(360.0, abs=0.5)
-
-
-def test_azimuth_sweeps_east_through_south_to_west():
-    """Morning sun sits east of south, evening sun west of it.
-
-    Pins the hour-angle sign branch in the azimuth calculation — the easiest
-    thing to get backwards, and invisible to an elevation-only comparison.
-    """
-    day = datetime(2026, 6, 21, tzinfo=UTC)
-    peak_minute = max(range(1440), key=lambda m: solar_position(
-        day + timedelta(minutes=m), SITE_LAT, SITE_LON).elevation_deg)
-
-    morning = solar_position(day + timedelta(minutes=peak_minute - 240), SITE_LAT, SITE_LON)
-    evening = solar_position(day + timedelta(minutes=peak_minute + 240), SITE_LAT, SITE_LON)
-
-    assert 45.0 < morning.azimuth_deg < 180.0
-    assert 180.0 < evening.azimuth_deg < 315.0
+    assert peak == pytest.approx(expected, abs=0.25)
 
 
 def test_polar_night_and_midnight_sun():
     """Above the Arctic circle the sun stays down in December and up in June."""
     svalbard_lat, svalbard_lon = 78.22, 15.65
-    december = _peak_of_day(datetime(2026, 12, 21, tzinfo=UTC), svalbard_lat, svalbard_lon)
+    december = _peak_elevation_of_day(datetime(2026, 12, 21, tzinfo=UTC), svalbard_lat, svalbard_lon)
     june_min = min(
-        (solar_position(datetime(2026, 6, 21, tzinfo=UTC) + timedelta(minutes=m),
-                        svalbard_lat, svalbard_lon) for m in range(1440)),
-        key=lambda p: p.elevation_deg,
+        solar_elevation_deg(datetime(2026, 6, 21, tzinfo=UTC) + timedelta(minutes=m),
+                            svalbard_lat, svalbard_lon)
+        for m in range(1440)
     )
-    assert december.elevation_deg < 0.0
-    assert june_min.elevation_deg > 0.0
+    assert december < 0.0
+    assert june_min > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +211,7 @@ def test_apparent_elevation_is_never_below_geometric_when_visible():
     day = datetime(2026, 9, 15, tzinfo=UTC)
     for m in range(0, 1440, 7):
         when = day + timedelta(minutes=m)
-        apparent = solar_position(when, SITE_LAT, SITE_LON).elevation_deg
+        apparent = solar_elevation_deg(when, SITE_LAT, SITE_LON)
         geometric = _geometric_elevation(when, SITE_LAT, SITE_LON)
         if geometric > 0.0:
             assert apparent >= geometric - 1e-9
@@ -257,20 +224,19 @@ def test_naive_datetime_is_rejected():
     corrupt every downstream bucket without any visible failure.
     """
     with pytest.raises(ValueError, match="timezone-aware"):
-        solar_position(datetime(2026, 6, 21, 12, 0), SITE_LAT, SITE_LON)
+        solar_elevation_deg(datetime(2026, 6, 21, 12, 0), SITE_LAT, SITE_LON)
 
 
-def test_azimuth_is_always_a_valid_compass_bearing():
-    """Azimuth must stay within [0, 360) at every instant, including midnight."""
-    day = datetime(2026, 2, 2, tzinfo=UTC)
-    for m in range(0, 1440, 3):
-        az = solar_position(day + timedelta(minutes=m), SITE_LAT, SITE_LON).azimuth_deg
-        assert 0.0 <= az < 360.0
+@pytest.mark.parametrize("zone", ["Europe/Vilnius", "America/Los_Angeles", "Asia/Tokyo"])
+def test_same_instant_in_any_timezone_gives_the_same_elevation(zone):
+    """The elevation depends on the instant, not on the zone it is written in.
 
-
-def test_is_daylight_matches_elevation_sign():
-    """The convenience flag must agree with the elevation it derives from."""
-    day = datetime(2026, 5, 5, tzinfo=UTC)
-    for m in range(0, 1440, 11):
-        pos = solar_position(day + timedelta(minutes=m), SITE_LAT, SITE_LON)
-        assert pos.is_daylight == (pos.elevation_deg > 0.0)
+    Winter date, where a 2 h offset error moves the answer by several degrees
+    (2026-11-28 10:00Z read as Vilnius 12:00+02:00 used to give ~10.3 instead of ~14).
+    """
+    instant = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+    expected = solar_elevation_deg(instant, SITE_LAT, SITE_LON)
+    assert expected == pytest.approx(13.8, abs=0.3)
+    assert solar_elevation_deg(
+        instant.astimezone(ZoneInfo(zone)), SITE_LAT, SITE_LON,
+    ) == pytest.approx(expected, abs=1e-9)

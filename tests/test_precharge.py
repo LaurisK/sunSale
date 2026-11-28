@@ -1,6 +1,6 @@
 """Tests for the precharge: running buy average, sun-only walk, trigger and DP tier.
 
-Pure Python, no HA required. The unit tests pin ``fold_running_buy_average``,
+Pure Python, no HA required. The unit tests pin ``fold_running`` (buy average),
 ``sun_only_peak_soc``, ``plan_precharge`` and the terminal valuation; the
 scenario tests drive ``optimize_schedule`` over a two-day hourly horizon (today
 2024-01-15, tomorrow 2024-01-16, UTC) on the default 10 kWh, 5 kW, 10-95 %
@@ -37,6 +37,7 @@ from custom_components.sun_sale.pipeline import precharge as pc
 from custom_components.sun_sale.pipeline.battery import degradation_cost_per_kwh
 from custom_components.sun_sale.pipeline.calculation import calculate
 from custom_components.sun_sale.pipeline.dag_engine import NodeContext
+from custom_components.sun_sale.pipeline.discharge_gate import fold_running
 from custom_components.sun_sale.pipeline.nodes.tier4 import ScheduleNode
 from custom_components.sun_sale.pipeline.schedule import (
     _terminal_value,
@@ -126,45 +127,45 @@ def _avg(value: float, day: date = TODAY) -> RunningBuyAverage:
 
 
 # ---------------------------------------------------------------------------
-# fold_running_buy_average
+# fold_running (buy average)
 # ---------------------------------------------------------------------------
 
 
 def test_cold_start_seeds_with_the_realized_buy_price():
-    got = pc.fold_running_buy_average(None, 0.15, TODAY)
+    got = fold_running(RunningBuyAverage, None, 0.15, TODAY)
     assert got.value_eur_kwh == pytest.approx(0.15)
     assert got.day == TODAY
 
 
 def test_new_day_keeps_ninety_percent_of_previous():
     stored = _avg(0.10, TODAY - timedelta(days=1))
-    got = pc.fold_running_buy_average(stored, 0.20, TODAY)
+    got = fold_running(RunningBuyAverage, stored, 0.20, TODAY)
     assert got.value_eur_kwh == pytest.approx(0.9 * 0.10 + 0.1 * 0.20)
     assert got.day == TODAY
 
 
 def test_same_day_returns_the_stored_object_untouched():
     stored = _avg(0.10)
-    assert pc.fold_running_buy_average(stored, 0.50, TODAY) is stored
+    assert fold_running(RunningBuyAverage, stored, 0.50, TODAY) is stored
 
 
 def test_a_day_without_a_purchase_keeps_the_value_and_moves_the_day():
     stored = _avg(0.10, TODAY - timedelta(days=1))
-    assert pc.fold_running_buy_average(stored, None, TODAY) == _avg(0.10, TODAY)
+    assert fold_running(RunningBuyAverage, stored, None, TODAY) == _avg(0.10, TODAY)
 
 
 def test_nothing_ever_bought_and_no_price_leaves_the_average_unset():
-    assert pc.fold_running_buy_average(None, None, TODAY) is None
+    assert fold_running(RunningBuyAverage, None, None, TODAY) is None
 
 
 def test_a_fresh_start_with_no_trading_seeds_from_the_seed_price():
-    assert pc.fold_running_buy_average(None, None, TODAY, seed=0.04) == _avg(0.04)
+    assert fold_running(RunningBuyAverage, None, None, TODAY, seed=0.04) == _avg(0.04)
 
 
 def test_the_seed_is_ignored_once_there_is_history():
-    assert pc.fold_running_buy_average(None, 0.15, TODAY, seed=0.04).value_eur_kwh == pytest.approx(0.15)
+    assert fold_running(RunningBuyAverage, None, 0.15, TODAY, seed=0.04).value_eur_kwh == pytest.approx(0.15)
     stored = _avg(0.10, TODAY - timedelta(days=1))
-    assert pc.fold_running_buy_average(stored, None, TODAY, seed=0.01).value_eur_kwh == pytest.approx(0.10)
+    assert fold_running(RunningBuyAverage, stored, None, TODAY, seed=0.01).value_eur_kwh == pytest.approx(0.10)
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +406,7 @@ def plan(prices, *, precharge: Precharge | None, soc: float = 0.30,
     state = default_battery_state(soc)
     deg = degradation_cost_per_kwh(bc, state)
     series = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(series, GenerationSeries(slots=()), state, NOW)
+    calc = calculate(series, GenerationSeries(slots=()), NOW)
     return optimize_schedule(
         series, calc, bc, state, deg, NOW, local_tz=UTC, precharge=precharge,
         base_load_profile=load, **kwargs,
@@ -515,7 +516,7 @@ def test_the_precharge_pass_judges_the_plan_on_the_haircut_sun():
     bc = default_battery_config()
     state = default_battery_state(0.20)
     series = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(series, gen, state, NOW)
+    calc = calculate(series, gen, NOW)
 
     def run(haircut: float) -> Schedule:
         pre = Precharge(
@@ -618,7 +619,7 @@ def _ctx(stored: RunningBuyAverage | None, *, enabled: bool, policy_kwargs=None,
     gen = gen or _sun(today=2.0, tomorrow=2.0)
     primary = {
         PriceSeries: series,
-        CalculationResult: calculate(series, gen, state, NOW),
+        CalculationResult: calculate(series, gen, NOW),
         BatteryState: state,
         DegradationCost: DegradationCost(value_kwh=degradation_cost_per_kwh(bc, state)),
         BaseLoadProfile: _evening_load(0.4),

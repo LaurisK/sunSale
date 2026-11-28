@@ -1,5 +1,8 @@
 pytest>=7.0
 pytest-asyncio>=0.21
+# CI measures coverage on the same suite (`pytest --cov`); kept here so the venv
+# can run the identical command.
+pytest-cov
 # ruff and mypy are pinned exactly, not floated. Both are run as CI gates, and
 # both add rules in minor releases -- floating them means a new upstream release
 # turns master red with no change on our side, which is how a green branch stops

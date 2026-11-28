@@ -56,29 +56,6 @@ def degradation_cost_per_kwh(config: BatteryConfig, state: BatteryState) -> floa
     )
 
 
-def trade_profit_per_kwh(
-    buy_tariff: float,
-    sell_tariff: float,
-    deg_cost: float,
-    efficiency: float,
-) -> float:
-    """Compute net profit per kWh charged: sell_revenue - buy_cost - degradation.
-
-    Degradation is counted twice (once charging, once discharging).
-    Efficiency reduces the kWh available to sell.
-
-    Args:
-        buy_tariff: Effective buy price in EUR/kWh.
-        sell_tariff: Effective sell price in EUR/kWh.
-        deg_cost: Degradation cost per kWh (from degradation_cost_per_kwh).
-        efficiency: Round-trip efficiency (0.0–1.0).
-
-    Returns:
-        Net profit in EUR per kWh charged; negative means unprofitable.
-    """
-    return sell_tariff * efficiency - buy_tariff - deg_cost * 2.0
-
-
 class CapacityEstimator:
     """Learns actual usable battery capacity from observed charge/discharge cycles.
 

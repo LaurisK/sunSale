@@ -30,7 +30,7 @@ from ..contract.const import (
     CONF_INVERTER_ENTITY_GRID_IMPORT_ENERGY,
     CONF_INVERTER_ENTITY_GRID_POWER,
 )
-from ..outbound.inverter import InverterPlatform
+from ..contract.models import InverterPlatform
 from .solis_entity_resolver import SolisEntityDiscovery
 
 

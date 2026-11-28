@@ -19,7 +19,7 @@ from custom_components.sun_sale.contract.const import (
     CONF_TARIFF_WEEKEND_BANDS,
 )
 from custom_components.sun_sale.contract.models import DaySchedule, PriceFormula, TariffConfig, TariffSwitch
-from custom_components.sun_sale.pipeline.tariff import (
+from custom_components.sun_sale.inbound.tariff import (
     active_tariff,
     buy_price,
     formula_from_config,

@@ -69,12 +69,13 @@ class GenerationNode(DagNode):
 
 
 class ObservedGenerationNode(DagNode):
-    """Average PV power samples → ObservedGenerationSeries (raw, today + yesterday).
+    """Average PV power samples → ObservedGenerationSeries (today raw, yesterday baked).
 
-    Yesterday's slots are raw averages at this stage; the once-per-day bake-in
-    (Phase 3) will substitute proportionally-corrected slot values sourced
-    from the inverter's yesterday-total. Today stays raw until the next
-    rollover. Tier 2 because it depends on ``PriceSeries`` (T1 secondary).
+    Today's slots are raw time-weighted averages until the next rollover.
+    Yesterday's come from ``BakedObservedHistory`` once the once-per-day bake-in
+    has stored a record (proportionally corrected to the inverter's
+    yesterday-total), and are raw averages before that. Tier 2 because it depends
+    on ``PriceSeries`` (T1 secondary).
     """
 
     output_type = ObservedGenerationSeries
@@ -134,11 +135,11 @@ class ObservedGridNode(DagNode):
 
     Splits each sample into its positive (import) and negative (export)
     components before averaging so gross flows are preserved even when the
-    signed mean is near zero. Yesterday and the older day are raw averages
-    at this stage; the once-per-day bake-in (Phase 3) will substitute
-    proportionally-corrected slot values sourced from the inverter's
-    daily-resetting import / export counters. Tier 2 because it depends on
-    ``PriceSeries`` (T1 secondary).
+    signed mean is near zero. Today's slots are raw time-weighted averages;
+    yesterday's come from ``BakedObservedHistory`` once the once-per-day bake-in
+    has stored a record (corrected to the inverter's daily-resetting import /
+    export counters), and are raw averages before that. Tier 2 because it
+    depends on ``PriceSeries`` (T1 secondary).
     """
 
     output_type = ObservedGridSeries

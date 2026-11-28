@@ -16,11 +16,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .contract.const import DOMAIN
+from .contract.const import DOMAIN, SLOT_BOUNDARY_MINUTES
 from .contract.models import PriceLevel, PriceLevelSeries
 from .orchestration.coordinator import SunSaleCoordinator
 from .pipeline.price_level import next_start_of, price_level_status
-from .sensor import SLOT_BOUNDARY_MINUTES
 
 
 async def async_setup_entry(

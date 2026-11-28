@@ -20,6 +20,7 @@ from ..contract.models import (
     SolarEntry,
     SunSaleConfig,
 )
+from .slot_spacing import dominant_spacing
 
 
 def build_generation_series(
@@ -233,10 +234,7 @@ def _watts_to_solar_entries(watts: dict[datetime, float]) -> list[SolarEntry]:
         Sorted SolarEntry list with expected_kwh = W * slot_hours / 1000.
     """
     sorted_ts = sorted(watts.keys())
-    if len(sorted_ts) >= 2:
-        slot_dur = sorted_ts[1] - sorted_ts[0]
-    else:
-        slot_dur = timedelta(hours=1)
+    slot_dur = dominant_spacing(sorted_ts, timedelta(hours=1))
     slot_h = slot_dur.total_seconds() / 3600.0
     return [
         SolarEntry(
@@ -248,28 +246,6 @@ def _watts_to_solar_entries(watts: dict[datetime, float]) -> list[SolarEntry]:
         for ts in sorted_ts
         for w in (watts[ts],)
     ]
-
-
-def _make_solar_data(entries: list[SolarEntry], source: str, now: datetime) -> SolarData:
-    """Wrap a SolarEntry list in SolarData with today totals computed.
-
-    Args:
-        entries: All solar entries (any date).
-        source: Primary source label (e.g. "open_meteo").
-        now: Reference time for computing today's totals.
-
-    Returns:
-        SolarData with total_today_kwh and today_remaining_kwh populated.
-    """
-    today = now.date()
-    total_today = sum(e.expected_kwh for e in entries if e.start.date() == today)
-    remaining = sum(e.expected_kwh for e in entries if e.start.date() == today and e.start >= now)
-    return SolarData(
-        entries=entries,
-        total_today_kwh=round(total_today, 4),
-        today_remaining_kwh=round(remaining, 4),
-        primary_source=source,
-    )
 
 
 class SolarTranslator:
@@ -305,15 +281,13 @@ class SolarTranslator:
 
         Args:
             hass: Home Assistant instance.
-            now: Reference time for today totals; defaults to UTC now.
+            now: Unused (the totals are computed downstream); kept so every
+                translator's ``parse`` takes the cycle time.
 
         Returns:
             SolarData with entries from yesterday → d6. Returns empty SolarData
             when no recognised entity or attribute is found.
         """
-        if now is None:
-            now = datetime.now(UTC)
-
         combined_watts: dict[datetime, float] = {}
         for base_eid in self._base_entities:
             eids = [base_eid, _tomorrow_entity(base_eid)] + [_day_entity(base_eid, n) for n in range(2, 7)]
@@ -338,7 +312,7 @@ class SolarTranslator:
 
         if combined_watts:
             entries = _watts_to_solar_entries(combined_watts)
-            return _make_solar_data(entries, "open_meteo", now)
+            return SolarData(entries=entries)
 
         # --- Forecast.Solar / Solcast fallback: collect from all entities ---
         combined_kwh: dict[datetime, float] = {}
@@ -362,19 +336,18 @@ class SolarTranslator:
                 SolarEntry(start=s, end=s + timedelta(hours=1), expected_kwh=kwh, source="forecast_solar")
                 for s, kwh in sorted(combined_kwh.items())
             ]
-            return _make_solar_data(entries, "forecast_solar", now)
+            return SolarData(entries=entries)
 
-        return SolarData(entries=[], total_today_kwh=0.0, today_remaining_kwh=0.0, primary_source="none")
+        return SolarData(entries=[])
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> SolarData:
         """DAG translator entry-point; delegates to parse().
 
         Args:
             hass: Home Assistant instance.
             config: Structured SunSale config (unused here).
-            raw_config: Raw config-entry dict (unused here).
             now: Cycle timestamp.
 
         Returns:

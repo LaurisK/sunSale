@@ -95,11 +95,11 @@ def test_power_averaging_one_sample_per_slot():
 
 
 def test_power_averaging_multiple_samples_averaged():
-    """1000 W and 3000 W in hour-10 → average 2000 W → 2.0 kWh."""
+    """1000 W then 3000 W, each held half the hour → time-weighted 2000 W → 2.0 kWh."""
     now = NOW.replace(hour=12)
     power_history = PvPowerHistory(samples=(
-        _power(NOW.replace(hour=10, minute=10), 1000.0),
-        _power(NOW.replace(hour=10, minute=50), 3000.0),
+        _power(NOW.replace(hour=10, minute=0), 1000.0),
+        _power(NOW.replace(hour=10, minute=30), 3000.0),
     ))
     series = build_observed_generation_series(
         power_history, _hourly_72h_price_series().slots, now=now

@@ -1,6 +1,7 @@
 """Observed generation / grid / baked-in deep checks and their TUI widgets."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -18,8 +19,9 @@ class ObservedGenerationCheckResult:
     Cross-checks the full engine pipeline for the single ``generation`` side:
 
       * each published ``ObservedGenerationSlot.generated_kwh`` is rebuilt by
-        averaging the raw ``pv_power_history`` samples that fall within
-        ``[slot.start, slot.end)`` and multiplying by the slot duration;
+        taking the time-weighted mean of the raw ``pv_power_history`` samples
+        (each holds its value until the next) over ``[slot.start, slot.end)``
+        and multiplying by the slot duration (``expected_slot_kwh``);
       * the sum of today's slots must equal ``total_today_so_far_kwh``;
       * the sum of yesterday's slots must equal ``total_yesterday_kwh``;
       * yesterday's series total is compared against the inverter's
@@ -57,13 +59,60 @@ class ObservedGenerationCheckResult:
 _GEN_YDAY_COUNTER_TOL = 0.01
 
 
+def expected_slot_kwh(
+    samples: list[tuple[datetime, float]],
+    stamps: list[datetime],
+    slot_start: datetime,
+    slot_end: datetime,
+) -> float | None:
+    """Rebuild one slot's energy from time-ordered ``(timestamp, kW)`` samples.
+
+    The rule of ``inbound/observer/engine.py:held_mean_over_window``, mirrored
+    here because the harness runs without Home Assistant installed: each sample
+    holds its value until the next one; the newest sample before the slot is
+    carried in when it is no older than one slot width at the slot start; the
+    last sample holds to the slot end. A slot with no sample inside it has no
+    energy to rebuild. ``tests/test_observed_check_roundtrip.py`` pins this
+    against series the engine builds.
+
+    Args:
+        samples: Non-negative power samples in kW, sorted by timestamp.
+        stamps: The samples' timestamps, in the same order (the bisect key).
+        slot_start: Inclusive slot start.
+        slot_end: Exclusive slot end, already clamped to the snapshot time.
+
+    Returns:
+        Slot energy in kWh, or None when no sample lies inside the slot.
+    """
+    first = bisect_left(stamps, slot_start)
+    stop = bisect_left(stamps, slot_end)
+    if stop <= first:
+        return None
+    points = list(samples[first:stop])
+    if first > 0 and samples[first - 1][0] >= slot_start - (slot_end - slot_start):
+        points.insert(0, (slot_start, samples[first - 1][1]))
+    ends = [t for t, _ in points[1:]] + [slot_end]
+    weighted_kw_s = sum(kw * (end - t).total_seconds() for (t, kw), end in zip(points, ends, strict=True))
+    mean_kw = weighted_kw_s / (slot_end - points[0][0]).total_seconds()
+    return max(0.0, mean_kw * (slot_end - slot_start).total_seconds() / 3600.0)
+
+
+def _snapshot_time(computed_at: str) -> datetime:
+    """Return the series' ``computed_at`` (the engine's window end), else now."""
+    try:
+        return datetime.fromisoformat(computed_at)
+    except (ValueError, TypeError):
+        return datetime.now(UTC)
+
+
 def check_observed_generation(snap: Snapshot) -> ObservedGenerationCheckResult:
     """Verify observed generation slots against PV samples, daily totals, and the bake counter.
 
     For each published slot, the raw ``pv_power_history`` samples falling
-    inside ``[slot.start, slot.end)`` are averaged (in kW) and converted to
-    kWh via the slot duration. Today's slots are always raw averages of the
-    samples, so the reconstruction must match within rounding. Yesterday's
+    inside ``[slot.start, slot.end)`` are averaged over time (in kW, each held
+    until the next) and converted to kWh via the slot duration. Today's slots
+    are always raw averages of the samples, so the reconstruction must match
+    within rounding. Yesterday's
     slots come from a ``BakedDayRecord`` once the bake-in has run — the raw
     reconstruction is still surfaced but is not compared to the published
     value (the bake-in scales it).
@@ -112,9 +161,11 @@ def check_observed_generation(snap: Snapshot) -> ObservedGenerationCheckResult:
         result.pv_history_first_sample = pv_samples[0][0].isoformat()
         result.pv_history_last_sample = pv_samples[-1][0].isoformat()
 
-    now = datetime.now(UTC)
+    now = _snapshot_time(result.computed_at)
     today = now.date()
     yesterday = today - timedelta(days=1)
+    pv_kw = [(ts, max(0.0, w) / 1000.0) for (ts, w) in pv_samples]
+    pv_stamps = [ts for (ts, _) in pv_kw]
     comp_yesterday = 0.0
     comp_today = 0.0
     energy_mismatches = 0
@@ -138,17 +189,16 @@ def check_observed_generation(snap: Snapshot) -> ObservedGenerationCheckResult:
         expected_kwh = 0.0
         energy_ok = True
         if bs_start is not None and bs_end is not None:
-            in_slot = [w for (ts, w) in pv_samples if bs_start <= ts < bs_end]
-            sample_count = len(in_slot)
-            if in_slot:
-                duration_h = (bs_end - bs_start).total_seconds() / 3600.0
-                avg_kw = sum(max(0.0, w) for w in in_slot) / len(in_slot) / 1000.0
-                expected_kwh = avg_kw * duration_h
+            window_end = min(bs_end, now)
+            sample_count = max(0, bisect_left(pv_stamps, window_end) - bisect_left(pv_stamps, bs_start))
+            rebuilt = expected_slot_kwh(pv_kw, pv_stamps, bs_start, window_end)
+            if rebuilt is not None:
+                expected_kwh = rebuilt
             # Yesterday's slots are baked (scaled) so the raw reconstruction
             # is not expected to match the published value. Compare only on
             # today's slots where the published value is the raw average.
             d_local = bs_start.date() if bs_start else None
-            if d_local == today and in_slot:
+            if d_local == today and rebuilt is not None:
                 if abs(expected_kwh - kwh) > 1e-3:
                     energy_ok = False
                     energy_mismatches += 1
@@ -205,8 +255,8 @@ def check_observed_generation(snap: Snapshot) -> ObservedGenerationCheckResult:
 class ObservedGenerationSlotsTable(Static):
     """DataTable: Time | Gen kWh | Exp kWh | Samp | ✓/✗, grouped by date.
 
-    ``Exp kWh`` is the kWh the harness rebuilds by averaging the raw PV power
-    samples in the slot window — today's slots should match within rounding,
+    ``Exp kWh`` is the kWh the harness rebuilds from the raw PV power
+    samples in the slot window (time-weighted) — today's slots should match within rounding,
     yesterday's are baked so a divergence here is expected (the bake factor
     is what scales the raw values).
     """
@@ -391,8 +441,8 @@ def check_observed_grid(snap: Snapshot) -> ObservedGridCheckResult:
       * imported_kwh ≥ 0 and exported_kwh ≥ 0
       * per-slot import/export reconstructed from
         ``inputs.grid_import_power_history`` and
-        ``inputs.grid_export_power_history`` — each direction averages its
-        own stream within [slot.start, slot.end). Per-cycle correction is
+        ``inputs.grid_export_power_history`` — each direction takes the
+        time-weighted mean of its own stream within [slot.start, slot.end). Per-cycle correction is
         gone in the redesign, so the reconstructed values should match the
         declared ones modulo rounding outside the today + bake-in window.
       * Sum of slot imports / exports matches each declared total for both
@@ -445,9 +495,13 @@ def check_observed_grid(snap: Snapshot) -> ObservedGridCheckResult:
         result.grid_history_first_sample = parsed_samples[0][0].isoformat()
         result.grid_history_last_sample = parsed_samples[-1][0].isoformat()
 
-    now = datetime.now(UTC)
+    now = _snapshot_time(result.computed_at)
     today = now.date()
     yesterday = today - timedelta(days=1)
+    imp_kw = [(ts, max(0.0, kw)) for (ts, kw) in imp_samples]
+    exp_kw = [(ts, max(0.0, kw)) for (ts, kw) in exp_samples]
+    imp_stamps = [ts for (ts, _) in imp_kw]
+    exp_stamps = [ts for (ts, _) in exp_kw]
     cy_imp = cy_exp = ct_imp = ct_exp = 0.0
     energy_mismatches = 0
 
@@ -472,20 +526,18 @@ def check_observed_grid(snap: Snapshot) -> ObservedGridCheckResult:
         exp_exp = 0.0
         energy_ok = True
         if bs_start is not None and bs_end is not None:
-            imp_in_slot = [kw for (ts, kw) in imp_samples if bs_start <= ts < bs_end]
-            exp_in_slot = [kw for (ts, kw) in exp_samples if bs_start <= ts < bs_end]
-            sample_count = len(imp_in_slot) + len(exp_in_slot)
-            if imp_in_slot or exp_in_slot:
-                duration_h = (bs_end - bs_start).total_seconds() / 3600.0
-                avg_imp_kw = (sum(max(0.0, k) for k in imp_in_slot) / len(imp_in_slot)) if imp_in_slot else 0.0
-                avg_exp_kw = (sum(max(0.0, k) for k in exp_in_slot) / len(exp_in_slot)) if exp_in_slot else 0.0
-                exp_imp = avg_imp_kw * duration_h
-                exp_exp = avg_exp_kw * duration_h
+            window_end = min(bs_end, now)
+            sample_count = max(0, bisect_left(imp_stamps, window_end) - bisect_left(imp_stamps, bs_start))
+            sample_count += max(0, bisect_left(exp_stamps, window_end) - bisect_left(exp_stamps, bs_start))
+            rebuilt_imp = expected_slot_kwh(imp_kw, imp_stamps, bs_start, window_end)
+            rebuilt_exp = expected_slot_kwh(exp_kw, exp_stamps, bs_start, window_end)
+            exp_imp = rebuilt_imp or 0.0
+            exp_exp = rebuilt_exp or 0.0
             # Today's slot values may be scaled by the end-of-day counter
             # correction, so per-slot energy mismatches are tolerated for
             # today; we still surface the comparison in the slot row.
             d_local = bs_start.date() if bs_start else None
-            if d_local != today:
+            if d_local != today and (rebuilt_imp is not None or rebuilt_exp is not None):
                 if abs(exp_imp - imp) > 1e-3 or abs(exp_exp - exp) > 1e-3:
                     energy_ok = False
                     energy_mismatches += 1

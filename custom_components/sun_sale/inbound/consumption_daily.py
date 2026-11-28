@@ -1,8 +1,8 @@
 """Per-day consumption-bucket finalisation + bootstrap backfill.
 
 Each local day is rolled up exactly once — after the day has ended — into a
-``ConsumptionDayRecord`` carrying 24 hour-bucket kWh sums and the per-hour
-fraction of expected coordinator cycles that contributed a derived sample.
+``ConsumptionDayRecord`` carrying 24 hour-bucket kWh values (time-weighted) and
+the per-hour share of the hour that the derived samples cover.
 The rolling window of records feeds ``pipeline.base_load.build_base_load_profile``
 which derives the per-hour P15 floor.
 
@@ -18,29 +18,26 @@ Two entry points:
     ``DerivedPowerHistory`` so the baseload profile bootstraps 1–2 days
     earlier than the cold-start path would allow.
 
-Aggregation matches ``inbound/observer/derived._consumption_extract``:
+Aggregation matches ``inbound/observer/derived.consumption_kw``:
 ``consumption_kw = max(0, backup + ac_port_signed + grid_net_signed)``.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import tzinfo as TzInfo
 
-from ..contract.const import (
-    CONSUMPTION_DAILY_WINDOW_DAYS,
-    UPDATE_INTERVAL_MINUTES,
-)
+from ..contract.const import CONSUMPTION_DAILY_WINDOW_DAYS
 from ..contract.models import (
     ConsumptionDailyBuckets,
     ConsumptionDayRecord,
     DerivedPowerHistory,
     DerivedPowerSample,
 )
+from .observer.derived import consumption_kw
+from .observer.engine import held_mean_over_window
 
-# Expected number of derived samples per hour at the standard coordinator
-# cadence. Used to scale completeness — a fully-covered hour reaches 1.0.
-EXPECTED_SAMPLES_PER_HOUR = 60 // UPDATE_INTERVAL_MINUTES
+_HOUR = timedelta(hours=1)
 
 
 def try_finalise_yesterday_consumption(
@@ -191,10 +188,12 @@ def _aggregate_day_from_derived(
 ) -> ConsumptionDayRecord | None:
     """Bucket derived samples by local hour for one local date.
 
-    Each sample contributes its consumption_kw to the hour-bucket of its
-    local timestamp. The hour's kWh is the mean of contributing samples
-    times one hour (the bucket duration). Completeness is the share of
-    expected coordinator cycles per hour that actually contributed.
+    The stream is change-only (the recorder writes a row when a value moves), so
+    each sample holds its consumption_kw until the next one, exactly as in the
+    observed-series engine: an hour's kWh is the time-weighted mean power times
+    one hour, and its completeness is the share of the hour the held samples
+    cover. A mean over the rows would let a burst of changes outweigh a value
+    that stayed put.
 
     Returns ``None`` when no sample falls on ``target_date_local`` — the
     caller will not append a record in that case so the rolling window
@@ -209,34 +208,40 @@ def _aggregate_day_from_derived(
     Returns:
         ConsumptionDayRecord, or None when no relevant samples exist.
     """
-    per_hour_powers: list[list[float]] = [[] for _ in range(24)]
-    any_sample = False
-    for s in samples:
+    ordered = sorted(samples, key=lambda s: s.timestamp)
+    stamps = [s.timestamp for s in ordered]
+    windows_by_hour: dict[int, set[datetime]] = {}
+    for s in ordered:
         local_t = s.timestamp.astimezone(local_tz)
         if local_t.date() != target_date_local:
             continue
-        kw = max(
-            0.0,
-            s.backup_kw + s.ac_port_kw_signed + s.grid_net_kw_signed,
-        )
-        per_hour_powers[local_t.hour].append(kw)
-        any_sample = True
+        hour_start = local_t.replace(minute=0, second=0, microsecond=0).astimezone(UTC)
+        windows_by_hour.setdefault(local_t.hour, set()).add(hour_start)
 
-    if not any_sample:
+    if not windows_by_hour:
         return None
 
     hour_kwh: list[float] = []
     hour_completeness: list[float] = []
     for h in range(24):
-        powers = per_hour_powers[h]
-        n = len(powers)
-        if n == 0:
+        held_windows = [
+            held
+            for hour_start in sorted(windows_by_hour.get(h, ()))
+            if (held := held_mean_over_window(
+                ordered, stamps, consumption_kw,
+                window_start=hour_start, window_end=hour_start + _HOUR,
+                carry_limit=_HOUR,
+            )) is not None
+        ]
+        covered_s = sum(w.covered_s for w in held_windows)
+        if covered_s <= 0.0:
             hour_kwh.append(0.0)
             hour_completeness.append(0.0)
             continue
-        mean_kw = sum(powers) / n
+        # A repeated local hour (clocks going back) has two windows: weight by cover.
+        mean_kw = sum(w.mean_kw * w.covered_s for w in held_windows) / covered_s
         hour_kwh.append(round(mean_kw, 6))
-        hour_completeness.append(round(min(1.0, n / EXPECTED_SAMPLES_PER_HOUR), 4))
+        hour_completeness.append(round(min(1.0, covered_s / _HOUR.total_seconds()), 4))
 
     return ConsumptionDayRecord(
         local_date=target_date_local,

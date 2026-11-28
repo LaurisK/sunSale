@@ -65,7 +65,7 @@ Two private helpers do the work and are not part of the public surface but are u
 
 **`SolarData`** (`contract/models.py`) — produced by `inbound.forecast.SolarTranslator`. Covers today + tomorrow from the configured HA entities (Open Meteo `watts` dict preferred; Forecast.Solar / Solcast `forecast` attribute as fallback). Multiple panels (`entity_1`, `entity_2`) are summed per-timestamp in the translator. The coordinator prepends yesterday's persisted entries before passing the value to the DAG.
 
-`SolarData.primary_source` ∈ `{"open_meteo", "forecast_solar", "none"}` — used verbatim as the `source` label on every emitted `GenerationSlot`. Yesterday slots inherit this label too: consumers cannot tell from the slot whether it came from the store or from HA.
+`SolarData` carries only `entries`; the day totals are computed from the resampled slots, never read from it.
 
 **`PriceSeries`** — the 72h price grid produced by `PricingNode`. The forecast module trusts it as the single source of truth for slot granularity and window. There is no independent re-derivation of resolution and no rederivation of the 72h window inside the forecast module.
 
@@ -94,7 +94,6 @@ Each `GenerationSlot` carries:
 |---|---|
 | `start`, `end` | UTC slot boundaries, identical to the matching `PriceSlot` |
 | `expected_kwh` | Overlap-weighted solar energy for this slot, rounded to 6 decimals; `0.0` where no solar overlaps |
-| `source` | `solar.primary_source` for every slot (uniform across yesterday/today/tomorrow) |
 | `confidence` | `None` (sources don't expose per-slot confidence today) |
 
 `energy_between(t1, t2)` keeps the existing fractional-overlap semantics: it sums `expected_kwh * (overlap_secs / slot_secs)` across slots whose source equals `primary`. Useful for queries that don't align to the grid.
@@ -131,7 +130,7 @@ Buckets are derived from `now.date()` (UTC):
 | `total_tomorrow_kwh` | `slot.start.date() == now.date() + 1 day` |
 | `today_remaining_kwh` | `slot.start.date() == today` **and** `slot.start >= now` |
 
-`today_remaining_kwh` is a strict `>=` on slot start, matching the pre-resample convention from `_make_solar_data` in `forecast.py`. The slot currently in progress (whose `start < now`) is **not** included; precision is whatever the grid resolution gives (15-min grids yield a tighter "remaining" than hourly).
+`today_remaining_kwh` is a strict `>=` on slot start, matching the convention of the former pre-resample totals. The slot currently in progress (whose `start < now`) is **not** included; precision is whatever the grid resolution gives (15-min grids yield a tighter "remaining" than hourly).
 
 Totals are rounded to 4 decimals.
 
@@ -156,10 +155,9 @@ Coordinator flow (`orchestration/coordinator.py:_async_update_data`):
 4. After the cycle, today's solar entries (filtered out of `SolarData.entries` by date) are written to the yesterday store for the next day.
 
 Downstream consumers:
-- `LockoutNode` (`pipeline/calculation.py`) — calls `generation.energy_between(slot.start, slot.end)` per price slot. The 1:1 grid alignment means each call returns exactly the matching slot's `expected_kwh`.
+- `CalculationNode` (`pipeline/calculation.py`) — calls `generation.energy_between(slot.start, slot.end)` per price slot. The 1:1 grid alignment means each call returns exactly the matching slot's `expected_kwh`.
 - `ScheduleNode` (`pipeline/schedule.py`) — iterates `generation.slots` directly.
 - `ForecastErrorNode` (`pipeline/forecast_error.py`) — pairs each forecast slot against the observed series. (The former `ChargingProfileNode` consumer was removed; per-slot solar disposition now lives inside the DP via `pipeline/slot_physics.py`.)
-- `sensor.py` "Solar forecast" diagnostic sensor — exposes the full slot list plus the four totals for chart rendering.
 
 ---
 

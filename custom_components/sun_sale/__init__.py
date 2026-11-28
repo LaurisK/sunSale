@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 from homeassistant.components.frontend import async_remove_panel
@@ -11,10 +12,26 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
 
-from .contract.const import CONF_PANEL_TITLE, DOMAIN
+from .contract.const import (
+    CONF_PANEL_TITLE,
+    DOMAIN,
+    RETIRED_SENSOR_KEYS,
+    RETIRED_STORAGE_KEYS,
+    STORAGE_KEY_CAPACITY,
+)
 from .orchestration.coordinator import SunSaleCoordinator
 from .orchestration.debug_view import SunSaleDebugView
+from .orchestration.history_stores import ALL_HISTORY_SPECS
+from .orchestration.persistent_store import (
+    StoreReadError,
+    rejected_storage_key,
+    remove_stores,
+)
+from .orchestration.store_codecs import SINGLETON_STORE_SPECS
+
+_LOGGER = logging.getLogger(__name__)
 
 _STATIC_REGISTERED_KEY = f"{DOMAIN}_static_registered"
 _STATIC_PATH = "/sun_sale"
@@ -108,9 +125,42 @@ SERVICE_FORCE_VERIFY_INVERTER_MODE = "force_verify_inverter_mode"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up sunSale from a config entry."""
+    """Set up sunSale from a config entry.
+
+    Whatever fails after the coordinator starts (a store, the first refresh, a
+    platform) shuts it down again and takes this entry's sidebar panel down
+    before the error propagates: HA retries a failed entry, and a coordinator
+    left ticking behind each retry would run a second cycle against the same
+    inverter and store files. HA runs the entry's unload callbacks only for the
+    errors it retries, so the update and start-up listeners are registered last,
+    once nothing can fail any more.
+    """
     coordinator = SunSaleCoordinator(hass, entry)
-    await coordinator.async_setup()
+    try:
+        return await _async_setup_started_coordinator(hass, entry, coordinator)
+    except BaseException:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if hass.data.get(_PANELS_KEY, {}).pop(entry.entry_id, None) is not None:
+            try:
+                await _async_sync_panels(hass)
+            except Exception:  # noqa: BLE001 — must not mask the setup error
+                _LOGGER.warning(
+                    "Could not remove the sunSale panel of a failed setup", exc_info=True,
+                )
+        await coordinator.async_shutdown()
+        raise
+
+
+async def _async_setup_started_coordinator(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: SunSaleCoordinator,
+) -> bool:
+    """Run the setup steps that follow the coordinator's construction."""
+    try:
+        await coordinator.async_setup()
+    except StoreReadError as exc:
+        # The stored data may be fine; HA retries with backoff and the file stays
+        # untouched, instead of an empty start overwriting it.
+        raise ConfigEntryNotReady(str(exc)) from exc
 
     # A full cycle reads the inverter over Modbus and replays the recorder, so
     # awaiting it here holds up HA's whole startup phase (sun_sale shows up in
@@ -127,18 +177,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady from exc
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
-
-    if not hass.is_running:
-        @callback
-        def _on_ha_started(_event) -> None:
-            """Refresh once HA finishes starting so solar forecast entity has its watts attribute."""
-            hass.async_create_task(coordinator.async_request_refresh())
-
-        entry.async_on_unload(
-            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
-        )
+    _async_remove_retired_sensors(hass, entry)
 
     if not hass.data.get(_DEBUG_VIEW_KEY):
         hass.http.register_view(SunSaleDebugView())
@@ -186,7 +225,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             handle_force_verify_inverter_mode,
         )
 
+    # Last on purpose: a failure after the platforms are forwarded would leave
+    # them set up behind a failed entry, and the retry would be refused.
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    if not hass.is_running:
+        @callback
+        def _on_ha_started(_event) -> None:
+            """Refresh once HA finishes starting so solar forecast entity has its watts attribute."""
+            hass.async_create_task(coordinator.async_request_refresh())
+
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+        )
     return True
+
+
+def _async_remove_retired_sensors(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the entity-registry entries of sensors no platform creates any more.
+
+    Without this they stay behind as unavailable until the user deletes them.
+
+    Args:
+        hass: Home Assistant instance.
+        entry: Config entry whose unique ids scope the retired sensors.
+    """
+    registry = er.async_get(hass)
+    for key in RETIRED_SENSOR_KEYS:
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_{key}")
+        if entity_id is not None:
+            registry.async_remove(entity_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -219,6 +288,32 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.data[DOMAIN]:
             _async_teardown_shared(hass)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete every store file of a config entry that the user removed.
+
+    Runs only on deletion, never on unload or reload, so the entry's learned
+    state survives restarts and option changes.
+
+    Args:
+        hass: Home Assistant instance.
+        entry: Config entry being removed.
+    """
+    live_keys = (
+        STORAGE_KEY_CAPACITY,
+        *(spec.storage_key for spec in ALL_HISTORY_SPECS),
+        *(spec.storage_key for spec in SINGLETON_STORE_SPECS),
+    )
+    await remove_stores(
+        hass,
+        entry.entry_id,
+        (
+            *live_keys,
+            *(rejected_storage_key(key) for key in live_keys),
+            *RETIRED_STORAGE_KEYS,
+        ),
+    )
 
 
 def _async_teardown_shared(hass: HomeAssistant) -> None:

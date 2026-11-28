@@ -13,7 +13,6 @@ from custom_components.sun_sale.contract.models import (
     DerivedPowerSample,
 )
 from custom_components.sun_sale.inbound.consumption_daily import (
-    EXPECTED_SAMPLES_PER_HOUR,
     backfill_from_derived_history,
     try_finalise_dates,
     try_finalise_yesterday_consumption,
@@ -54,7 +53,7 @@ def _samples_on_local_day(
     local_d: date,
     *,
     consumption_kw_fn,
-    samples_per_hour: int = EXPECTED_SAMPLES_PER_HOUR,
+    samples_per_hour: int = 12,   # one per 5-minute coordinator cycle
     local_tz=RIGA,
 ) -> list[DerivedPowerSample]:
     """Generate samples evenly spaced across one local date.
@@ -150,10 +149,10 @@ def test_finalise_skips_when_no_samples_for_yesterday():
 def test_finalise_consumption_formula_matches_derived_extract():
     """Per-sample consumption = max(0, backup + ac_port_signed + grid_net_signed)."""
     now = datetime(2026, 5, 16, 10, tzinfo=UTC)
-    # One sample at local 12:00 splits the load across the three sign axes.
-    local_noon = datetime(2026, 5, 15, 12, tzinfo=RIGA).astimezone(UTC)
+    # One sample at local 12:30 splits the load across the three sign axes.
+    local_half_past_noon = datetime(2026, 5, 15, 12, 30, tzinfo=RIGA).astimezone(UTC)
     samples = [
-        _sample(ts=local_noon, ac_port=0.2, backup=0.1, grid_net=0.5),
+        _sample(ts=local_half_past_noon, ac_port=0.2, backup=0.1, grid_net=0.5),
     ]
     history = DerivedPowerHistory(samples=tuple(samples))
 
@@ -167,16 +166,90 @@ def test_finalise_consumption_formula_matches_derived_extract():
     record = updated.records[0]
     # Only the noon hour has a sample.
     assert record.hour_kwh[12] == pytest.approx(0.8)
-    # 1 sample / EXPECTED_SAMPLES_PER_HOUR = 1/12 ≈ 0.0833.
-    assert record.hour_completeness[12] == pytest.approx(
-        1.0 / EXPECTED_SAMPLES_PER_HOUR, rel=1e-3,
-    )
+    # The sample is held from 12:30 to the end of the hour: half the hour is covered.
+    assert record.hour_completeness[12] == pytest.approx(0.5, rel=1e-3)
     # Every other hour is empty.
     for h in range(24):
         if h == 12:
             continue
         assert record.hour_kwh[h] == 0.0
         assert record.hour_completeness[h] == 0.0
+
+
+def _finalised_hour(samples, hour: int, local_day: date = date(2026, 5, 15)):
+    """Finalise ``local_day`` from ``samples`` and return ``(kwh, completeness)`` of one hour."""
+    updated = try_finalise_dates(
+        derived_history=DerivedPowerHistory(samples=tuple(samples)),
+        existing=ConsumptionDailyBuckets(records=()),
+        local_tz=RIGA,
+        now=datetime(2026, 5, 16, 10, tzinfo=UTC),
+        target_dates=[local_day],
+    )
+    record = updated.records[0]
+    return record.hour_kwh[hour], record.hour_completeness[hour]
+
+
+def _at(hour: int, minute: int, second: int = 0) -> datetime:
+    """Return a UTC instant for a local time on 2026-05-15 (Riga); seconds may exceed 59."""
+    local = datetime(2026, 5, 15, hour, minute, tzinfo=RIGA) + timedelta(seconds=second)
+    return local.astimezone(UTC)
+
+
+def test_finalise_a_value_held_steady_counts_for_as_long_as_it_was_held():
+    """Change-only rows: 0.3 kW held for 50 min, then a burst of 60 rows at 3 kW in 10 min.
+
+    The hour's energy is 0.3 x 50/60 + 3 x 10/60 = 0.75 kWh; a mean over the
+    rows would read 2.96 kWh, because the burst outnumbers the steady stretch.
+    """
+    samples = [_sample(_at(12, 0), grid_net=0.3)]
+    samples += [_sample(_at(12, 50, 10 * i), grid_net=3.0) for i in range(60)]
+
+    kwh, completeness = _finalised_hour(samples, 12)
+
+    assert kwh == pytest.approx(0.75, abs=1e-4)
+    assert completeness == pytest.approx(1.0)
+
+
+def test_finalise_does_not_depend_on_the_order_of_the_samples():
+    """Samples arrive in any order; the aggregate is the same."""
+    samples = [_sample(_at(12, 0), grid_net=0.3)]
+    samples += [_sample(_at(12, 50, 10 * i), grid_net=3.0) for i in range(60)]
+
+    forward = _finalised_hour(samples, 12)
+    backward = _finalised_hour(list(reversed(samples)), 12)
+
+    assert backward == pytest.approx(forward)
+
+
+def test_finalise_the_last_sample_of_the_previous_hour_holds_into_the_next():
+    """A sample at 11:50 still holds at 12:00 until the first sample of the hour."""
+    samples = [_sample(_at(11, 50), grid_net=2.0), _sample(_at(12, 30), grid_net=1.0)]
+
+    kwh, completeness = _finalised_hour(samples, 12)
+
+    # 2 kW for 30 min, then 1 kW for 30 min.
+    assert kwh == pytest.approx(1.5)
+    assert completeness == pytest.approx(1.0)
+
+
+def test_finalise_a_sample_too_old_to_hold_into_the_hour_is_not_carried_in():
+    """After an outage longer than an hour the stale value does not fill the next hour."""
+    samples = [_sample(_at(9, 0), grid_net=5.0), _sample(_at(12, 30), grid_net=1.0)]
+
+    kwh, completeness = _finalised_hour(samples, 12)
+
+    # Only 12:30 -> 13:00 is covered, and only by the 1 kW sample.
+    assert kwh == pytest.approx(1.0)
+    assert completeness == pytest.approx(0.5)
+
+
+def test_finalise_completeness_is_covered_time_not_sample_count():
+    """Few change-only rows that cover the whole hour are a complete hour."""
+    samples = [_sample(_at(12, 0), grid_net=0.4), _sample(_at(12, 20), grid_net=0.4)]
+
+    _, completeness = _finalised_hour(samples, 12)
+
+    assert completeness == pytest.approx(1.0)
 
 
 def test_finalise_clamps_negative_consumption_to_zero():

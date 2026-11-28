@@ -6,17 +6,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.sun_sale.contract.models import UNKNOWN_LIMIT, StorageMode
+from custom_components.sun_sale.contract.models import UNKNOWN_LIMIT, InverterPlatform, StorageMode
 from custom_components.sun_sale.outbound.driver import (
     InverterControlDriver,
     InverterDriver,
 )
 from custom_components.sun_sale.outbound.driver_factory import make_inverter_driver
 from custom_components.sun_sale.outbound.entity_control import InverterContext
-from custom_components.sun_sale.outbound.inverter import (
-    RC_ADJUSTMENT_AC_PORT_VALUE,
-    InverterPlatform,
-)
+from custom_components.sun_sale.outbound.inverter import RC_ADJUSTMENT_AC_PORT_VALUE
 from custom_components.sun_sale.outbound.solis_driver import (
     _RC_KEEPALIVE_INTERVAL,
     SolisDriver,

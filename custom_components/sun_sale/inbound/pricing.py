@@ -37,8 +37,9 @@ from ..contract.models import (
     TariffConfig,
     YesterdayPrices,
 )
-from ..pipeline import tariff as tariff_module
-from ..pipeline.tariff import HolidayPredicate
+from ..inbound import tariff as tariff_module
+from ..inbound.tariff import HolidayPredicate
+from .slot_spacing import dominant_spacing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ def build_price_series(
     """Apply tariff formulas to price-feed entries and return a PriceSeries.
 
     If resolution is provided it is recorded verbatim; otherwise it is
-    derived from the first two slots (or defaults to 1h for single-slot input).
+    derived from the most common gap between slot starts (or defaults to 1h for
+    single-slot input).
 
     Args:
         prices: Sorted price-feed entries.
@@ -94,7 +96,7 @@ def build_price_series(
         ))
 
     if resolution is None:
-        resolution = (slots[1].start - slots[0].start) if len(slots) >= 2 else timedelta(hours=1)
+        resolution = dominant_spacing((s.start for s in slots), timedelta(hours=1))
 
     return PriceSeries(
         slots=tuple(slots),
@@ -158,7 +160,8 @@ def _effective_resolution(
     or unavailable) that value is the translator's 1h default, which would
     misdescribe a 15-min series stitched from persisted yesterday entries and
     silently quadruple every ``kW × slot_hours`` energy downstream, so the
-    spacing is re-derived from the entries that do exist.
+    spacing is re-derived from the entries that do exist (the most common gap, so
+    one missing slot does not decide it).
 
     Args:
         feed: Translator output for today + tomorrow.
@@ -167,9 +170,9 @@ def _effective_resolution(
     Returns:
         The slot duration to record on the series.
     """
-    if feed.entries or len(combined) < 2:
+    if feed.entries:
         return feed.resolution
-    return combined[1].start - combined[0].start
+    return dominant_spacing((e.start for e in combined), feed.resolution)
 
 
 def _fill_grid(
@@ -351,7 +354,7 @@ class NordpoolTranslator:
         if not unique:
             return NordpoolData(entries=[], resolution=timedelta(hours=1))
 
-        resolution = (unique[1][0] - unique[0][0]) if len(unique) >= 2 else timedelta(hours=1)
+        resolution = dominant_spacing((start for start, _ in unique), timedelta(hours=1))
         entries = [PriceEntry(start=s, end=s + resolution, price_eur_kwh=p) for s, p in unique]
         entries = _zero_fill_tomorrow(entries, resolution, now)
         return NordpoolData(entries=entries, resolution=resolution)
@@ -388,14 +391,13 @@ class NordpoolTranslator:
         return NordpoolData(entries=entries, resolution=resolution)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> NordpoolData:
         """DAG translator entry-point; delegates to parse().
 
         Args:
             hass: Home Assistant instance.
             config: Structured SunSale config (unused here).
-            raw_config: Raw config-entry dict (unused here).
             now: Cycle timestamp.
 
         Returns:
@@ -422,7 +424,7 @@ class PriceFeedTranslator(Protocol):
         ...
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PriceFeedData:
         """DAG translator entry-point."""
         ...
@@ -455,7 +457,7 @@ def _build_feed(
 ) -> PriceFeedData:
     """Assemble PriceFeedData from parsed (start, price) points.
 
-    Dedups by start timestamp, auto-detects resolution from the first gap,
+    Dedups by start timestamp, auto-detects resolution from the most common gap,
     aligns any per-start export prices, and zero-fills forward to 48h coverage.
 
     Args:
@@ -478,7 +480,7 @@ def _build_feed(
     if not unique:
         return PriceFeedData(entries=[], resolution=default_resolution)
 
-    resolution = (unique[1][0] - unique[0][0]) if len(unique) >= 2 else default_resolution
+    resolution = dominant_spacing((start for start, _ in unique), default_resolution)
     entries = [
         PriceEntry(
             start=start,
@@ -556,7 +558,7 @@ class EntsoeTranslator:
         return _build_feed(points, now)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PriceFeedData:
         """DAG translator entry-point; delegates to parse()."""
         return self.parse(hass, now)
@@ -630,7 +632,7 @@ class OctopusAgileTranslator:
         return _build_feed(points, now, export_by_start=export_by_start or None)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PriceFeedData:
         """DAG translator entry-point; delegates to parse()."""
         return self.parse(hass, now)
@@ -675,7 +677,7 @@ class AmberTranslator:
         return _build_feed(points, now, export_by_start=export_by_start or None)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PriceFeedData:
         """DAG translator entry-point; delegates to parse()."""
         return self.parse(hass, now)
@@ -727,7 +729,7 @@ class FixedPriceTranslator:
         return PriceFeedData(entries=entries, resolution=self._resolution)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PriceFeedData:
         """DAG translator entry-point; delegates to parse()."""
         return self.parse(hass, now)

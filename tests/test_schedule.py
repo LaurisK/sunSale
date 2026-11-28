@@ -5,7 +5,8 @@ Pure Python, no HA required. These tests check schedule-level invariants
 extremes). Per-mode energy physics is covered by tests/test_slot_physics.py.
 """
 from dataclasses import replace
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -17,6 +18,7 @@ from custom_components.sun_sale.contract.models import (
     GenerationSeries,
     GenerationSlot,
     ProfitabilityScore,
+    RunningSellAverage,
     SolarForecast,
     StorageMode,
     TariffConfig,
@@ -60,7 +62,7 @@ def run(prices, solar=None, soc=0.50, battery_config=None, tariff_config=None):
     deg = degradation_cost_per_kwh(bc, state)
     price_series = build_price_series(prices, tc, now=NOW)
     gen_series = _make_gen_series(solar or [])
-    calc = calculate(price_series, gen_series, state, NOW)
+    calc = calculate(price_series, gen_series, NOW)
     return optimize_schedule(price_series, calc, bc, state, deg, NOW)
 
 
@@ -358,7 +360,7 @@ def test_baseload_increases_grid_import_when_battery_empty():
     prices = [make_price(h, 0.05) for h in range(4)]    # low spot, low sell
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     profile = _flat_baseload(0.5)    # 0.5 kW baseload always on
 
     result = optimize_schedule(
@@ -388,7 +390,7 @@ def test_baseload_does_not_change_pure_arbitrage_decision():
     )
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     profile = _flat_baseload(0.2)
 
     result = optimize_schedule(
@@ -411,7 +413,7 @@ def test_baseload_omitted_still_produces_schedule():
     prices = [make_price(h, 0.10) for h in range(4)]
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     result = optimize_schedule(ps, calc, bc, state, deg, NOW)
     assert len(result.slots) == 4
 
@@ -444,7 +446,7 @@ def test_terminal_value_discourages_unnecessary_drain():
     prices = [make_price(h, 0.10) for h in range(24)]    # flat
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
 
     result = optimize_schedule(ps, calc, bc, state, deg, NOW)
     # With terminal value, the final SoC should be close to the starting SoC —
@@ -469,7 +471,7 @@ def test_profitability_low_score_boosts_end_soc_value():
     prices = [make_price(h, 0.10) for h in range(12)]
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
 
     low = optimize_schedule(
         ps, calc, bc, state, deg, NOW, profitability_score=_profit_score(0.05),
@@ -478,6 +480,31 @@ def test_profitability_low_score_boosts_end_soc_value():
         ps, calc, bc, state, deg, NOW, profitability_score=_profit_score(0.95),
     )
     assert low.slots[-1].expected_soc_after >= high.slots[-1].expected_soc_after
+
+
+def test_profitability_missing_score_values_end_soc_like_neutral_half():
+    """No score (history sparse or today unpriced) applies the neutral tilt, not a cheap-day one."""
+    bc = default_battery_config()
+    tc = default_tariff_config()
+    state = default_battery_state(0.50)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    deg = degradation_cost_per_kwh(bc, state)
+    prices = [make_price(h, 0.10) for h in range(12)]
+    ps = build_price_series(prices, tc, now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+
+    neutral = optimize_schedule(
+        ps, calc, bc, state, deg, NOW, profitability_score=_profit_score(0.5),
+    )
+    missing = optimize_schedule(
+        ps, calc, bc, state, deg, NOW,
+        profitability_score=replace(_profit_score(0.5), score=None),
+    )
+    cheap_day = optimize_schedule(
+        ps, calc, bc, state, deg, NOW, profitability_score=_profit_score(0.0),
+    )
+    assert missing.terminal.flat_eur_kwh == neutral.terminal.flat_eur_kwh
+    assert cheap_day.terminal.flat_eur_kwh > missing.terminal.flat_eur_kwh
 
 
 def test_mode_change_penalty_dampens_flapping():
@@ -492,7 +519,7 @@ def test_mode_change_penalty_dampens_flapping():
     prices = [make_price(h, 0.10 if h % 2 == 0 else 0.12) for h in range(24)]
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
 
     no_penalty = optimize_schedule(
         ps, calc, bc, state, deg, NOW, mode_change_penalty=0.0,
@@ -525,7 +552,7 @@ def test_current_mode_prevents_first_slot_penalty():
     prices = [make_price(h, 0.10) for h in range(4)]    # no GridCharge/Discharge attractive
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series([])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
 
     no_prev = optimize_schedule(ps, calc, bc, state, deg, NOW)
     with_prev = optimize_schedule(
@@ -558,7 +585,7 @@ def _run_with_policy(
     deg = degradation_cost_per_kwh(bc, state)
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series(solar or [])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     return optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         use_standby=use_standby,
@@ -651,7 +678,7 @@ def _run_full_policy(
     deg = degradation_cost_per_kwh(bc, state)
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series(solar or [])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     return optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         use_standby=use_standby,
@@ -788,7 +815,7 @@ def _run_export_cap_scenario(
     solar = [make_solar(h, 6.0) for h in _EXPORT_CAP_SOLAR_HOURS]
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series(solar)
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     schedule = optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         export_limit_kw=export_limit_kw,
@@ -859,7 +886,7 @@ def test_export_cap_none_matches_legacy():
     deg = degradation_cost_per_kwh(bc, state)
     ps = build_price_series(_export_cap_prices(), tc, now=NOW)
     gen = _make_gen_series([make_solar(h, 6.0) for h in _EXPORT_CAP_SOLAR_HOURS])
-    calc = calculate(ps, gen, state, NOW)
+    calc = calculate(ps, gen, NOW)
     default_call = optimize_schedule(ps, calc, bc, state, deg, NOW)
 
     assert [
@@ -882,7 +909,7 @@ def test_export_cap_with_feed_in_disabled():
 
 
 # ---------------------------------------------------------------------------
-# Load reserve — two-tier terminal value (docs/load_reserve_plan.md)
+# Load reserve — two-tier terminal value
 # ---------------------------------------------------------------------------
 
 
@@ -908,7 +935,7 @@ def _run_reserve(prices, load_reserve_kwh, *, soc=0.90, allow_grid_charging=Fals
     state.estimated_capacity_kwh = bc.nominal_capacity_kwh
     deg = degradation_cost_per_kwh(bc, state)
     ps = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(ps, _make_gen_series([]), state, NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
     return optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         allow_grid_charging=allow_grid_charging,
@@ -1045,3 +1072,80 @@ def test_days_beyond_the_forecast_are_skipped():
     )
     # d2–d6: 4 sunny hours fully covered, 20 dark hours at 0.5 kW; d7 skipped.
     assert reserve == pytest.approx(5 * 20 * 0.5 / 0.9)
+
+
+# ---------------------------------------------------------------------------
+# Degenerate inputs: no usable battery, no timezone, daylight-saving days
+# ---------------------------------------------------------------------------
+
+
+def test_envelope_collapsed_to_one_soc_plans_standby_and_still_reports_the_average():
+    """min_soc == max_soc leaves no usable battery: every slot StandBy, nothing earned, no crash."""
+    bc = replace(default_battery_config(), min_soc=0.5, max_soc=0.5)
+    state = default_battery_state(0.5)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    deg = degradation_cost_per_kwh(bc, state)
+    prices = [make_price(h, 0.30 if h == 18 else 0.05) for h in range(24)]
+    ps = build_price_series(prices, default_tariff_config(), now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+    average = RunningSellAverage(value_eur_kwh=0.2, day=NOW.date())
+
+    result = optimize_schedule(
+        ps, calc, bc, state, deg, NOW, running_average=average,
+        discharge_gate_enabled=True,
+    )
+
+    assert len(result.slots) == 24
+    assert {s.mode for s in result.slots} == {StorageMode.StandBy}
+    assert all(s.expected_soc_after == pytest.approx(0.5) for s in result.slots)
+    assert result.gate.average is average
+
+
+def test_missing_timezone_plans_as_if_there_were_no_baseload_profile():
+    """Without a local timezone the profile cannot be read, so it is ignored, not guessed."""
+    bc = default_battery_config()
+    state = default_battery_state(0.5)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    deg = degradation_cost_per_kwh(bc, state)
+    prices = [make_price(h, 0.30 if 17 <= h <= 20 else 0.05) for h in range(24)]
+    ps = build_price_series(prices, default_tariff_config(), now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+
+    without_profile = optimize_schedule(ps, calc, bc, state, deg, NOW)
+    heavy_profile_no_tz = optimize_schedule(
+        ps, calc, bc, state, deg, NOW,
+        base_load_profile=_flat_baseload(3.0), local_tz=None,
+    )
+    heavy_profile_with_tz = optimize_schedule(
+        ps, calc, bc, state, deg, NOW,
+        base_load_profile=_flat_baseload(3.0), local_tz=UTC,
+    )
+
+    assert heavy_profile_no_tz == without_profile
+    assert heavy_profile_with_tz != without_profile      # control: the profile does matter
+
+
+# Europe/Vilnius: 2024-03-31 is a 23-hour local day, 2024-10-27 a 25-hour one.
+_VILNIUS = ZoneInfo("Europe/Vilnius")
+_RESERVE_LOAD_KW = 0.5
+
+
+@pytest.mark.parametrize(
+    ("horizon_end_utc", "days"),
+    [
+        (datetime(2024, 3, 30, 22, 0, tzinfo=UTC), 1),     # Mar 31 00:00 local, spring forward inside
+        (datetime(2024, 10, 26, 21, 0, tzinfo=UTC), 2),    # Oct 27 00:00 local, fall back inside
+    ],
+)
+def test_load_reserve_across_a_clock_change_covers_each_real_hour_once(horizon_end_utc, days):
+    """The reserve is for ``days × 24`` real hours however the local clock jumps."""
+    now = horizon_end_utc - timedelta(days=1)
+    gen = GenerationSeries(
+        slots=(), total_today_kwh=1.0, total_tomorrow_kwh=1.0, total_d2_kwh=1.0,
+        total_d3_kwh=1.0, total_d4_kwh=1.0, total_d5_kwh=1.0, total_d6_kwh=1.0,
+    )
+    reserve = estimate_load_reserve_kwh(
+        gen, _flat_baseload(_RESERVE_LOAD_KW), horizon_end=horizon_end_utc, now=now,
+        local_tz=_VILNIUS, eff=1.0, days=days,
+    )
+    assert reserve == pytest.approx(days * 24 * _RESERVE_LOAD_KW)

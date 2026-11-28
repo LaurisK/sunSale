@@ -24,6 +24,7 @@ from custom_components.sun_sale.contract.models import (
     TerminalValuation,
 )
 from custom_components.sun_sale.inbound.pricing import build_price_series
+from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 from custom_components.sun_sale.orchestration.debug_view import (
     SunSaleDebugView,
     _coordinator_to_dict,
@@ -65,14 +66,10 @@ def _make_calculation(price_series: PriceSeries) -> CalculationResult:
         SlotDecision(
             start=s.start, end=s.end,
             expected_solar_kwh=0.0,
-            expected_solar_negative_sale_kwh=0.0,
-            notes=(),
         )
         for s in price_series.slots
     )
-    return CalculationResult(
-        slots=slots, feed_in_lockout_windows=(), total_negative_sale_kwh=0.0, computed_at=NOW
-    )
+    return CalculationResult(slots=slots, computed_at=NOW)
 
 
 def make_coordinator(
@@ -100,23 +97,25 @@ def make_coordinator(
     coord.automation_enabled = automation_enabled
     coord.last_dispatched_action = last_dispatched_action
     coord.last_dispatched_at = last_dispatched_at or BASE
-    coord.use_standby = use_standby
-    coord.allow_grid_charging = allow_grid_charging
-    coord.allow_feed_in = allow_feed_in
-    coord.allow_discharge_to_grid = allow_discharge_to_grid
-    coord.mode_change_penalty_eur_per_kwh = mode_change_penalty_eur_per_kwh
-    coord.profitability_tilt_alpha = profitability_tilt_alpha
-    coord.terminal_value_discount = terminal_value_discount
-    coord.load_reserve_enabled = load_reserve_enabled
-    coord.load_reserve_days = 5
-    coord.load_reserve_extra_kwh = 12.5
-    coord.discharge_gate_enabled = discharge_gate_enabled
-    coord.overfill_boost_pct = 20.0
-    coord.feed_in_floor_enabled = feed_in_floor_enabled
-    coord.precharge_enabled = False
-    coord.precharge_days = 3
-    coord.precharge_target_soc_pct = 80.0
-    coord.precharge_haircut_pct = 10.0
+    coord.knobs = ScheduleKnobs(
+        use_standby=use_standby,
+        allow_grid_charging=allow_grid_charging,
+        allow_feed_in=allow_feed_in,
+        allow_discharge_to_grid=allow_discharge_to_grid,
+        mode_change_penalty_eur_per_kwh=mode_change_penalty_eur_per_kwh,
+        profitability_tilt_alpha=profitability_tilt_alpha,
+        terminal_value_discount=terminal_value_discount,
+        load_reserve_enabled=load_reserve_enabled,
+        load_reserve_days=5,
+        load_reserve_extra_kwh=12.5,
+        discharge_gate_enabled=discharge_gate_enabled,
+        overfill_boost_pct=20.0,
+        feed_in_floor_enabled=feed_in_floor_enabled,
+        precharge_enabled=False,
+        precharge_days=3,
+        precharge_target_soc_pct=80.0,
+        precharge_haircut_pct=10.0,
+    )
     coord.battery_config.round_trip_efficiency = 0.9
 
     tariff_cfg: TariffConfig = default_tariff_config()
@@ -225,9 +224,8 @@ def test_pipeline_calculation_present():
     result = _coordinator_to_dict("e", coord)
     calc = result["pipeline"]["calculation"]
     assert calc is not None
-    assert "total_negative_sale_kwh" in calc
-    assert "feed_in_lockout_windows" in calc
-    assert "slots" in calc
+    assert calc["slot_count"] == len(calc["slots"]) == 4
+    assert set(calc["slots"][0]) == {"start", "expected_solar_kwh"}
 
 
 def test_battery_state_in_inputs():
@@ -437,3 +435,36 @@ def test_schedule_precharge_none_for_a_hand_built_schedule():
     """A schedule built without the precharge block reports None."""
     result = _coordinator_to_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["precharge"] is None
+
+
+def test_inputs_yesterday_solar_carries_the_stored_yesterday_bucket():
+    """The forecast check compares the module against this stored copy of yesterday."""
+    from custom_components.sun_sale.contract.models import SolarEntry
+    from custom_components.sun_sale.orchestration.store_codecs import YesterdayBuckets
+
+    coord = make_coordinator()
+    start = BASE.replace(hour=10)
+    coord._yesterday_store.value = YesterdayBuckets(
+        yesterday_date="2024-01-14",
+        yesterday_solar=[SolarEntry(
+            start=start, end=start + timedelta(hours=1), expected_kwh=1.25, source="x",
+        )],
+    )
+
+    stored = _coordinator_to_dict("e", coord)["inputs"]["yesterday_solar"]
+
+    assert stored["date"] == "2024-01-14"
+    assert stored["entries"] == [{
+        "start": start.isoformat(),
+        "end": (start + timedelta(hours=1)).isoformat(),
+        "kwh": 1.25,
+    }]
+
+
+def test_inputs_yesterday_solar_is_empty_before_the_store_has_loaded():
+    coord = make_coordinator()
+    coord._yesterday_store = None
+
+    stored = _coordinator_to_dict("e", coord)["inputs"]["yesterday_solar"]
+
+    assert stored == {"date": None, "entries": []}

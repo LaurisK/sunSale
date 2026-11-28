@@ -146,17 +146,6 @@ def test_soc_percent_and_fraction():
     assert codec.to_canonical(b, 80.0, "") == 0.8       # heuristic: >1 → percent
 
 
-# --- Daily energy: kWh ------------------------------------------------------
-
-def test_daily_energy_normalised_to_kwh():
-    """Daily counters scale Wh→kWh and pass kWh through."""
-    codec = GenericCodec()
-    for sig in (S.GENERATION_DAILY, S.GRID_IMPORT_DAILY, S.GRID_EXPORT_DAILY):
-        b = _binding(sig)
-        assert codec.to_canonical(b, 2500.0, "Wh") == 2.5
-        assert codec.to_canonical(b, 4.0, "kWh") == 4.0
-
-
 # --- signed_polarity helper (drives the live getters + panel spec) ----------
 
 def test_signed_polarity_reflects_codec_flips():

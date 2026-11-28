@@ -581,7 +581,8 @@ def check_forecast_error(snap: Snapshot) -> ForecastErrorCheckResult:
         o_kwh = s.get("observed_kwh", 0.0)
         e_kwh = s.get("error_kwh", 0.0)
         censored = bool(s.get("censored", False))
-        ok = abs(e_kwh - (o_kwh - f_kwh)) < 1e-4
+        # A pending slot (not yet ended, or unobserved) carries -1 in both fields.
+        ok = o_kwh < 0 or abs(e_kwh - (o_kwh - f_kwh)) < 1e-4
         if not ok:
             result.mismatches.append(start_str)
             result.overall_ok = False

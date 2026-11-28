@@ -97,6 +97,8 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
     observed_grid = data.get("observed_grid")
     observed_consumption = data.get("observed_consumption")
     observed_losses = data.get("observed_losses")
+    yesterday_store = getattr(coordinator, "_yesterday_store", None)
+    yesterday_buckets = yesterday_store.value if yesterday_store is not None else None
 
     cfg = coordinator._config  # noqa: SLF001
     return {
@@ -215,14 +217,14 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 if coordinator.tariff_config is not None else None
             ),
             "yesterday_solar": {
-                "date": getattr(coordinator, "_yesterday_stored_date", None),
+                "date": yesterday_buckets.yesterday_date if yesterday_buckets else None,
                 "entries": [
                     {
                         "start": e.start.isoformat(),
                         "end": e.end.isoformat(),
                         "kwh": e.expected_kwh,
                     }
-                    for e in getattr(coordinator, "_yesterday_solar", [])
+                    for e in (yesterday_buckets.yesterday_solar if yesterday_buckets else ())
                 ],
             },
             "counter_snapshot_history": {
@@ -291,18 +293,11 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
             } if price_forecast is not None else None,
             "calculation": {
                 "slot_count": len(calculation.slots),
-                "total_negative_sale_kwh": round(calculation.total_negative_sale_kwh, 4),
                 "computed_at": calculation.computed_at.isoformat(),
-                "feed_in_lockout_windows": [
-                    {"start": w[0].isoformat(), "end": w[1].isoformat()}
-                    for w in calculation.feed_in_lockout_windows
-                ],
                 "slots": [
                     {
                         "start": s.start.isoformat(),
                         "expected_solar_kwh": round(s.expected_solar_kwh, 4),
-                        "expected_solar_negative_sale_kwh": round(s.expected_solar_negative_sale_kwh, 4),
-                        "notes": list(s.notes),
                     }
                     for s in calculation.slots
                 ],
@@ -314,7 +309,11 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 "total_today_so_far_kwh": round(observed_gen.total_today_so_far_kwh, 4),
                 "computed_at": observed_gen.computed_at.isoformat(),
                 "slots": [
-                    {"start": s.start.isoformat(), "generated_kwh": round(s.generated_kwh, 4)}
+                    {
+                        "start": s.start.isoformat(),
+                        "end": s.end.isoformat(),
+                        "generated_kwh": round(s.generated_kwh, 4),
+                    }
                     for s in observed_gen.slots
                 ],
             } if observed_gen is not None else None,
@@ -496,30 +495,30 @@ def _coordinator_to_dict(entry_id: str, coordinator: Any) -> dict:
                 ],
             } if monthly_bill is not None else None,
             "schedule_policy": {
-                "use_standby":             bool(coordinator.use_standby),
-                "allow_grid_charging":     bool(coordinator.allow_grid_charging),
-                "allow_feed_in":           bool(coordinator.allow_feed_in),
-                "allow_discharge_to_grid": bool(coordinator.allow_discharge_to_grid),
-                "load_reserve_enabled":    bool(coordinator.load_reserve_enabled),
-                "load_reserve_days":       int(coordinator.load_reserve_days),
-                "load_reserve_extra_kwh":  round(float(coordinator.load_reserve_extra_kwh), 4),
-                "discharge_gate_enabled":  bool(coordinator.discharge_gate_enabled),
-                "overfill_boost_pct":      round(float(coordinator.overfill_boost_pct), 2),
-                "feed_in_floor_enabled":   bool(coordinator.feed_in_floor_enabled),
-                "precharge_enabled":       bool(coordinator.precharge_enabled),
-                "precharge_days":          int(coordinator.precharge_days),
-                "precharge_target_soc_pct": round(float(coordinator.precharge_target_soc_pct), 2),
-                "precharge_haircut_pct":   round(float(coordinator.precharge_haircut_pct), 2),
+                "use_standby":             bool(coordinator.knobs.use_standby),
+                "allow_grid_charging":     bool(coordinator.knobs.allow_grid_charging),
+                "allow_feed_in":           bool(coordinator.knobs.allow_feed_in),
+                "allow_discharge_to_grid": bool(coordinator.knobs.allow_discharge_to_grid),
+                "load_reserve_enabled":    bool(coordinator.knobs.load_reserve_enabled),
+                "load_reserve_days":       int(coordinator.knobs.load_reserve_days),
+                "load_reserve_extra_kwh":  round(float(coordinator.knobs.load_reserve_extra_kwh), 4),
+                "discharge_gate_enabled":  bool(coordinator.knobs.discharge_gate_enabled),
+                "overfill_boost_pct":      round(float(coordinator.knobs.overfill_boost_pct), 2),
+                "feed_in_floor_enabled":   bool(coordinator.knobs.feed_in_floor_enabled),
+                "precharge_enabled":       bool(coordinator.knobs.precharge_enabled),
+                "precharge_days":          int(coordinator.knobs.precharge_days),
+                "precharge_target_soc_pct": round(float(coordinator.knobs.precharge_target_soc_pct), 2),
+                "precharge_haircut_pct":   round(float(coordinator.knobs.precharge_haircut_pct), 2),
                 "mode_change_penalty_eur_per_kwh": round(
-                    float(coordinator.mode_change_penalty_eur_per_kwh), 6,
+                    float(coordinator.knobs.mode_change_penalty_eur_per_kwh), 6,
                 ),
                 "profitability_tilt_alpha": round(
-                    float(coordinator.profitability_tilt_alpha), 4,
+                    float(coordinator.knobs.profitability_tilt_alpha), 4,
                 ),
                 "terminal_value_discount": round(
-                    float(coordinator.terminal_value_discount), 4,
+                    float(coordinator.knobs.terminal_value_discount), 4,
                 ),
-                "max_discharge_to_grid_kw": coordinator.max_discharge_to_grid_kw,
+                "max_discharge_to_grid_kw": coordinator.knobs.max_discharge_to_grid_kw,
                 "export_limit_kw": (
                     getattr(coordinator, "_export_limit_w", DEFAULT_EXPORT_LIMIT_W)
                     / 1000.0
@@ -671,7 +670,7 @@ def _effective_caps_block(coordinator: Any) -> dict | None:
     capability = coordinator._current_capability()
     if capability is None:
         return None
-    knobs = coordinator._read_schedule_knobs()
+    knobs = coordinator.read_schedule_knobs()
     return {
         "max_battery_charge_kw":  capability.max_battery_charge_kw,
         "max_battery_discharge_kw": capability.max_battery_discharge_kw,

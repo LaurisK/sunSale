@@ -51,6 +51,7 @@ from ...contract.models import (
     GridImportPowerReading,
     PvPowerReading,
 )
+from ...ha_state import is_usable_state
 from ..telemetry import (
     SignalBinding,
     SignalRole,
@@ -106,7 +107,7 @@ class ResampleSources:
 
 async def fetch_series(
     hass: Any, entity_id: str, start: datetime, end: datetime,
-) -> _Series:
+) -> _Series | None:
     """Return recorder state changes for ``entity_id`` as ``(ts, value, unit)``.
 
     Numeric states only; unavailable / unknown / non-float states are dropped.
@@ -120,9 +121,11 @@ async def fetch_series(
         end: Inclusive UTC window end.
 
     Returns:
-        Time-sorted list of ``(last_updated, float_value, unit_str)``. Empty
-        when the entity is unset, the recorder is unavailable, or no numeric
-        states fall in the window.
+        Time-sorted list of ``(last_updated, float_value, unit_str)``; empty
+        when the entity is unset or no numeric states fall in the window.
+        ``None`` when the recorder could not be asked (not installed, or the
+        query failed): the window was not read, which a caller must not take
+        for "nothing happened in it".
     """
     if not entity_id:
         return []
@@ -132,7 +135,7 @@ async def fetch_series(
             state_changes_during_period,
         )
     except ImportError:
-        return []
+        return None
 
     try:
         instance = get_instance(hass)
@@ -143,13 +146,13 @@ async def fetch_series(
         _LOGGER.warning(
             "Recorder resample fetch failed for %s", entity_id, exc_info=True,
         )
-        return []
+        return None
 
     states = states_dict.get(entity_id, []) if states_dict else []
     out: _Series = []
     for s in states:
-        raw = getattr(s, "state", None)
-        if raw in (None, "unavailable", "unknown", ""):
+        raw = getattr(s, "state", "")
+        if not is_usable_state(raw):
             continue
         try:
             value = float(raw)
@@ -365,13 +368,11 @@ def merge_by_timestamp(existing: Sequence, resampled: Sequence) -> tuple:
     return tuple(merged)
 
 
-# How far back of already-seen time each incremental fetch re-reads. The
-# steady-state fetch is just "since the last update" (≈ one cycle), but a
-# transient recorder failure returns no rows for that window; re-reading a
-# short overlap each cycle heals such a gap on the next successful fetch
-# (the dedup in ``_merge_series`` absorbs the re-read rows). Downtime longer
-# than this is still covered: ``_last_end`` only advances when ``update`` runs,
-# so the gap after a restart/pause is fetched from the stale ``_last_end``.
+# How far back of already-fetched time each incremental fetch re-reads, so a
+# row the recorder had not committed yet when the previous fetch ran is picked
+# up by the next one (the dedup in ``_merge_series`` absorbs the re-read rows).
+# A failed fetch does not advance that entity's ``_last_end_by_entity`` entry,
+# so an outage of any length is fetched from where it began, not from here.
 _RESAMPLE_REFETCH_OVERLAP = timedelta(minutes=10)
 
 
@@ -430,8 +431,8 @@ class RecorderResampler:
     """Stateful incremental recorder resampler for the observer streams.
 
     Holds an in-memory raw-state buffer per source entity. Each ``update``
-    fetches only the recorder rows since the previous call (plus a short
-    re-fetch overlap to self-heal a transient recorder failure), merges and
+    fetches only the recorder rows since that entity's last successful fetch
+    (plus a short re-fetch overlap for rows committed late), merges and
     trims them to the observer window, then rebuilds the four reading/sample
     lists from the buffers via the pure builders above. Only the recorder I/O
     is incremental — the pure rebuild runs over the trimmed in-memory buffer,
@@ -451,7 +452,7 @@ class RecorderResampler:
         self._roles = _resolve_roles(sources)
         self._codec: TelemetryCodec = sources.codec
         self._buffers: dict[str, _Series] = {}
-        self._last_end: datetime | None = None
+        self._last_end_by_entity: dict[str, datetime] = {}
 
     def _entities(self) -> set[str]:
         """Return the unique, non-empty source entity IDs to fetch."""
@@ -481,16 +482,19 @@ class RecorderResampler:
             corresponding reading/sample type. Streams with no buffered data
             are omitted.
         """
-        if self._last_end is None:
-            fetch_start = window_start
-        else:
-            fetch_start = max(window_start, self._last_end - _RESAMPLE_REFETCH_OVERLAP)
         for eid in self._entities():
+            last_end = self._last_end_by_entity.get(eid)
+            if last_end is None:
+                fetch_start = window_start
+            else:
+                fetch_start = max(window_start, last_end - _RESAMPLE_REFETCH_OVERLAP)
             new = await fetch_series(hass, eid, fetch_start, now)
+            if new is None:
+                continue
             self._buffers[eid] = _merge_series(
                 self._buffers.get(eid, []), new, window_start,
             )
-        self._last_end = now
+            self._last_end_by_entity[eid] = now
         return self._build()
 
     def _build(self) -> dict[str, list]:

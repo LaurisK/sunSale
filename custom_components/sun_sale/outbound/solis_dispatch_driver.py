@@ -50,6 +50,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 
 from ..contract.models import InverterCapability, InverterModeReading, StorageMode
+from ..ha_state import is_usable_state
 from .driver import ControlRow, ControlStatus
 from .solis_driver import SolisDriver
 from .storage_mode_specs import StorageModeSpec
@@ -743,7 +744,7 @@ class SolisDispatchDriver:
         if not entity_id:
             return None
         state = self._hass.states.get(entity_id)
-        if state is None or state.state in ("unknown", "unavailable", ""):
+        if state is None or not is_usable_state(state.state):
             return None
         try:
             return float(state.state)

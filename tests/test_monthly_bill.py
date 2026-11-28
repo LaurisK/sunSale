@@ -140,6 +140,60 @@ def test_compute_bill_slots_exports_priced_with_sell_even_when_negative():
     assert out[0].net_cost_eur == 0.05    # exporting on a negative sell costs us
 
 
+def test_in_progress_slot_is_billed_for_the_energy_observed_so_far():
+    """1.0 kWh imported in the first 10 minutes of a 15-minute slot costs 1.0 kWh, not 0.667."""
+    t0 = datetime(2026, 5, 29, 0, 0, tzinfo=UTC)
+    now = t0 + timedelta(minutes=10)
+    ps = _price_series([_slot(t0, t0 + timedelta(minutes=15), buy=0.25, sell=0.10)])
+    # What the observed series holds for the running slot: energy up to `now`.
+    grid = ObservedGridSeries(
+        slots=(ObservedGridSlot(
+            start=t0, end=t0 + timedelta(minutes=15),
+            imported_kwh=1.0, exported_kwh=0.0, source="inverter",
+        ),),
+        computed_at=now,
+    )
+
+    out = compute_bill_slots(grid, ps, t0, now)
+
+    assert out[0].imported_kwh == 1.0, "the running slot's observed energy was scaled down a second time"
+    assert out[0].net_cost_eur == 0.25
+
+
+def test_running_bill_matches_the_energy_imported_so_far_mid_slot():
+    """Today's cost 14 minutes into a quarter-hour is the cost of everything imported so far."""
+    day_start = datetime(2026, 5, 29, 21, 0, tzinfo=UTC)  # local midnight (UTC+3)
+    ps = _build_pricing_for_window(day_start - timedelta(days=1), day_start + timedelta(days=1),
+                                   buy=0.10, sell=0.05)
+    samples = _samples_every_minute(day_start - timedelta(days=1), count=24 * 60 + 14 * 60, power_kw=1.0)
+    now = day_start + timedelta(hours=13, minutes=14)  # 14 minutes into the 13:00 slot
+    grid = _grid_series_from_samples(samples, ps, now)
+
+    result = build_monthly_bill_result(
+        grid_series=grid, price_series=ps, stored_state=None, local_tz=LOCAL_TZ, now=now,
+    )
+
+    imported_kwh = 13.0 + 14.0 / 60.0   # 1 kW since local midnight
+    assert abs(result.today_cost_eur - imported_kwh * 0.10) < 2e-4, "today's cost under-states the running slot"
+
+
+def test_a_window_that_starts_mid_slot_still_bills_only_its_share():
+    """Hourly slots with a half-hour window edge: the two sides of the edge bill the slot once."""
+    t0 = datetime(2026, 5, 29, 0, 0, tzinfo=UTC)
+    slot = _slot(t0, t0 + timedelta(hours=1), buy=0.20, sell=0.10)
+    ps = _price_series([slot])
+    grid = ObservedGridSeries(
+        slots=(ObservedGridSlot(
+            start=t0, end=t0 + timedelta(hours=1),
+            imported_kwh=2.0, exported_kwh=0.0, source="inverter",
+        ),),
+        computed_at=t0 + timedelta(hours=3),
+    )
+    before = compute_bill_slots(grid, ps, t0 - timedelta(hours=1), t0 + timedelta(minutes=30))
+    after = compute_bill_slots(grid, ps, t0 + timedelta(minutes=30), t0 + timedelta(hours=2))
+    assert before[0].imported_kwh + after[0].imported_kwh == 2.0
+
+
 # ---------------------------------------------------------------------------
 # build_monthly_bill_result
 # ---------------------------------------------------------------------------
@@ -397,7 +451,7 @@ def test_compute_bill_slots_skips_unpriced_slots():
                 imported_kwh=1.0, exported_kwh=0.0, source="inverter",
             ),
         ),
-        computed_at=t0,
+        computed_at=t0 + timedelta(minutes=30),  # the series holds slots observed through here
     )
 
     out = compute_bill_slots(grid, ps, t0, t0 + timedelta(minutes=30))

@@ -5,6 +5,26 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from enum import Enum
 
+from .const import (
+    DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID,
+    DEFAULT_SCHEDULE_ALLOW_FEED_IN,
+    DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
+    DEFAULT_SCHEDULE_DISCHARGE_GATE,
+    DEFAULT_SCHEDULE_FEED_IN_FLOOR,
+    DEFAULT_SCHEDULE_LOAD_RESERVE,
+    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
+    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
+    DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
+    DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
+    DEFAULT_SCHEDULE_PRECHARGE,
+    DEFAULT_SCHEDULE_PRECHARGE_DAYS,
+    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
+    DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
+    DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
+    DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
+    DEFAULT_SCHEDULE_USE_STANDBY,
+)
+
 
 @dataclass(frozen=True)
 class PriceEntry:
@@ -58,7 +78,7 @@ class PriceFormula:
     """One side (buy or sell) of the tariff: energy, markup, grid fee, VAT.
 
     Buy: ``(energy + markup + grid_fee) × (1 + vat)``; sell: ``(energy −
-    markup − grid_fee) × (1 − vat)`` (see pipeline/tariff.py). ``energy`` is
+    markup − grid_fee) × (1 − vat)`` (see inbound/tariff.py). ``energy`` is
     the market price when ``energy_mode`` is dynamic, else ``fixed_price``.
     ``grid_fees`` holds 1, 2 or 4 per-kWh fees; with more than one, the
     ``schedules`` say which is active per season / day type / time of day,
@@ -277,7 +297,7 @@ class RunningSellAverage:
     Each local day it moves to ``0.9 × previous + 0.1 × yesterday's realized
     sell price`` — the kWh-weighted mean sell price of the slots the battery
     really discharged to the grid in
-    (``pipeline.discharge_gate.fold_running_average``). ``day`` is the watermark
+    (``pipeline.discharge_gate.fold_running``). ``day`` is the watermark
     that makes the update happen once per day however often the cycle runs.
     """
     value_eur_kwh: float
@@ -325,7 +345,7 @@ class RunningBuyAverage:
     The buy-side twin of :class:`RunningSellAverage` — the same ``0.9 × previous
     + 0.1 × yesterday's realized`` fold over the slots the battery really charged
     from the grid in, once per local day
-    (``pipeline.precharge.fold_running_buy_average``).
+    (``pipeline.discharge_gate.fold_running``).
     """
     value_eur_kwh: float
     day: date
@@ -440,29 +460,31 @@ class SchedulePolicy:
             ``slot_physics`` reflects what the hardware accepts rather than what
             was configured. ``None`` = leave ``BatteryConfig`` untouched.
     """
-    use_standby: bool = True
-    allow_grid_charging: bool = True
-    allow_feed_in: bool = True
-    allow_discharge_to_grid: bool = True
-    mode_change_penalty_eur_per_kwh: float = 0.005
-    profitability_tilt_alpha: float = 0.5
-    terminal_value_discount: float = 0.5
+    use_standby: bool = DEFAULT_SCHEDULE_USE_STANDBY
+    allow_grid_charging: bool = DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING
+    allow_feed_in: bool = DEFAULT_SCHEDULE_ALLOW_FEED_IN
+    allow_discharge_to_grid: bool = DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID
+    mode_change_penalty_eur_per_kwh: float = DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH
+    profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA
+    terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT
     max_discharge_to_grid_kw: float | None = None  # None → hardware max
     export_limit_kw: float | None = None  # None → uncapped
     max_battery_charge_kw: float | None = None     # None → use BatteryConfig
     max_battery_discharge_kw: float | None = None  # None → use BatteryConfig
     # Value the next days' uncovered house load at buy price at the horizon end
     # (see pipeline.schedule.load_reserve_kwh). Off → the flat terminal value.
-    load_reserve_enabled: bool = False
-    load_reserve_days: int = 3              # days after the horizon end covered
-    load_reserve_extra_kwh: float = 0.0     # AC kWh held on top (e.g. EV charge)
-    discharge_gate_enabled: bool = False
-    overfill_boost: float = 0.2             # fraction added to the forecast when planning
-    feed_in_floor_enabled: bool = False
-    precharge_enabled: bool = False
-    precharge_days: int = 3                 # days of forecast solar looked at
-    precharge_target_soc: float = 0.8       # fraction held at the horizon end
-    precharge_haircut: float = 0.0          # fraction taken off the forecast sun
+    load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
+    load_reserve_days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS   # days after the horizon end covered
+    load_reserve_extra_kwh: float = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH  # AC kWh held on top (e.g. EV charge)
+    discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
+    # Fraction added to the forecast when planning (the knob is in percent).
+    overfill_boost: float = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT / 100.0
+    feed_in_floor_enabled: bool = DEFAULT_SCHEDULE_FEED_IN_FLOOR
+    precharge_enabled: bool = DEFAULT_SCHEDULE_PRECHARGE
+    precharge_days: int = DEFAULT_SCHEDULE_PRECHARGE_DAYS   # days of forecast solar looked at
+    # Fraction held at the horizon end, and fraction taken off the forecast sun.
+    precharge_target_soc: float = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT / 100.0
+    precharge_haircut: float = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT / 100.0
 
 
 @dataclass(frozen=True)
@@ -689,7 +711,7 @@ class GenerationSeries:
 
     - slots: price-grid-aligned GenerationSlots covering yesterday 00:00 → tomorrow 23:59,
       one per pricing slot. Consumed by calculation (energy_between, per-slot expected solar
-      for lockout logic).
+      for the schedule).
     - today_remaining_kwh: sum of expected_kwh for today's slots with start >= now.
     - total_yesterday_kwh, total_today_kwh, total_tomorrow_kwh: full-day sums over the slot
       grid, sensor attributes only.
@@ -807,8 +829,9 @@ class ForecastErrorSeries:
     """Aligned forecast/observed error series over the overlap window.
 
     ``slots`` spans the whole forecast window, so it includes future slots that
-    have no observation yet; those carry the ``-1.0`` sentinel in every
-    observed-side field so a chart can draw "no data yet". **The aggregate
+    have no observation yet, and the slot still running (its observation is
+    partial); those carry the ``-1.0`` sentinel in every observed-side field so
+    a chart can draw "no data yet". **The aggregate
     statistics below are computed over the matched slots only.** That makes
     ``len(slots)`` and the statistics describe different populations — summing
     ``observed_kwh`` across ``slots`` yields nonsense (a 72 h window that is
@@ -829,20 +852,16 @@ class ForecastErrorSeries:
 
 @dataclass(frozen=True)
 class SlotDecision:
-    """Per-slot decision flags produced by the Calculator stage."""
+    """Per-slot output of the Calculator stage: the solar expected in one plannable slot."""
     start: datetime
     end: datetime
     expected_solar_kwh: float       # expected generation this slot
-    expected_solar_negative_sale_kwh: float  # production during negative-sale (reported only)
-    notes: tuple[str, ...]          # e.g. ("battery_full_during_lockout", "paid_to_charge")
 
 
 @dataclass(frozen=True)
 class CalculationResult:
-    """Output of the Calculator stage."""
+    """Output of the Calculator stage: one SlotDecision per plannable price slot."""
     slots: tuple[SlotDecision, ...]
-    feed_in_lockout_windows: tuple[tuple[datetime, datetime], ...]
-    total_negative_sale_kwh: float  # sum across locked-out slots — reported, no decision
     computed_at: datetime
 
 
@@ -882,9 +901,6 @@ class YesterdayPrices:
 class SolarData:
     """Primary data: unified solar forecast for yesterday + today + tomorrow."""
     entries: list[SolarEntry]        # sorted by start, all panels combined
-    total_today_kwh: float           # sum of expected_kwh for today's slots
-    today_remaining_kwh: float       # sum of today's slots with start >= now
-    primary_source: str              # "open_meteo" | "forecast_solar" | "none"
 
 
 @dataclass(frozen=True)
@@ -936,17 +952,6 @@ class GenerationReading:
 
 
 @dataclass(frozen=True)
-class GenerationHistory:
-    """Primary data: ordered samples of the inverter today-total counter.
-
-    Coordinator appends each cycle's `GenerationReading` and persists the
-    rolling list (≥ 2 days) so the inbound module can difference samples
-    across yesterday → now (fallback) and apply end-of-day correction.
-    """
-    samples: tuple[GenerationReading, ...]   # sorted by timestamp ascending
-
-
-@dataclass(frozen=True)
 class EstimatedCapacity:
     """Primary data: current CapacityEstimator result, set by coordinator pre-DAG."""
     value_kwh: float
@@ -956,12 +961,11 @@ class EstimatedCapacity:
 class ConsumptionDayRecord:
     """One local-date's hour-bucket consumption totals.
 
-    Built once per local day from the day's ``ObservedConsumptionSeries`` —
-    each ``hour_kwh[h]`` is the sum of ``consumed_kwh`` across the price-grid
-    slots whose local start-hour equals ``h``. ``hour_completeness[h]`` is
-    the fraction of expected price-grid slots in that hour that contributed
-    at least one derived sample, so the baseload builder can drop hours
-    where the inverter was offline.
+    Built once per local day from the day's derived-power samples — each
+    ``hour_kwh[h]`` is the time-weighted mean consumption power of local hour
+    ``h`` (each sample held until the next) times one hour.
+    ``hour_completeness[h]`` is the share of that hour the held samples cover,
+    so the baseload builder can drop hours where the inverter was offline.
     """
     local_date: date
     hour_kwh: tuple[float, ...]                 # length 24, kWh by local hour 0..23
@@ -1052,29 +1056,17 @@ class WeatherForecastData:
 
 @dataclass(frozen=True)
 class PriceDayRecord:
-    """One settled local day of price statistics plus the weather that day.
+    """One settled local day: its hourly price curve and the weather that day.
 
-    Persisted rolling history. Holds the fitted targets and their features
-    together so the model can be refit from the store alone, with no need to
-    re-derive anything from raw price or weather series.
+    Persisted rolling history the online shape engine trains on. A day is its
+    ``curve``; everything else describes the inputs the engine was served.
     """
     day: date
-    day_class: DayClass
-    peak_1h_eur_kwh: float
-    trough_1h_eur_kwh: float
-    negative_hours: float
-    mean_eur_kwh: float
-    # None on records settled while the wide band was 3 h: only the statistics
-    # are stored, not the price curve, so those days cannot be recomputed.
-    peak_4h_eur_kwh: float | None = None
-    trough_4h_eur_kwh: float | None = None
     wind_speed_kmh: float | None = None
     temperature_c: float | None = None
-    solar_kwh: float | None = None       # that day's own PV total
-    negative_generation_kwh: float | None = None  # PV that landed in those hours
     # The day's settled prices as 24 hourly means in local clock order. The
-    # online shape engine trains on these; records written before it existed
-    # carry None and are skipped rather than migrated.
+    # online shape engine trains on these. A day whose slots do not cover every
+    # hour carries None and is skipped rather than interpolated.
     curve: tuple[float, ...] | None = None
     # What the engine said this day would look like, frozen a day ahead. Kept
     # beside the settled curve so the two can be drawn against each other.
@@ -1098,7 +1090,6 @@ class DayFeatureVintage:
     lead_days: int
     wind_speed_kmh: float | None = None
     temperature_c: float | None = None
-    solar_kwh: float | None = None
     cloud_coverage_pct: float | None = None
 
 
@@ -1133,7 +1124,7 @@ class OnlineShapeState:
 
 @dataclass(frozen=True)
 class PriceCurveHistory:
-    """Primary data: rolling settled-day statistics plus pending feature vintages."""
+    """Primary data: rolling settled-day price curves plus pending feature vintages, predictions and errors."""
     records: tuple[PriceDayRecord, ...] = ()      # sorted by day ascending
     vintages: tuple[DayFeatureVintage, ...] = ()  # captured, not yet settled
     # Predictions frozen at issue time, consumed when their day settles.
@@ -1171,31 +1162,15 @@ class PriceDayStats:
     ``source`` distinguishes a settled auction day from a modelled one, so
     consumers can weight them differently; ``confidence`` is 1.0 for settled
     days and decays with horizon and model skill otherwise.
-
-    ``negative_generation_kwh`` splits into ``absorbable_kwh`` and
-    ``surplus_kwh``. The split is what makes the figure actionable: surplus is
-    the PV that will be produced into loss-making prices **even if the battery
-    is completely empty by then**, so it cannot be stored and cannot be sold at
-    a profit. A day whose surplus is large says the battery must be empty
-    before it, which is a reason to sell earlier — at today's mediocre price if
-    that is the best on offer — rather than arrive full and spill.
     """
     day: date
-    day_class: DayClass
     horizon_days: int                     # 0 = today, 1 = tomorrow, …
     source: str                           # one of the PRICE_STAT_SOURCE_* values
     peak_1h_eur_kwh: float
     peak_4h_eur_kwh: float | None         # None on a modelled day until 4 h history exists
     trough_1h_eur_kwh: float
     trough_4h_eur_kwh: float | None
-    negative_hours: float                 # hours at or below the export break-even
-    negative_generation_kwh: float        # PV kWh expected to land in those hours
     confidence: float = 1.0               # 0.0–1.0
-    # Split of negative_generation_kwh into what the site could take and what it
-    # cannot. ``None`` when battery capacity is unknown and the split cannot be
-    # computed — distinct from a computed zero.
-    absorbable_kwh: float | None = None
-    surplus_kwh: float | None = None
 
     @property
     def spread_4h_eur_kwh(self) -> float | None:
@@ -1219,7 +1194,6 @@ class PriceDayStats:
 
         return {
             "day": self.day.isoformat(),
-            "day_class": self.day_class.value,
             "horizon_days": self.horizon_days,
             "source": self.source,
             "peak_1h_eur_kwh": round(self.peak_1h_eur_kwh, ndigits),
@@ -1227,15 +1201,6 @@ class PriceDayStats:
             "trough_1h_eur_kwh": round(self.trough_1h_eur_kwh, ndigits),
             "trough_4h_eur_kwh": _opt(self.trough_4h_eur_kwh),
             "spread_4h_eur_kwh": _opt(self.spread_4h_eur_kwh),
-            "negative_hours": round(self.negative_hours, 2),
-            "negative_generation_kwh": round(self.negative_generation_kwh, ndigits),
-            "absorbable_kwh": (
-                round(self.absorbable_kwh, ndigits)
-                if self.absorbable_kwh is not None else None
-            ),
-            "surplus_kwh": (
-                round(self.surplus_kwh, ndigits) if self.surplus_kwh is not None else None
-            ),
             "confidence": round(self.confidence, 3),
         }
 
@@ -1468,12 +1433,6 @@ class GridImportTodayReading:
 
 
 @dataclass(frozen=True)
-class GridImportTodayHistory:
-    """Primary data: rolling samples of the today-total imported-kWh counter."""
-    samples: tuple[GridImportTodayReading, ...]   # sorted by timestamp ascending
-
-
-@dataclass(frozen=True)
 class GridExportTodayReading:
     """Primary data: one snapshot of the inverter's today-total exported-kWh counter.
 
@@ -1483,12 +1442,6 @@ class GridExportTodayReading:
     """
     today_total_kwh: float
     timestamp: datetime
-
-
-@dataclass(frozen=True)
-class GridExportTodayHistory:
-    """Primary data: rolling samples of the today-total exported-kWh counter."""
-    samples: tuple[GridExportTodayReading, ...]   # sorted by timestamp ascending
 
 
 @dataclass(frozen=True)
@@ -1683,8 +1636,8 @@ class ObservedConsumptionSeries:
 
     Covers yesterday 00:00 local → now. Today's slots are raw averages of the
     cycle-derived consumption formula; yesterday's slots come from
-    ``BakedObservedHistory`` when a record exists (Phase-3 bake-in not yet
-    wired for this side — yesterday currently stays raw too).
+    ``BakedObservedHistory`` when a record exists (no bake-in is wired for this
+    side, so yesterday currently stays raw too).
     """
     slots: tuple[ObservedConsumptionSlot, ...]
     computed_at: datetime
@@ -1805,7 +1758,7 @@ class StorageMode(Enum):
     NoExport   = "no_export"    # 43110=1  (SelfUse) — export prohibited
     Discharge  = "discharge"    # 43110=64 (FeedIn) — force discharge, export at deployment cap
     GridCharge = "grid_charge"  # 43110=33 (SelfUse|GridCharge) — force grid charge
-    StandBy    = "stand_by"     # 43110=1  (SelfUse) — no battery flow, no grid exchange
+    StandBy    = "stand_by"     # 43110=1  (SelfUse) — discharge barred, export off; charges from surplus
     TRACK      = "track"        # real-time VPP setpoint follower (future hook)
     UNKNOWN    = "unknown"      # observed bitmask does not map to any named mode
 
@@ -1827,6 +1780,33 @@ DISPATCHABLE_MODES: tuple[StorageMode, ...] = (
     StorageMode.Discharge,
     StorageMode.FeedIn,
 )
+
+
+class InverterPlatform(Enum):
+    """Supported HA inverter integrations.
+
+    ``SOLIS`` has the original register-level write path (``InverterController``
+    + ``SolisDriver``). ``HUAWEI_SOLAR``, ``SOLAX``, ``SUNGROW``, ``GOODWE`` and
+    ``DEYE`` have entity-driven control drivers built on
+    ``outbound/entity_control.py`` — implemented but **untested against
+    hardware** (see each ``*_driver.py`` module's observations). ``FRONIUS``,
+    ``SMA`` and ``KOSTAL`` are stubs carrying implementation notes only (their
+    HA integrations are read-only or need raw-Modbus plumbing the driver layer
+    does not yet have). The remaining values expose telemetry with a no-op
+    ``apply_mode``.
+    """
+
+    HUAWEI_SOLAR = "huawei_solar"
+    SOLAREDGE = "solaredge"
+    GOODWE = "goodwe"
+    SOLIS = "solis_modbus"
+    SOLAX = "solax_modbus"
+    SUNGROW = "sungrow"
+    DEYE = "deye"
+    FRONIUS = "fronius"
+    SMA = "sma"
+    KOSTAL = "kostal_plenticore"
+    GENERIC = "generic"
 
 
 # NOTE: the concrete per-mode register targets (formerly ``StorageModeSpec``)

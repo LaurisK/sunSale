@@ -146,7 +146,7 @@ def test_translator_returns_none_when_soc_unavailable():
 
     translator = BatteryTranslator(_StubInverter(soc=None), household_load_entity="")
     now = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-    result = asyncio.run(translator.translate(_StubHass(), None, {}, now))
+    result = asyncio.run(translator.translate(_StubHass(), None, now))
     assert result is None
 
 
@@ -158,7 +158,7 @@ def test_translator_produces_reading_when_soc_present():
 
     translator = BatteryTranslator(_StubInverter(soc=0.42), household_load_entity="")
     now = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-    result = asyncio.run(translator.translate(_StubHass(), None, {}, now))
+    result = asyncio.run(translator.translate(_StubHass(), None, now))
     assert isinstance(result, BatteryReading)
     assert result.soc == 0.42
     assert result.power_kw == 1.5
@@ -200,7 +200,7 @@ def test_injected_battery_source_overrides_inverter_battery_reads():
         battery_source=_StubBatterySource(),
     )
     now = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-    result = asyncio.run(translator.translate(_StubHass(), None, {}, now))
+    result = asyncio.run(translator.translate(_StubHass(), None, now))
     assert isinstance(result, BatteryReading)
     # Battery fields come from the injected source, not the inverter stub.
     assert result.soc == 0.77

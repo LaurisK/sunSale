@@ -2,7 +2,7 @@
 
 Both directions use the same three kinds of page, stored in one formula dict
 per direction (``CONF_PRICE_BUY`` / ``CONF_PRICE_SELL``, see
-``pipeline/tariff.py``):
+``inbound/tariff.py``):
 
 - **formula** — energy (market or fixed price), markup, VAT, the number of
   grid-fee tariffs (1, 2 or 4) and whether seasons, weekends and holidays get
@@ -47,7 +47,7 @@ from ..contract.const import (
     SEASON_WINTER,
     TARIFF_COUNTS,
 )
-from ..pipeline.tariff import (
+from ..inbound.tariff import (
     ALL_SCHEDULE_KEYS,
     format_switches,
     parse_hhmm,

@@ -6,8 +6,7 @@ energy counters — all live on the *same hardware* the control mapping already
 resolved. So the setup flow should not ask the user to pick them out of every
 sensor in Home Assistant; it should offer the ones on their inverter.
 
-That is what this module does, in the spirit of
-:mod:`.metered_device_resolver`: take the platform's own role map, find the HA
+That is what this module does: take the platform's own role map, find the HA
 device(s) those entities belong to, and classify everything else on those
 devices by what each source needs. The output feeds the picker lists on the
 ``sources`` / ``sources_energy`` pages; when a role finds no candidate the page
@@ -63,7 +62,7 @@ from ..contract.const import (
     CONF_INVERTER_PLATFORM,
     DOMAIN,
 )
-from ..outbound.inverter import InverterPlatform
+from ..contract.models import InverterPlatform
 from .inverter_discovery import discovery_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -404,7 +403,7 @@ def _resolved_roles(hass: HomeAssistant, data: dict) -> dict[str, str]:
     Returns:
         The platform's role map, or ``{}`` while the inverter section is too
         incomplete to resolve one — a half-filled flow is the normal case here,
-        not an error (same guard as ``inverter_grid_meters``).
+        not an error.
     """
     try:
         platform = InverterPlatform(data[CONF_INVERTER_PLATFORM])
@@ -424,8 +423,7 @@ def _attributes(hass: HomeAssistant) -> Attributes:
 def inverter_device_entries(hass: HomeAssistant, data: dict) -> tuple[list[Any], dict[str, str]]:
     """Return every entity on the inverter's device(s), plus its resolved roles.
 
-    The inverter's devices are found the way :func:`inverter_grid_meters` finds
-    them: whatever the platform's discovery resolved must itself live on the
+    Whatever the platform's discovery resolved must itself live on the
     hardware, so those entities' ``device_id``s *are* the inverter.
 
     Args:

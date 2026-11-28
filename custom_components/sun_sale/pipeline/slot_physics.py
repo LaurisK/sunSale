@@ -13,7 +13,7 @@ Conventions:
   - Energies are slot-totals in kWh (positive).
   - ``grid_in_kwh`` is imported from the grid; ``grid_out_kwh`` is exported.
   - ``batt_charge_kwh`` is AC energy drawn into the battery (no loss on the
-    charge leg, matching ``pipeline.battery.trade_profit_per_kwh``). The
+    charge leg; the round-trip loss sits on the discharge leg). The
     storage-side SoC gain is ``batt_charge_kwh / est_capacity_kwh``.
   - ``batt_discharge_kwh`` is AC energy delivered by the battery; the
     underlying storage drain is ``batt_discharge_kwh / round_trip_efficiency``.
@@ -21,8 +21,8 @@ Conventions:
     stored, nor exported.
   - ``reward_eur`` = ``grid_out * sell − grid_in * buy − throughput * deg``,
     where throughput is the storage-side battery energy moved (charge AC +
-    discharge AC / efficiency); matches the round-trip ``deg × 2`` accounting
-    used by ``trade_profit_per_kwh``.
+    discharge AC / efficiency), so a full charge-discharge cycle pays the
+    wear twice (``deg × 2`` per kWh round trip).
 
 slot_physics never "second-guesses" a mode: FeedIn/SelfUse will export
 even when ``sell_eur_kwh < 0`` because that's what the hardware does. The
@@ -515,8 +515,7 @@ def _new_soc(
 
     Charge is loss-free on the storage side (1 kWh AC in → 1 kWh stored);
     discharge applies the full round-trip efficiency loss on the AC side
-    (1 kWh stored → eff kWh AC out). Matches the convention used by
-    ``pipeline.battery.trade_profit_per_kwh``.
+    (1 kWh stored → eff kWh AC out).
 
     Args:
         soc_in: SoC at the start of the slot.

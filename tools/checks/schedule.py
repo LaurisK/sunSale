@@ -38,14 +38,14 @@ class ScheduleCheckResult:
 _EUR_TOL = 1e-3
 _KWH_TOL = 0.05
 
-# Mirrors pipeline.schedule.LOAD_RESERVE_DAYS — used when the snapshot's
+# Mirrors DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS in contract/const.py — used when the snapshot's
 # policy block predates the load_reserve_days knob.
 _LOAD_RESERVE_DAYS = 3
 
 
 @dataclass
 class TerminalCheck:
-    """Declared vs recomputed end-of-horizon valuation (docs/load_reserve_plan.md)."""
+    """Declared vs recomputed end-of-horizon valuation."""
 
     enabled: bool = False
     declared_flat_eur_kwh: float = 0.0

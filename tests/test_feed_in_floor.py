@@ -69,7 +69,7 @@ def plan(prices, solar, *, enabled: bool = True, avg: float | None = AVG,
     state = default_battery_state(soc)
     deg = degradation_cost_per_kwh(bc, state)
     series = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(series, _gen(solar), state, NOW)
+    calc = calculate(series, _gen(solar), NOW)
     return optimize_schedule(
         series, calc, bc, state, deg, NOW, local_tz=UTC,
         running_average=None if avg is None else RunningSellAverage(avg, TODAY),

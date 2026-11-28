@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 from custom_components.sun_sale.switch import (
     AllowDischargeToGridSwitch,
     AllowFeedInSwitch,
@@ -67,11 +68,10 @@ def test_device_info_contains_domain_identifier():
 # ---------------------------------------------------------------------------
 
 
-def _make_policy_switch(cls, **coord_attrs):
-    """Build a policy switch wired to a MagicMock coordinator with the given attrs."""
+def _make_policy_switch(cls, **knob_values):
+    """Build a policy switch wired to a coordinator holding real ScheduleKnobs."""
     coord = MagicMock()
-    for k, v in coord_attrs.items():
-        setattr(coord, k, v)
+    coord.knobs = ScheduleKnobs(**knob_values)
     entry = MagicMock()
     entry.entry_id = "test_entry"
     return cls(coord, entry), coord
@@ -94,7 +94,7 @@ def test_policy_switch_mirrors_coordinator(cls, attr, suffix):
     sw, coord = _make_policy_switch(cls, **{attr: True})
     assert sw.is_on is True
     assert sw._attr_unique_id == f"test_entry_{suffix}"
-    setattr(coord, attr, False)
+    setattr(coord.knobs, attr, False)
     assert sw.is_on is False
 
 
@@ -114,9 +114,9 @@ def test_policy_switch_mirrors_coordinator(cls, attr, suffix):
 async def test_policy_switch_turn_on_off(cls, attr):
     sw, coord = _make_policy_switch(cls, **{attr: False})
     await sw.async_turn_on()
-    assert getattr(coord, attr) is True
+    assert getattr(coord.knobs, attr) is True
     await sw.async_turn_off()
-    assert getattr(coord, attr) is False
+    assert getattr(coord.knobs, attr) is False
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ async def test_restore_unknown_state_preserves_default(monkeypatch):
     monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
     await sw.async_added_to_hass()
 
-    assert coord.use_standby is True
+    assert coord.knobs.use_standby is True
 
 
 async def test_restore_unavailable_state_preserves_default(monkeypatch):
@@ -146,11 +146,11 @@ async def test_restore_unavailable_state_preserves_default(monkeypatch):
     monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
     await sw.async_added_to_hass()
 
-    assert coord.allow_grid_charging is True
+    assert coord.knobs.allow_grid_charging is True
 
 
 async def test_restore_explicit_off_state_persists(monkeypatch):
-    """An explicit 'off' restore must flip the coord_attr, no matter the default."""
+    """An explicit 'off' restore must flip the knob, no matter the default."""
     sw, coord = _make_policy_switch(AllowFeedInSwitch, allow_feed_in=True)
 
     async def _fake_last_state():
@@ -159,7 +159,7 @@ async def test_restore_explicit_off_state_persists(monkeypatch):
     monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
     await sw.async_added_to_hass()
 
-    assert coord.allow_feed_in is False
+    assert coord.knobs.allow_feed_in is False
 
 
 async def test_restore_explicit_on_state_persists(monkeypatch):
@@ -171,19 +171,19 @@ async def test_restore_explicit_on_state_persists(monkeypatch):
     monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
     await sw.async_added_to_hass()
 
-    assert coord.allow_discharge_to_grid is True
+    assert coord.knobs.allow_discharge_to_grid is True
 
 
 def test_discharge_gate_switch_is_off_by_default():
     """Dispatch-affecting, so it stays off until the user turns it on."""
-    assert DischargeGateSwitch._default_on is False
+    assert ScheduleKnobs().discharge_gate_enabled is False
 
 
 def test_feed_in_floor_switch_is_off_by_default():
     """Dispatch-affecting, so it stays off until the user turns it on."""
-    assert FeedInFloorSwitch._default_on is False
+    assert ScheduleKnobs().feed_in_floor_enabled is False
 
 
 def test_precharge_switch_is_off_by_default():
     """Dispatch-affecting, so it stays off until the user turns it on."""
-    assert PrechargeSwitch._default_on is False
+    assert ScheduleKnobs().precharge_enabled is False

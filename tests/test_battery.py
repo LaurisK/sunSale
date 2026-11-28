@@ -5,7 +5,6 @@ from custom_components.sun_sale.contract.models import BatteryState, CapacityObs
 from custom_components.sun_sale.pipeline.battery import (
     CapacityEstimator,
     degradation_cost_per_kwh,
-    trade_profit_per_kwh,
 )
 from tests.conftest import default_battery_config, default_battery_state
 
@@ -37,43 +36,6 @@ def test_degradation_scales_with_capacity():
     state_large = BatteryState(soc=0.5, estimated_capacity_kwh=20.0)
     # Smaller capacity → higher cost per kWh (fewer kWh per cycle)
     assert degradation_cost_per_kwh(config, state_small) > degradation_cost_per_kwh(config, state_large)
-
-
-# ---------------------------------------------------------------------------
-# trade_profit_per_kwh
-# ---------------------------------------------------------------------------
-
-def test_trade_profitable_positive_spread():
-    # sell=0.20 * 0.9 - buy=0.05 - deg=0.04 * 2 = 0.18 - 0.05 - 0.08 = 0.05
-    assert trade_profit_per_kwh(0.05, 0.20, 0.04, 0.9) > 0
-
-
-def test_trade_not_profitable_small_spread():
-    # sell=0.12 * 0.9 - buy=0.10 - deg=0.04 * 2 = 0.108 - 0.10 - 0.08 = -0.072
-    assert trade_profit_per_kwh(0.10, 0.12, 0.04, 0.9) <= 0
-
-
-def test_trade_zero_profit_boundary():
-    # solve: sell * eff - buy - deg * 2 = 0
-    # sell = (buy + deg * 2) / eff = (0.05 + 0.08) / 0.9 = 0.14444...
-    buy = 0.05
-    deg = 0.04
-    eff = 0.9
-    sell = (buy + deg * 2) / eff
-    profit = trade_profit_per_kwh(buy, sell, deg, eff)
-    assert abs(profit) < 1e-10
-
-
-def test_trade_profit_formula():
-    profit = trade_profit_per_kwh(0.05, 0.20, 0.04, 0.90)
-    expected = 0.20 * 0.90 - 0.05 - 0.04 * 2
-    assert abs(profit - expected) < 1e-12
-
-
-def test_trade_efficiency_reduces_profit():
-    p_high = trade_profit_per_kwh(0.05, 0.20, 0.04, 0.95)
-    p_low = trade_profit_per_kwh(0.05, 0.20, 0.04, 0.80)
-    assert p_high > p_low
 
 
 # ---------------------------------------------------------------------------

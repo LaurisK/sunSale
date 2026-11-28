@@ -29,7 +29,6 @@ from custom_components.sun_sale.contract.models import (
     DerivedPowerHistory,
     DerivedPowerSample,
     EstimatedCapacity,
-    GenerationHistory,
     GenerationReading,
     GridExportTodayReading,
     GridImportTodayReading,
@@ -61,7 +60,7 @@ from custom_components.sun_sale.orchestration.cycle_steps import (
     YesterdayRotationStep,
 )
 from custom_components.sun_sale.orchestration.history_stores import (
-    GENERATION_SPEC,
+    PV_POWER_SPEC,
     SAMPLE_HISTORY_SPECS,
 )
 from custom_components.sun_sale.orchestration.store_codecs import YesterdayBuckets
@@ -124,8 +123,7 @@ def test_yesterday_seed_injects_prices_and_prepends_solar():
     store = FakeStore(YesterdayBuckets(
         yesterday_date="2026-07-09", yesterday_nordpool=[pe], yesterday_solar=[se_y],
     ))
-    primary = {SolarData: SolarData(entries=[se_t], total_today_kwh=0.0,
-                                    today_remaining_kwh=0.0, primary_source="none")}
+    primary = {SolarData: SolarData(entries=[se_t])}
     YesterdayRotationStep(store, _CFG).seed(primary, _NOW)
     assert primary[YesterdayPrices].entries == (pe,)
     assert primary[SolarData].entries == [se_y, se_t]
@@ -147,8 +145,7 @@ async def test_yesterday_persist_rotates_at_local_date_boundary():
     today_pe = PriceEntry(start=_NOW, end=_NOW + timedelta(hours=1), price_eur_kwh=0.3)
     primary = {
         NordpoolData: NordpoolData(entries=[today_pe], resolution=timedelta(hours=1)),
-        SolarData: SolarData(entries=[], total_today_kwh=0.0,
-                             today_remaining_kwh=0.0, primary_source="none"),
+        SolarData: SolarData(entries=[]),
     }
     await _run(YesterdayRotationStep(store, _CFG), primary)
     saved = store.saves[-1]
@@ -164,23 +161,23 @@ async def test_yesterday_persist_rotates_at_local_date_boundary():
 
 async def test_sample_history_appends_and_injects():
     """persist appends this cycle's reading and injects the updated window."""
-    reading = GenerationReading(today_total_kwh=5.0, timestamp=_NOW)
-    stores = {GENERATION_SPEC.storage_key: FakeStore(value=[])}
-    primary = {GENERATION_SPEC.reading_type: reading}
+    reading = PvPowerReading(power_w=5.0, timestamp=_NOW)
+    stores = {PV_POWER_SPEC.storage_key: FakeStore(value=[])}
+    primary = {PV_POWER_SPEC.reading_type: reading}
     await _run(SampleHistoryStep(stores, _swallow_guard), primary)
-    hist = primary[GenerationHistory]
+    hist = primary[PvPowerHistory]
     assert hist.samples[-1] == reading
 
 
 async def test_sample_history_append_failure_keeps_seeded_window():
     """A store-write failure is isolated; the seeded (un-appended) window stays."""
-    existing = GenerationReading(today_total_kwh=1.0, timestamp=_NOW - timedelta(hours=1))
-    reading = GenerationReading(today_total_kwh=5.0, timestamp=_NOW)
-    stores = {GENERATION_SPEC.storage_key: FakeStore(value=[existing], fail_save=True)}
-    primary = {GENERATION_SPEC.reading_type: reading}
+    existing = PvPowerReading(power_w=1.0, timestamp=_NOW - timedelta(hours=1))
+    reading = PvPowerReading(power_w=5.0, timestamp=_NOW)
+    stores = {PV_POWER_SPEC.storage_key: FakeStore(value=[existing], fail_save=True)}
+    primary = {PV_POWER_SPEC.reading_type: reading}
     await _run(SampleHistoryStep(stores, _swallow_guard), primary)
     # DAG still receives the key, holding only the pre-append sample.
-    assert primary[GenerationHistory].samples == (existing,)
+    assert primary[PvPowerHistory].samples == (existing,)
 
 
 def test_sample_history_seed_covers_every_spec():
@@ -249,6 +246,66 @@ async def test_recorder_resample_noop_leaves_primary_untouched():
     primary = {PvPowerHistory: PvPowerHistory(samples=(coarse,))}
     await _run(RecorderResampleStep(object(), _Resampler(), _CFG), primary)
     assert primary[PvPowerHistory].samples == (coarse,)
+
+
+def _first_cycle_sources(*, signed_only: bool):
+    """Return resample sources for a grid sensor pair, or a single signed sensor."""
+    from custom_components.sun_sale.inbound.observer.recorder_resample import ResampleSources
+    from custom_components.sun_sale.inbound.telemetry import GenericCodec
+
+    return ResampleSources(
+        pv_power="", ac_port_power="", backup_power="",
+        grid_import_power="" if signed_only else "sensor.grid_import",
+        grid_export_power="" if signed_only else "sensor.grid_export",
+        signed_grid_power="sensor.grid_net" if signed_only else "",
+        entity_ids={}, codec=GenericCodec(),
+    )
+
+
+@pytest.mark.parametrize("signed_only", [False, True], ids=["directional", "signed-only"])
+async def test_the_first_cycle_after_a_restart_covers_yesterday_from_the_recorder(
+    monkeypatch, signed_only,
+):
+    """With empty coarse histories, the resampler alone fills yesterday-local 00:00 → now.
+
+    This is the window the former setup-time grid backfill supplied, for the same
+    sensors, so the monthly bill's slots have data on the first cycle.
+    """
+    import custom_components.sun_sale.inbound.observer.recorder_resample as rr
+    from custom_components.sun_sale.contract.models import (
+        GridExportPowerHistory,
+        GridImportPowerHistory,
+    )
+    from custom_components.sun_sale.inbound.observer.recorder_resample import RecorderResampler
+
+    yesterday_midnight = datetime(2026, 7, 9, 0, 0, tzinfo=_TZ).astimezone(UTC)
+    rows = {
+        "sensor.grid_import": [(yesterday_midnight + timedelta(minutes=1), 2.0, "kW")],
+        "sensor.grid_export": [(yesterday_midnight + timedelta(minutes=2), 1.0, "kW")],
+        "sensor.grid_net": [
+            (yesterday_midnight + timedelta(minutes=1), 2.0, "kW"),
+            (yesterday_midnight + timedelta(minutes=2), -1.0, "kW"),
+        ],
+    }
+
+    async def fake_fetch(hass, entity_id, start, end):
+        return [r for r in rows.get(entity_id, []) if start <= r[0] <= end]
+
+    monkeypatch.setattr(rr, "fetch_series", fake_fetch)
+    resampler = RecorderResampler(_first_cycle_sources(signed_only=signed_only))
+    primary = {
+        GridImportPowerHistory: GridImportPowerHistory(samples=()),
+        GridExportPowerHistory: GridExportPowerHistory(samples=()),
+    }
+
+    await _run(RecorderResampleStep(object(), resampler, _CFG), primary)
+
+    imports = primary[GridImportPowerHistory].samples
+    exports = primary[GridExportPowerHistory].samples
+    assert imports and imports[0].timestamp == yesterday_midnight + timedelta(minutes=1)
+    assert exports and exports[-1].timestamp == yesterday_midnight + timedelta(minutes=2)
+    assert max(s.power_kw for s in imports) == 2.0
+    assert max(s.power_kw for s in exports) == 1.0
 
 
 # ---------------------------------------------------------------------------

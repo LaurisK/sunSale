@@ -11,7 +11,7 @@ A price-feed translator reads the configured market sensor and emits the source-
 This module is the **price-source seam** (multi-region): `build_price_translator` selects one of `NordpoolTranslator` (Nordics), `EntsoeTranslator` (EU), `OctopusAgileTranslator` (UK), `AmberTranslator` (AU), plus `FixedPriceTranslator` (a zero-spot slot grid used when neither price follows the market), all emitting the identical `PriceFeedData` shape (`NordpoolData` is a back-compat **alias** of `PriceFeedData`). See `CLAUDE.md` → *Electricity price model*. The Nordpool path is the default and is documented in detail below; the other translators share the same assembly helpers (`_build_feed` / `_parse_points`).
 
 - **Exposes:** `PriceFeedData` (translators), `PriceSeries` (helper), `build_price_translator`.
-- **Depends on:** `contract.models`, `pipeline.tariff`.
+- **Depends on:** `contract.models`, `inbound.tariff`.
 - **Tests:** `tests/test_pricing.py` (helper) + `tests/test_coordinator.py::test_nordpool_*` and the per-source translator tests. Full per-test coverage table in §8.
 
 ## Contents
@@ -76,7 +76,7 @@ Assemble the full yesterday→today→tomorrow series. Concatenates `yesterday.e
 
 **`YesterdayPrices`** (`contract/models.py`) — a frozen wrapper around `tuple[PriceEntry, ...]`. Supplied by `orchestration.coordinator` from the `STORAGE_KEY_YESTERDAY` `Store`. The coordinator gates the value: if the stored date is not exactly yesterday, an empty tuple is passed (no stale stitching).
 
-**`TariffConfig`** — the buy and sell `PriceFormula`s, built once at coordinator setup from the config entry by `pipeline/tariff.py:tariff_from_config` (entries with the legacy tariff keys are converted on read).
+**`TariffConfig`** — the buy and sell `PriceFormula`s, built once at coordinator setup from the config entry by `inbound/tariff.py:tariff_from_config` (entries with the legacy tariff keys are converted on read).
 
 ---
 
@@ -146,7 +146,7 @@ When the real prices for a filled day arrive they simply overwrite the fill, and
 
 ## 5. Tariff formula
 
-Delegated to `pipeline/tariff.py`, one `PriceFormula` per direction:
+Delegated to `inbound/tariff.py`, one `PriceFormula` per direction:
 
 ```
 buy  = (energy + markup + grid_fee) * (1 + vat)

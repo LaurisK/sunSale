@@ -94,6 +94,8 @@ class _DataUpdateCoordinatorStub:
         # Real HA stores this and drives its polling timer off it; sunSale sets
         # it to None and ticks on the wall clock instead, which is asserted.
         self.update_interval = kwargs.get("update_interval")
+        # The real base class starts with no data until a refresh succeeds.
+        self.data = None
 
     async def async_shutdown(self):
         """Match the real base class's teardown hook (the override calls super)."""
@@ -166,6 +168,13 @@ _coordinator_mod.CoordinatorEntity = _CoordinatorEntityStub
 # Give the HTTP view base class a real-enough shape for import
 _http_mod = sys.modules["homeassistant.components.http"]
 _http_mod.HomeAssistantView = object
+
+# A real exception class: the integration raises it, so it must be raisable.
+class _ConfigEntryNotReadyStub(Exception):
+    """Stand-in for HA's ConfigEntryNotReady."""
+
+
+sys.modules["homeassistant.exceptions"].ConfigEntryNotReady = _ConfigEntryNotReadyStub
 
 # Give config_entries shapes
 _ce_mod = sys.modules["homeassistant.config_entries"]

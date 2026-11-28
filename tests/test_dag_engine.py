@@ -468,7 +468,7 @@ class _GoodTranslator:
 
     output_type = _AOut
 
-    async def translate(self, hass, config, raw_config, now):
+    async def translate(self, hass, config, now):
         """Return a fresh _AOut instance."""
         return _AOut()
 
@@ -478,7 +478,7 @@ class _NoneTranslator:
 
     output_type = _COut
 
-    async def translate(self, hass, config, raw_config, now):
+    async def translate(self, hass, config, now):
         """Return None to signal an unavailable source."""
         return None
 
@@ -488,7 +488,7 @@ class _RaisingTranslator:
 
     output_type = _BOut
 
-    async def translate(self, hass, config, raw_config, now):
+    async def translate(self, hass, config, now):
         """Raise to exercise per-translator isolation."""
         raise RuntimeError("nordpool exploded")
 
@@ -498,7 +498,7 @@ class _CancelledTranslator:
 
     output_type = _COut
 
-    async def translate(self, hass, config, raw_config, now):
+    async def translate(self, hass, config, now):
         """Raise CancelledError to verify it is propagated, not swallowed."""
         raise asyncio.CancelledError()
 
@@ -509,7 +509,7 @@ async def test_run_translators_omits_raising_translator(caplog):
     translators = [_GoodTranslator(), _RaisingTranslator(), _NoneTranslator()]
 
     with caplog.at_level(logging.WARNING):
-        primary = await run_translators(translators, None, _config(), {}, NOW)
+        primary = await run_translators(translators, None, _config(), NOW)
 
     assert _AOut in primary            # healthy translator survived
     assert _BOut not in primary        # raising translator omitted
@@ -523,4 +523,4 @@ async def test_run_translators_propagates_cancellation():
     translators = [_GoodTranslator(), _CancelledTranslator()]
 
     with pytest.raises(asyncio.CancelledError):
-        await run_translators(translators, None, _config(), {}, NOW)
+        await run_translators(translators, None, _config(), NOW)

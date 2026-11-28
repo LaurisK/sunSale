@@ -4,6 +4,7 @@ from __future__ import annotations
 from homeassistant.data_entry_flow import FlowResult
 
 from ..contract.const import CONF_BMS_BATTERY_SOC, CONF_INVERTER_PLATFORM, CONF_SOLIS_CONFIG_ENTRY_ID
+from ..contract.models import InverterPlatform
 from ..inbound.inverter_sources import (
     SourceOptions,
     detect_bms_sources,
@@ -11,7 +12,6 @@ from ..inbound.inverter_sources import (
     device_of,
 )
 from ..inbound.platform_profiles import config_entry_key, manual_role_key, profile_for
-from ..outbound.inverter import InverterPlatform
 from .core import HubCore
 from .fields import NONE, OTHER, missing_required
 from .inverter import (
@@ -49,6 +49,9 @@ from .sections import (
     STEP_SOURCES_MANUAL,
 )
 
+# Error code (strings.json) for an inverter another sunSale entry already controls.
+INVERTER_IN_USE = "inverter_already_in_use"
+
 
 class InverterSteps(HubCore):
     """The Inverter and battery section menu and its pages."""
@@ -71,6 +74,8 @@ class InverterSteps(HubCore):
             errors = validate_inverter_power(user_input)
             if platform not in IMPLEMENTED_INVERTER_PLATFORMS:
                 errors[CONF_INVERTER_PLATFORM] = "platform_not_implemented"
+            if (auto := self._auto_mapping(platform)) is not None and self._inverter_held_elsewhere(*auto):
+                errors[CONF_INVERTER_PLATFORM] = INVERTER_IN_USE
             if errors:
                 return self._show_form(
                     step_id=PAGE_PLATFORM,
@@ -82,7 +87,7 @@ class InverterSteps(HubCore):
             if platform != self._platform():
                 self._confirmed.discard(PAGE_MAPPING)
             self._data.update(user_input)
-            if (auto := self._auto_mapping()) is not None:
+            if auto is not None:
                 key, entry_id = auto
                 self._data[key] = entry_id
                 self._confirmed.add(PAGE_MAPPING)
@@ -141,27 +146,35 @@ class InverterSteps(HubCore):
             return await self.async_step_inverter_entities()
         errors: dict[str, str] = {}
         defaults = self._data
+        entry_key = config_entry_key(profile.platform)
         if user_input is not None:
             # The picker always carries its entry id; the manual form must fill its required roles.
-            if config_entry_key(profile.platform) not in user_input:
+            if entry_key in user_input:
+                if self._inverter_held_elsewhere(entry_key, user_input[entry_key]):
+                    errors[entry_key] = INVERTER_IN_USE
+            else:
                 required = [manual_role_key(profile.platform, spec.role) for spec in profile.roles if spec.required]
                 errors = missing_required(user_input, required)
             if not errors:
                 self._data.update(user_input)
                 return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
             defaults = {**self._data, **user_input}
-        if profile.config_entry_domain and not errors:
-            entries = self.hass.config_entries.async_entries(profile.config_entry_domain)  # type: ignore[attr-defined]
-            if len(entries) == 1:
-                self._data[config_entry_key(profile.platform)] = entries[0].entry_id
-                return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
-            if len(entries) > 1:
-                options = [{"value": e.entry_id, "label": e.title} for e in entries]
-                return self._show_form(
-                    step_id="inverter_generic",
-                    back_to=SECTION_INVERTER,
-                    data_schema=profile_pick_schema(profile, options, defaults),
-                )
+        domain = profile.config_entry_domain
+        entries = self.hass.config_entries.async_entries(domain) if domain else []  # type: ignore[attr-defined]
+        if entries:
+            if 1 == len(entries) and not errors:
+                if not self._inverter_held_elsewhere(entry_key, entries[0].entry_id):
+                    self._data[entry_key] = entries[0].entry_id
+                    return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
+                errors[entry_key] = INVERTER_IN_USE
+            options = [{"value": e.entry_id, "label": e.title} for e in entries]
+            return self._show_form(
+                step_id="inverter_generic",
+                back_to=SECTION_INVERTER,
+                errors=errors,
+                data_schema=profile_pick_schema(profile, options, defaults),
+                description_placeholders={"platform": platform_label(profile.platform.value)},
+            )
         return self._show_form(
             step_id="inverter_generic",
             back_to=SECTION_INVERTER,
@@ -195,24 +208,31 @@ class InverterSteps(HubCore):
         """
         if (moved := await self._async_follow(user_input)) is not None:
             return moved
-        if user_input is not None:
-            self._data.update(user_input)
-            return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
-
         solis_entries = self.hass.config_entries.async_entries("solis_modbus")  # type: ignore[attr-defined]
+        options = [{"value": e.entry_id, "label": e.title} for e in solis_entries]
+        errors: dict[str, str] = {}
+        defaults = self._data
+        if user_input is not None:
+            picked = user_input.get(CONF_SOLIS_CONFIG_ENTRY_ID)
+            if picked is None or not self._inverter_held_elsewhere(CONF_SOLIS_CONFIG_ENTRY_ID, picked):
+                self._data.update(user_input)
+                return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
+            errors[CONF_SOLIS_CONFIG_ENTRY_ID] = INVERTER_IN_USE
+            defaults = {**self._data, **user_input}
+        elif 1 == len(solis_entries):
+            if not self._inverter_held_elsewhere(CONF_SOLIS_CONFIG_ENTRY_ID, solis_entries[0].entry_id):
+                self._data[CONF_SOLIS_CONFIG_ENTRY_ID] = solis_entries[0].entry_id
+                return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
+            errors[CONF_SOLIS_CONFIG_ENTRY_ID] = INVERTER_IN_USE
 
-        if len(solis_entries) == 1:
-            self._data[CONF_SOLIS_CONFIG_ENTRY_ID] = solis_entries[0].entry_id
-            return await self._async_page_done(PAGE_MAPPING, SECTION_INVERTER)
-
-        if len(solis_entries) > 1:
-            options = [{"value": e.entry_id, "label": e.title} for e in solis_entries]
+        if options:
             return self._show_form(
                 step_id="inverter_solis",
                 back_to=SECTION_INVERTER,
-                data_schema=inverter_solis_pick_schema(options, self._data),
+                errors=errors,
+                data_schema=inverter_solis_pick_schema(options, defaults),
+                description_placeholders={"platform": platform_label(InverterPlatform.SOLIS.value)},
             )
-
         return self._show_form(
             step_id="inverter_solis",
             back_to=SECTION_INVERTER,
@@ -306,8 +326,7 @@ class InverterSteps(HubCore):
         """Pick the battery device a dedicated BMS reports through.
 
         A BMS is separate hardware from the inverter, so it is chosen as a
-        device and its SoC / pack-power sensors are resolved from it — the same
-        shape as picking a metered device. Confirming with no device is how a
+        device and its SoC / pack-power sensors are resolved from it. Confirming with no device is how a
         BMS is taken away: the inverter becomes the only battery source again.
         """
         if (moved := await self._async_follow(user_input)) is not None:

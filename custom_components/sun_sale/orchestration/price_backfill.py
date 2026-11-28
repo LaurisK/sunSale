@@ -35,7 +35,6 @@ from ..contract.models import (
     PriceDayRecord,
 )
 from ..pipeline import online_shape
-from ..pipeline.profitability import classify_day
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -239,7 +238,6 @@ def build_history(
     local_tz: tzinfo,
     latitude: float,
     longitude: float,
-    negative_threshold_eur_kwh: float,
     is_holiday: Callable[[date], bool] | None = None,
     neighbour_share: Callable[[date], float] | None = None,
 ) -> PriceCurveHistory:
@@ -251,7 +249,6 @@ def build_history(
         local_tz: Local timezone.
         latitude: Site latitude.
         longitude: Site longitude.
-        negative_threshold_eur_kwh: Export break-even spot price.
         is_holiday: Local public-holiday predicate.
         neighbour_share: Share of neighbouring zones on holiday.
 
@@ -263,18 +260,9 @@ def build_history(
     for day in sorted(curves):
         curve = curves[day]
         wind, temperature, cloud = weather.get(day, (None, None, None))
-        ordered = sorted(curve)
         holiday = bool(is_holiday(day)) if is_holiday is not None else False
         records.append(PriceDayRecord(
             day=day,
-            day_class=classify_day(day, is_holiday),
-            peak_1h_eur_kwh=ordered[-1],
-            peak_4h_eur_kwh=sum(ordered[-4:]) / 4.0,
-            trough_1h_eur_kwh=ordered[0],
-            trough_4h_eur_kwh=sum(ordered[:4]) / 4.0,
-            negative_hours=float(sum(1 for v in ordered
-                                     if v <= negative_threshold_eur_kwh)),
-            mean_eur_kwh=sum(curve) / len(curve),
             wind_speed_kmh=wind,
             temperature_c=temperature,
             cloud_coverage_pct=cloud,
@@ -284,7 +272,7 @@ def build_history(
             state,
             online_shape.DayInputs(
                 day=day,
-                bucket=online_shape.bucket_of(day, holiday),
+                bucket=online_shape.bucket_of(day),
                 wind_index=online_shape.wind_power_index(wind),
                 solar_profile=online_shape.solar_profile(
                     day, latitude, longitude, local_tz, cloud,
@@ -306,7 +294,6 @@ async def backfill(
     longitude: float,
     local_tz: tzinfo,
     today: date,
-    negative_threshold_eur_kwh: float,
     days: int = DEFAULT_DAYS,
     is_holiday: Callable[[date], bool] | None = None,
     neighbour_share: Callable[[date], float] | None = None,
@@ -320,7 +307,6 @@ async def backfill(
         longitude: Site longitude.
         local_tz: Local timezone.
         today: Local date; the window ends yesterday.
-        negative_threshold_eur_kwh: Export break-even spot price.
         days: How much history to ask for.
         is_holiday: Local public-holiday predicate.
         neighbour_share: Share of neighbouring zones on holiday.
@@ -342,8 +328,7 @@ async def backfill(
         return None
     weather = await fetch_weather(session, latitude, longitude, start, end)
     history = build_history(
-        curves, weather, local_tz, latitude, longitude,
-        negative_threshold_eur_kwh, is_holiday, neighbour_share,
+        curves, weather, local_tz, latitude, longitude, is_holiday, neighbour_share,
     )
     _LOGGER.info(
         "Price backfill: %d settled days from %s/%s, weather for %d of them",

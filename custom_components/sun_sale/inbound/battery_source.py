@@ -7,11 +7,10 @@ often reports SoC and pack power more accurately and at higher resolution than
 the inverter's view. :class:`BatterySource` is the seam that lets that data come
 from the BMS when available, with the inverter as a transparent fallback.
 
-This phase ships a single implementation, :class:`InverterBatterySource`, which
-delegates 1:1 to the inverter — so behaviour is identical to before the seam
-existed. A future :class:`JkBmsBatterySource` plus a :class:`ChainedBatterySource`
-(per-field BMS-primary / inverter-fallback) can be added without touching the
-translator or the capacity estimator.
+Three implementations exist: :class:`InverterBatterySource` delegates 1:1 to
+the inverter, :class:`JkBmsBatterySource` reads a dedicated BMS, and
+:class:`ChainedBatterySource` combines them per field (BMS primary, inverter
+fallback). The translator and the capacity estimator see only the protocol.
 
 Sign conventions match the rest of the codebase: battery ``power_kw`` is
 positive while charging, negative while discharging.
@@ -21,7 +20,35 @@ from __future__ import annotations
 from typing import Any, Protocol, runtime_checkable
 
 from ..ha_state import read_power_kw, read_soc_fraction
-from ..outbound.inverter import InverterController
+
+
+class InverterTelemetrySource(Protocol):
+    """The inverter reads the battery source and translator consume.
+
+    Satisfied structurally by ``outbound.inverter.InverterController``. Defined
+    here so ``inbound`` does not import ``outbound``: the reader names what it
+    needs, the writer happens to provide it.
+    """
+
+    def get_battery_soc(self) -> float | None:
+        """Return battery SoC as a 0.0-1.0 fraction, or ``None``."""
+        ...
+
+    def get_battery_power(self) -> float:
+        """Return battery power in kW (positive = charging)."""
+        ...
+
+    def get_battery_charge_energy_today(self) -> float | None:
+        """Return today's cumulative charge energy in kWh, or ``None``."""
+        ...
+
+    def get_battery_discharge_energy_today(self) -> float | None:
+        """Return today's cumulative discharge energy in kWh, or ``None``."""
+        ...
+
+    def get_grid_power(self) -> float:
+        """Return grid power in kW (positive = import)."""
+        ...
 
 
 @runtime_checkable
@@ -63,15 +90,15 @@ class InverterBatterySource:
     leg of any future BMS-primary chain.
     """
 
-    def __init__(self, inverter: InverterController) -> None:
+    def __init__(self, inverter: InverterTelemetrySource) -> None:
         """Wrap the inverter controller as a battery source.
 
         Args:
             inverter: The inverter controller to read battery telemetry from.
-                Typed against the concrete :class:`InverterController` because
-                the battery getters delegated to below are inverter telemetry,
+                Typed against :class:`InverterTelemetrySource` because the
+                battery getters delegated to below are inverter telemetry,
                 deliberately excluded from the platform-neutral
-                :class:`InverterDriver` interface.
+                ``InverterDriver`` interface.
         """
         self._inverter = inverter
 

@@ -1,13 +1,13 @@
 """Declarative registry for the coordinator's rolling sample-history stores.
 
-Every observed series the pipeline accumulates — generation, PV power, the two
-grid-power directions, the two grid today-total counters, and the derived
-cross-stream sample — persists as a rolling list of timestamped readings,
-serialised identically (one ``{"ts": …, <value keys>}`` row per sample) and
-injected back into the DAG each cycle as a ``*History`` primary. This module
-captures that shape once in :class:`HistoryStoreSpec`, so adding a new series
-costs one table entry instead of a hand-written serialize/deserialize pair plus
-a bespoke append-and-trim block in ``_async_update_data``.
+Every observed series the pipeline accumulates — PV power, the two
+grid-power directions and the derived cross-stream sample — persists as a
+rolling list of timestamped readings, serialised identically (one
+``{"ts": …, <value keys>}`` row per sample) and injected back into the DAG each
+cycle as a ``*History`` primary. This module captures that shape once in
+:class:`HistoryStoreSpec`, so adding a new series costs one table entry instead
+of a hand-written serialize/deserialize pair plus a bespoke append-and-trim block
+in ``_async_update_data``.
 """
 from __future__ import annotations
 
@@ -17,36 +17,24 @@ from typing import Any
 
 from ..contract.const import (
     DERIVED_POWER_HISTORY_RETENTION_DAYS,
-    GENERATION_HISTORY_RETENTION_DAYS,
-    GRID_EXPORT_TOTAL_HISTORY_RETENTION_DAYS,
-    GRID_IMPORT_TOTAL_HISTORY_RETENTION_DAYS,
     GRID_POWER_HISTORY_RETENTION_DAYS,
     PV_POWER_HISTORY_RETENTION_DAYS,
     STORAGE_KEY_DERIVED_POWER,
-    STORAGE_KEY_GENERATION,
     STORAGE_KEY_GRID_EXPORT_POWER,
-    STORAGE_KEY_GRID_EXPORT_TOTAL,
     STORAGE_KEY_GRID_IMPORT_POWER,
-    STORAGE_KEY_GRID_IMPORT_TOTAL,
     STORAGE_KEY_PV_POWER,
 )
 from ..contract.models import (
     DerivedPowerHistory,
     DerivedPowerSample,
-    GenerationHistory,
-    GenerationReading,
     GridExportPowerHistory,
     GridExportPowerReading,
-    GridExportTodayHistory,
-    GridExportTodayReading,
     GridImportPowerHistory,
     GridImportPowerReading,
-    GridImportTodayHistory,
-    GridImportTodayReading,
     PvPowerHistory,
     PvPowerReading,
 )
-from .persistent_store import PersistentStore
+from .persistent_store import PersistentStore, decode_rows
 
 
 @dataclass(frozen=True)
@@ -61,9 +49,9 @@ class HistoryStoreSpec:
 
     Attributes:
         storage_key: HA storage key for the underlying ``PersistentStore``.
-        reading_type: Per-sample dataclass (e.g. ``GenerationReading``).
+        reading_type: Per-sample dataclass (e.g. ``PvPowerReading``).
         history_type: Tuple-wrapping container dataclass (e.g.
-            ``GenerationHistory``), constructed as ``history_type(samples=…)``.
+            ``PvPowerHistory``), constructed as ``history_type(samples=…)``.
         retention_days: Samples older than this many days are trimmed on
             append.
         field_map: ``(json_key, reading_attr)`` pairs for the value fields.
@@ -88,14 +76,15 @@ class HistoryStoreSpec:
         }
 
     def deserialize(self, payload: dict) -> list:
-        """Reconstruct the list of readings from a stored payload dict."""
-        return [
-            self.reading_type(
+        """Reconstruct the readings from a stored payload dict, dropping bad rows."""
+        return decode_rows(
+            payload.get("samples"),
+            lambda s: self.reading_type(
                 timestamp=datetime.fromisoformat(s["ts"]),
                 **{attr: s[jk] for jk, attr in self.field_map},
-            )
-            for s in payload.get("samples", [])
-        ]
+            ),
+            self.storage_key,
+        )
 
     def build_history(self, store: PersistentStore | None):
         """Wrap a store's current sample list in this spec's history type."""
@@ -106,14 +95,6 @@ class HistoryStoreSpec:
 # --- Spec registry --------------------------------------------------------
 # Order is cosmetic — each spec injects an independent primary key — but kept
 # matching the historical hand-written sequence for reviewability.
-
-GENERATION_SPEC = HistoryStoreSpec(
-    storage_key=STORAGE_KEY_GENERATION,
-    reading_type=GenerationReading,
-    history_type=GenerationHistory,
-    retention_days=GENERATION_HISTORY_RETENTION_DAYS,
-    field_map=(("kwh", "today_total_kwh"),),
-)
 
 PV_POWER_SPEC = HistoryStoreSpec(
     storage_key=STORAGE_KEY_PV_POWER,
@@ -139,22 +120,6 @@ GRID_EXPORT_POWER_SPEC = HistoryStoreSpec(
     field_map=(("kw", "power_kw"),),
 )
 
-GRID_IMPORT_TOTAL_SPEC = HistoryStoreSpec(
-    storage_key=STORAGE_KEY_GRID_IMPORT_TOTAL,
-    reading_type=GridImportTodayReading,
-    history_type=GridImportTodayHistory,
-    retention_days=GRID_IMPORT_TOTAL_HISTORY_RETENTION_DAYS,
-    field_map=(("kwh", "today_total_kwh"),),
-)
-
-GRID_EXPORT_TOTAL_SPEC = HistoryStoreSpec(
-    storage_key=STORAGE_KEY_GRID_EXPORT_TOTAL,
-    reading_type=GridExportTodayReading,
-    history_type=GridExportTodayHistory,
-    retention_days=GRID_EXPORT_TOTAL_HISTORY_RETENTION_DAYS,
-    field_map=(("kwh", "today_total_kwh"),),
-)
-
 DERIVED_POWER_SPEC = HistoryStoreSpec(
     storage_key=STORAGE_KEY_DERIVED_POWER,
     reading_type=DerivedPowerSample,
@@ -174,12 +139,9 @@ DERIVED_POWER_SPEC = HistoryStoreSpec(
 # several primaries first, so it is appended explicitly by the coordinator and
 # is intentionally excluded here.
 SAMPLE_HISTORY_SPECS: tuple[HistoryStoreSpec, ...] = (
-    GENERATION_SPEC,
     PV_POWER_SPEC,
     GRID_IMPORT_POWER_SPEC,
     GRID_EXPORT_POWER_SPEC,
-    GRID_IMPORT_TOTAL_SPEC,
-    GRID_EXPORT_TOTAL_SPEC,
 )
 
 # Every spec that owns a store — used to build the store registry at setup.

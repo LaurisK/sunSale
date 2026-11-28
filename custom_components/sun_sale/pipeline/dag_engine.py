@@ -353,7 +353,6 @@ async def run_translators(
     translators: list,
     hass: Any,
     config: SunSaleConfig,
-    raw_config: dict,
     now: datetime,
 ) -> dict[type, Any]:
     """Run all translators concurrently and collect their outputs into a primary dict.
@@ -368,7 +367,6 @@ async def run_translators(
         translators: List of translator objects exposing output_type and translate().
         hass: Home Assistant instance passed through to each translator.
         config: Structured SunSale configuration.
-        raw_config: Raw config-entry dict forwarded to translators that need it.
         now: Cycle timestamp.
 
     Returns:
@@ -379,7 +377,7 @@ async def run_translators(
             (genuine cancellation must not be swallowed as a per-source failure).
     """
     results = await asyncio.gather(
-        *[t.translate(hass, config, raw_config, now) for t in translators],
+        *[t.translate(hass, config, now) for t in translators],
         return_exceptions=True,
     )
     primary: dict[type, Any] = {}

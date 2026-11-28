@@ -20,8 +20,11 @@ One small piece consumed by :func:`pipeline.schedule.optimize_schedule`:
 from __future__ import annotations
 
 from datetime import date
+from typing import TypeVar
 
-from ..contract.models import RunningSellAverage
+from ..contract.models import RunningBuyAverage, RunningSellAverage
+
+_Average = TypeVar("_Average", RunningSellAverage, RunningBuyAverage)
 
 # Weight of the previous average in the daily update; the day's realized mean gets the rest.
 RUNNING_AVERAGE_KEEP = 0.9
@@ -56,13 +59,14 @@ def fold_daily_value(
     return RUNNING_AVERAGE_KEEP * previous + (1.0 - RUNNING_AVERAGE_KEEP) * realized
 
 
-def fold_running_average(
-    stored: RunningSellAverage | None,
+def fold_running(
+    kind: type[_Average],
+    stored: _Average | None,
     realized: float | None,
     today: date,
     seed: float | None = None,
-) -> RunningSellAverage | None:
-    """Return the running sell average as of local ``today``.
+) -> _Average | None:
+    """Return a persisted running average (``kind``) as of local ``today``.
 
     The update happens once per local day: a stored figure already stamped
     ``today`` (or later) is returned as the same object, so the caller can tell
@@ -70,12 +74,13 @@ def fold_running_average(
     folds in *yesterday's* trading, the last complete day.
 
     Args:
+        kind: ``RunningSellAverage`` or ``RunningBuyAverage``.
         stored: The persisted average, or ``None`` on a cold start.
-        realized: Yesterday's realized mean sell price, or ``None`` when the
-            battery sold nothing to the grid.
+        realized: Yesterday's realized mean price, or ``None`` when the battery
+            did not trade.
         today: Local date the figure is wanted for.
-        seed: The highest sell price currently known, used only when nothing is
-            stored and nothing was ever sold.
+        seed: The best-known price at the favourable end, used only when nothing
+            is stored and nothing was ever traded.
 
     Returns:
         The average stamped ``today``; the unchanged ``stored`` when it is
@@ -88,4 +93,4 @@ def fold_running_average(
     )
     if value is None:
         return stored
-    return RunningSellAverage(value_eur_kwh=value, day=today)
+    return kind(value_eur_kwh=value, day=today)

@@ -24,13 +24,12 @@ live translators / controller are the next slice):
   * ``AC_PORT_POWER`` → ``AcPortPowerTranslator`` (sign preserved)
   * ``BACKUP_POWER``  → ``BackupPowerTranslator`` (clamped ≥ 0)
   * ``BATTERY_SOC``   → ``read_soc_fraction``
-  * ``*_DAILY``       → ``normalize_energy_to_kwh``
 """
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from ...ha_state import normalize_energy_to_kwh, normalize_power_to_kw
+from ...ha_state import normalize_power_to_kw
 from .binding import SignalBinding, SignalRole, TelemetrySignal
 
 
@@ -99,7 +98,7 @@ class _BaseTelemetryCodec:
     Subclasses set :attr:`_signed_battery_factor` and :attr:`_fallback_grid_factor`
     to ``-1.0`` for the roles whose vendor convention is inverted relative to
     sunSale; everything else — unit normalisation, directional clamps, the
-    net→directional split, SoC and energy scaling — is platform-independent and
+    net→directional split and SoC scaling — is platform-independent and
     lives here.
     """
 
@@ -120,9 +119,6 @@ class _BaseTelemetryCodec:
 
         if signal is TelemetrySignal.BATTERY_SOC:
             return _soc_fraction(raw, unit)
-
-        if signal in _DAILY_ENERGY_SIGNALS:
-            return normalize_energy_to_kwh(raw, unit)
 
         if signal is TelemetrySignal.BACKUP_POWER:
             return max(0.0, normalize_power_to_kw(raw, unit))
@@ -149,15 +145,6 @@ class _BaseTelemetryCodec:
             return max(0.0, -kw) if role is SignalRole.SIGNED_NET else max(0.0, kw)
 
         raise ValueError(f"codec has no transform for {signal!r}")
-
-
-_DAILY_ENERGY_SIGNALS = frozenset(
-    {
-        TelemetrySignal.GENERATION_DAILY,
-        TelemetrySignal.GRID_IMPORT_DAILY,
-        TelemetrySignal.GRID_EXPORT_DAILY,
-    }
-)
 
 
 def signed_polarity(

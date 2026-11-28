@@ -1,7 +1,7 @@
 """Tests for inbound/yesterday_total_resolver.py — pure Python."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
 from custom_components.sun_sale.contract.const import (
@@ -24,6 +24,7 @@ TARGET = date(2024, 1, 14)
 @dataclass(frozen=True)
 class _State:
     state: str
+    attributes: dict = field(default_factory=dict)
 
 
 class _Hass:

@@ -124,7 +124,9 @@ the `SCHEDULE_SLOT_MINUTES` grid so a slot boundary is a tick even if the two co
 dividing evenly. It refreshes directly rather than through the base class's debouncer (whose
 cooldown would give the lag back), and skips a tick — with a warning — if the previous cycle is
 still running, since an absolute-time tick has no "wait for the last one to finish" built in the
-way an interval does. Residual lag is the cycle's own work: translators, the recorder resample,
+way an interval does. The skipped tick leaves one pending rerun (a flag, so skipped ticks never
+stack): the cycle that holds the lock runs once more as soon as it ends, so a manual refresh that
+straddles a slot boundary does not leave the new slot undispatched until the tick after. Residual lag is the cycle's own work: translators, the recorder resample,
 and the DAG all run before `_dispatch_inverter_mode`.
 
 ## Commanded-mode tracking + verify loop

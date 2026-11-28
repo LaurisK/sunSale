@@ -239,3 +239,26 @@ async def test_fetch_asks_for_the_daily_forecast():
     await WeatherTranslator().fetch(hass)
     assert services.calls[0][:2] == ("weather", "get_forecasts")
     assert services.calls[0][2]["type"] == "daily"
+
+
+# ---------------------------------------------------------------------------
+# "No weather" must stay off (stored "" is not "unconfigured")
+# ---------------------------------------------------------------------------
+
+
+async def test_fetch_stays_empty_when_weather_is_switched_off_even_if_one_exists():
+    """A stored empty entity means the user picked "No weather": nothing is detected or called."""
+    services = _Services(response={"weather.home": {"forecast": [_forecast_entry("2026-08-01")]}})
+    hass = _Hass([_State("weather.home")], services)
+    data = await WeatherTranslator("").fetch(hass)
+    assert data.days == ()
+    assert data.source_entity == ""
+    assert services.calls == []
+
+
+async def test_fetch_autodetects_when_no_entity_was_ever_configured():
+    """An absent setting (None) still auto-detects, as installs that never visited the page do."""
+    response = {"weather.home": {"forecast": [_forecast_entry("2026-08-01")]}}
+    hass = _Hass([_State("weather.home")], _Services(response=response))
+    data = await WeatherTranslator(None).fetch(hass)
+    assert data.source_entity == "weather.home"

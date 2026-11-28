@@ -53,7 +53,7 @@ def _holiday_calendar(country: str | None) -> Callable[[date], bool] | None:
 
 
 def _grid_fee(formula: dict, local_dt: datetime | None, is_holiday: Callable[[date], bool] | None) -> float:
-    """Mirror pipeline/tariff.py:grid_fee for one serialised formula and local slot start.
+    """Mirror inbound/tariff.py:grid_fee for one serialised formula and local slot start.
 
     Picks the season (summer from ``summer_start`` up to ``winter_start``,
     wrapping the new year), the day type (holiday before weekend, each only

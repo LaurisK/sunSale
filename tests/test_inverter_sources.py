@@ -20,6 +20,7 @@ from custom_components.sun_sale.contract.const import (
     CONF_INVERTER_ENTITY_PV_POWER,
     CONF_INVERTER_PLATFORM,
 )
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound import inverter_sources as sources
 from custom_components.sun_sale.inbound.inverter_sources import (
     BMS_SPECS,
@@ -32,7 +33,6 @@ from custom_components.sun_sale.inbound.inverter_sources import (
     device_of,
     role_candidates,
 )
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 
 
 def _entry(

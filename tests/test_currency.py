@@ -100,7 +100,6 @@ def test_sensor_defaults_keep_eur():
 
 def test_number_currency_unit_localised():
     coord = MagicMock()
-    coord.mode_change_penalty_eur_per_kwh = 0.005
     number = ModeChangePenaltyNumber(coord, _entry(currency_data="NOK"))
     assert number._attr_native_unit_of_measurement == "NOK/kWh"
 

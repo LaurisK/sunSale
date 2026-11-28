@@ -8,7 +8,7 @@ It is the *observed* counterpart to `inbound/forecast.py`: forecast predicts fut
 
 ## Summary
 
-`PvPowerTranslator` snapshots the inverter's instantaneous PV power (W) each cycle. The helper `build_observed_generation_series` averages those samples within each price-grid slot and converts to kWh: `slot_kwh = mean(power_W) × slot_duration_h / 1000`.
+`PvPowerTranslator` snapshots the inverter's instantaneous PV power (W) each cycle. The helper `build_observed_generation_series` averages those samples within each price-grid slot, each sample held until the next one, and converts to kWh: `slot_kwh = time_weighted_mean(power_W) × slot_duration_h / 1000`.
 
 - **Today** slots are always raw power-averaged.
 - **Yesterday** slots come from the once-per-day **bake-in** (`BakedObservedHistory`) when a `BakedDayRecord` exists for yesterday's local date; otherwise they too are raw power-averaged (e.g. the morning after a fresh install, before any bake has run).
@@ -114,13 +114,13 @@ Slots whose `start < yesterday 00:00 local` or `start >= now` are omitted entire
 
 ### 5a. Raw path — instantaneous power averaging
 
-The shared `ObservedSeriesEngine` builds slots for a window by averaging the generation side's power samples into each in-window price slot:
+The shared `ObservedSeriesEngine` builds slots for a window by time-weighting the generation side's power samples into each in-window price slot (each sample holds until the next one, because the recorder stores a row only when the value changes):
 
 ```
-slot_kwh = mean(power_W for sample.timestamp in [slot.start, end_clamped)) × duration_h / 1000
+slot_kwh = time_weighted_mean(power_W) × duration_h / 1000   # samples with timestamp in [slot.start, end_clamped)
 ```
 
-`end_clamped = min(slot.end, now)` for the in-progress slot; full slots use `slot.end`. Slots with no samples in their interval get `0.0`. This path does not interpolate across gaps — gaps just produce zero-kWh slots until samples arrive. The `recorder_resample` step means each slot normally sees every point the inverter published, not just the ~5-min coordinator ticks.
+`end_clamped = min(slot.end, now)` for the in-progress slot; full slots use `slot.end`. The newest sample before the slot start is carried in when it is no older than one slot, so a value held across the slot boundary counts from the slot start; the last sample holds to `end_clamped`. Slots with no samples in their interval get `0.0`. This path does not interpolate across gaps — gaps just produce zero-kWh slots until samples arrive. The `recorder_resample` step means each slot normally sees every point the inverter published, not just the ~5-min coordinator ticks.
 
 Today is **always** built this way (`[today 00:00, now)`). Yesterday is built this way **only when no bake exists** (`[yesterday 00:00, today 00:00)`).
 

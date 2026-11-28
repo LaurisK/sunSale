@@ -80,8 +80,10 @@ def compute_bill_slots(
     Cost uses the slot's ``buy_eur_kwh`` on imports and ``sell_eur_kwh`` on
     exports (no floor — negative sell prices are honoured). When ``t_start`` or
     ``t_end`` falls partway through a price slot, the cost is pro-rated by the
-    overlap fraction so partial-slot windows (e.g. month-rollover bridges)
-    bill accurately.
+    share of the slot's observed span inside the window, so partial-slot windows
+    (e.g. month-rollover bridges) bill accurately. The slot still running at
+    ``grid_series.computed_at`` already holds only the energy observed so far,
+    so it is billed whole when the window ends there.
 
     Args:
         grid_series: Observed per-slot gross import/export kWh from
@@ -102,9 +104,15 @@ def compute_bill_slots(
         slot_start = max(price_slot.start, t_start)
         slot_end = min(price_slot.end, t_end)
 
-        full_secs = (price_slot.end - price_slot.start).total_seconds()
-        win_secs = (slot_end - slot_start).total_seconds()
-        overlap_fraction = (win_secs / full_secs) if full_secs > 0 else 0.0
+        # A slot still running holds only the energy observed up to the series'
+        # timestamp, so its value is spread over that span, not the full slot:
+        # a window that ends at the timestamp then takes all of it.
+        observed_end = min(price_slot.end, grid_series.computed_at)
+        observed_secs = (observed_end - price_slot.start).total_seconds()
+        covered_secs = (min(slot_end, observed_end) - slot_start).total_seconds()
+        overlap_fraction = (
+            min(1.0, max(0.0, covered_secs / observed_secs)) if observed_secs > 0 else 0.0
+        )
 
         gs = grid_by_start.get(price_slot.start)
         if gs is not None and overlap_fraction > 0:

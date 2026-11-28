@@ -57,7 +57,7 @@ from ..telemetry import (
     TelemetrySignal,
     resolve_bindings,
 )
-from .engine import ObservedSeriesEngine, Side
+from .engine import ObservedSeriesEngine, Side, day_start_utc
 
 # Side identifiers for the derived-power engine instance. Stable across the
 # codebase — used as the canonical keys in engine output dicts and (if a
@@ -71,7 +71,7 @@ LOSSES_SIDE_ID = "losses"
 _DERIVED_POWER_MAX_AGE_S = 180
 
 
-def _consumption_extract(s: DerivedPowerSample) -> float:
+def consumption_kw(s: DerivedPowerSample) -> float:
     """Return non-negative home-consumption kW for one DerivedPowerSample.
 
     Formula:
@@ -90,7 +90,7 @@ def _consumption_extract(s: DerivedPowerSample) -> float:
     return max(0.0, s.backup_kw + s.ac_port_kw_signed + s.grid_net_kw_signed)
 
 
-def _losses_extract(s: DerivedPowerSample) -> float:
+def losses_kw(s: DerivedPowerSample) -> float:
     """Return non-negative inverter-conversion-loss kW for one DerivedPowerSample.
 
     Formula:
@@ -121,7 +121,7 @@ def _consumption_side() -> Side:
     Returns:
         Side with ``extract: DerivedPowerSample → consumption kW``.
     """
-    return Side(id=CONSUMPTION_SIDE_ID, extract=_consumption_extract)
+    return Side(id=CONSUMPTION_SIDE_ID, extract=consumption_kw)
 
 
 def _losses_side() -> Side:
@@ -130,7 +130,7 @@ def _losses_side() -> Side:
     Returns:
         Side with ``extract: DerivedPowerSample → losses kW``.
     """
-    return Side(id=LOSSES_SIDE_ID, extract=_losses_extract)
+    return Side(id=LOSSES_SIDE_ID, extract=losses_kw)
 
 
 def build_derived_engine(local_tz: TzInfo) -> ObservedSeriesEngine:
@@ -224,12 +224,11 @@ def build_observed_consumption_series(
         return ObservedConsumptionSeries(slots=(), computed_at=now)
 
     engine = build_derived_engine(local_tz)
-    today_start = _day_start(now, local_tz)
+    today_start = day_start_utc(now, local_tz)
     yesterday_start = today_start - timedelta(days=1)
-    samples_by_side = {
-        CONSUMPTION_SIDE_ID: derived_history.samples,
-        LOSSES_SIDE_ID: derived_history.samples,
-    }
+    # The engine holds both sides; only this one is read, so only it gets samples
+    # (a side with no stream costs one zero per slot, not a pass over the history).
+    samples_by_side = {CONSUMPTION_SIDE_ID: derived_history.samples}
 
     today_slots = engine.build_slots_for_window(
         samples_by_side=samples_by_side,
@@ -295,12 +294,11 @@ def build_observed_losses_series(
         return ObservedLossesSeries(slots=(), computed_at=now)
 
     engine = build_derived_engine(local_tz)
-    today_start = _day_start(now, local_tz)
+    today_start = day_start_utc(now, local_tz)
     yesterday_start = today_start - timedelta(days=1)
-    samples_by_side = {
-        CONSUMPTION_SIDE_ID: derived_history.samples,
-        LOSSES_SIDE_ID: derived_history.samples,
-    }
+    # The engine holds both sides; only this one is read, so only it gets samples
+    # (a side with no stream costs one zero per slot, not a pass over the history).
+    samples_by_side = {LOSSES_SIDE_ID: derived_history.samples}
 
     today_slots = engine.build_slots_for_window(
         samples_by_side=samples_by_side,
@@ -333,20 +331,6 @@ def build_observed_losses_series(
         total_today_so_far_kwh=round(sum(s.kwh for s in today_slots), 4),
     )
 
-
-def _day_start(t: datetime, local_tz: TzInfo) -> datetime:
-    """Return local midnight for t's local day, expressed as a UTC-aware datetime.
-
-    Args:
-        t: Any tz-aware datetime.
-        local_tz: Timezone defining "local midnight".
-
-    Returns:
-        UTC-aware datetime of local midnight on t's local date.
-    """
-    local_t = t.astimezone(local_tz)
-    local_midnight = local_t.replace(hour=0, minute=0, second=0, microsecond=0)
-    return local_midnight.astimezone(UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +390,7 @@ class AcPortPowerTranslator:
         return AcPortPowerReading(power_kw=power_kw, timestamp=now)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime,
+        self, hass: Any, config: SunSaleConfig, now: datetime,
     ) -> AcPortPowerReading | None:
         """DAG translator entry-point; delegates to ``parse``."""
         return self.parse(hass, now)
@@ -463,7 +447,7 @@ class BackupPowerTranslator:
         return BackupPowerReading(power_kw=power_kw, timestamp=now)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime,
+        self, hass: Any, config: SunSaleConfig, now: datetime,
     ) -> BackupPowerReading | None:
         """DAG translator entry-point; delegates to ``parse``."""
         return self.parse(hass, now)

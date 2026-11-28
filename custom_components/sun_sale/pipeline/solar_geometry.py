@@ -1,18 +1,17 @@
-"""Solar position for a site — pure geometry, no HA and no dependencies.
+"""Solar elevation for a site — pure geometry, no HA and no dependencies.
 
-Implements the NOAA Solar Position Algorithm: given a UTC instant and a site's
-latitude/longitude, returns the sun's apparent elevation and azimuth. Accurate
-to well under a tenth of a degree over the years this integration cares about,
-which is far tighter than its consumers need.
+Implements the NOAA Solar Position Algorithm: given a timezone-aware instant and a site's
+latitude/longitude, returns the sun's apparent elevation. Accurate to well
+under a tenth of a degree over the years this integration cares about, which
+is far tighter than its consumers need. The algorithm also yields the azimuth;
+it is not computed because nothing reads it.
 
-All angles are degrees. Azimuth is measured clockwise from true north, so
-0° = N, 90° = E, 180° = S, 270° = W.
+All angles are degrees.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 # Julian day number of the Unix epoch (1970-01-01T00:00:00Z).
 _JD_UNIX_EPOCH = 2440587.5
@@ -26,34 +25,16 @@ _MINUTES_PER_DAY = 1440.0
 _MINUTES_PER_DEGREE_LONGITUDE = 4.0
 
 
-@dataclass(frozen=True)
-class SolarPosition:
-    """Apparent position of the sun as seen from a site.
-
-    Attributes:
-        elevation_deg: Apparent altitude above the horizon, refraction-corrected.
-            Negative when the sun is below the horizon.
-        azimuth_deg: Compass bearing clockwise from true north (0–360).
-    """
-    elevation_deg: float
-    azimuth_deg: float
-
-    @property
-    def is_daylight(self) -> bool:
-        """Return whether the sun is above the horizon."""
-        return self.elevation_deg > 0.0
-
-
-def _julian_century(when_utc: datetime) -> float:
-    """Return the Julian century of a UTC instant, counted from J2000.0.
+def _julian_century(when: datetime) -> float:
+    """Return the Julian century of an instant, counted from J2000.0.
 
     Args:
-        when_utc: Timezone-aware instant. Converted to UTC before use.
+        when: Timezone-aware instant, in any zone (a timestamp is zone-free).
 
     Returns:
         Julian centuries since J2000.0 (negative before 2000).
     """
-    julian_day = when_utc.timestamp() / _SECONDS_PER_DAY + _JD_UNIX_EPOCH
+    julian_day = when.timestamp() / _SECONDS_PER_DAY + _JD_UNIX_EPOCH
     return (julian_day - _JD_J2000) / _DAYS_PER_JULIAN_CENTURY
 
 
@@ -133,25 +114,28 @@ def _refraction_deg(true_elevation_deg: float) -> float:
     return arcsec / 3600.0
 
 
-def solar_position(when_utc: datetime, latitude: float, longitude: float) -> SolarPosition:
-    """Return the sun's apparent elevation and azimuth at a site.
+def solar_elevation_deg(when: datetime, latitude: float, longitude: float) -> float:
+    """Return the sun's apparent elevation at a site.
 
     Args:
-        when_utc: Timezone-aware instant to evaluate. Naive datetimes are
-            rejected — a silent UTC assumption here would shift every slot by
-            the site's offset and quietly corrupt every downstream bucket.
+        when: Timezone-aware instant to evaluate, in any zone; it is converted
+            to UTC here. Naive datetimes are rejected — a silent UTC assumption
+            would shift every slot by the site's offset and quietly corrupt
+            every downstream bucket.
         latitude: Site latitude in degrees, positive north.
         longitude: Site longitude in degrees, positive east.
 
     Returns:
-        SolarPosition with refraction-corrected elevation and compass azimuth.
+        Refraction-corrected elevation above the horizon in degrees; negative
+        when the sun is below it.
 
     Raises:
-        ValueError: If ``when_utc`` is naive (no tzinfo).
+        ValueError: If ``when`` is naive (no tzinfo).
     """
-    if when_utc.tzinfo is None:
-        raise ValueError("solar_position requires a timezone-aware datetime")
+    if when.tzinfo is None:
+        raise ValueError("solar_elevation_deg requires a timezone-aware datetime")
 
+    when_utc = when.astimezone(UTC)
     jc = _julian_century(when_utc)
     declination, eq_time = _sun_declination_and_eq_time(jc)
 
@@ -178,31 +162,8 @@ def solar_position(when_utc: datetime, latitude: float, longitude: float) -> Sol
         + math.cos(lat_rad) * math.cos(dec_rad) * math.cos(ha_rad),
         -1.0, 1.0,
     )
-    zenith = math.degrees(math.acos(cos_zenith))
-    true_elevation = 90.0 - zenith
-
-    sin_zenith = math.sin(math.radians(zenith))
-    if abs(sin_zenith) < 1e-9 or abs(math.cos(lat_rad)) < 1e-9:
-        # Sun at the exact zenith, or the site is at a pole — azimuth is
-        # undefined rather than wrong. Pick due south as a stable placeholder.
-        azimuth = 180.0
-    else:
-        cos_az = _clamp(
-            (math.sin(lat_rad) * cos_zenith - math.sin(dec_rad))
-            / (math.cos(lat_rad) * sin_zenith),
-            -1.0, 1.0,
-        )
-        azimuth_from_south = math.degrees(math.acos(cos_az))
-        azimuth = (
-            (azimuth_from_south + 180.0) % 360.0
-            if hour_angle > 0
-            else (540.0 - azimuth_from_south) % 360.0
-        )
-
-    return SolarPosition(
-        elevation_deg=true_elevation + _refraction_deg(true_elevation),
-        azimuth_deg=azimuth,
-    )
+    true_elevation = 90.0 - math.degrees(math.acos(cos_zenith))
+    return true_elevation + _refraction_deg(true_elevation)
 
 
 def _clamp(value: float, low: float, high: float) -> float:

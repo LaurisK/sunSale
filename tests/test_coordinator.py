@@ -1,6 +1,7 @@
 """Tests for coordinator helpers and NordpoolTranslator parsing."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,12 +13,11 @@ from custom_components.sun_sale.contract.const import (
     SCHEDULE_SLOT_MINUTES,
     UPDATE_INTERVAL_MINUTES,
 )
-from custom_components.sun_sale.contract.models import BatteryReading
+from custom_components.sun_sale.contract.models import BatteryReading, InverterPlatform
 from custom_components.sun_sale.inbound.pricing import NordpoolTranslator
 from custom_components.sun_sale.inbound.telemetry import GenericCodec, SolisCodec
 from custom_components.sun_sale.orchestration import coordinator as coordinator_module
 from custom_components.sun_sale.orchestration.coordinator import SunSaleCoordinator
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 
 BASE = datetime(2024, 1, 15, 10, 0, 0, tzinfo=UTC)
 
@@ -266,7 +266,7 @@ def _make_pipeline_data() -> dict:
     ps = build_price_series(prices, default_tariff_config(), now=now)
     gen = GenerationSeries(slots=())
     bs = default_battery_state()
-    calc = calculate(ps, gen, bs, now)
+    calc = calculate(ps, gen, now)
     bc = default_battery_config()
     deg = degradation_cost_per_kwh(bc, bs)
     schedule = optimize_schedule(ps, calc, bc, bs, deg, now)
@@ -530,29 +530,93 @@ async def test_aligned_tick_refreshes_without_the_debouncer():
 
     coord.async_refresh.assert_awaited_once()
     coord.async_request_refresh.assert_not_awaited()
-    assert coord._cycle_in_flight is False
 
 
-async def test_aligned_tick_skipped_while_a_cycle_is_in_flight():
-    """A cycle that overran its interval is not stacked on by the next tick."""
+class _CycleProbe:
+    """Stands in for the cycle's first step and records how many cycles overlap."""
+
+    def __init__(self) -> None:
+        self.running = 0
+        self.peak = 0
+        self.started = 0
+        self.release = asyncio.Event()
+
+    async def __call__(self, *args, **kwargs):
+        self.started += 1
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        try:
+            await self.release.wait()
+        finally:
+            self.running -= 1
+        raise RuntimeError("probe cycle ends here")
+
+
+def _coordinator_running_probe_cycles(monkeypatch):
+    """Return a coordinator whose cycle blocks in the probe, and the probe."""
     coord, _ = _make_coordinator()
+    coord._sun_sale_config = MagicMock()
+    coord._capacity_estimator = MagicMock()
+    coord._engine = MagicMock()
+    probe = _CycleProbe()
+    monkeypatch.setattr(coordinator_module, "run_translators", probe)
+    return coord, probe
+
+
+async def _let_tasks_run() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_two_refreshes_requested_together_never_run_cycles_at_the_same_time(monkeypatch):
+    """A manual refresh during a running cycle waits for it instead of overlapping."""
+    coord, probe = _coordinator_running_probe_cycles(monkeypatch)
+
+    first = asyncio.create_task(coord._async_update_data())
+    second = asyncio.create_task(coord._async_update_data())
+    await _let_tasks_run()
+    probe.release.set()
+    await asyncio.gather(first, second, return_exceptions=True)
+
+    assert probe.peak == 1
+    assert probe.started == 2
+
+
+async def test_aligned_tick_skipped_while_a_manual_refresh_is_running(monkeypatch):
+    """A cycle that overran its interval is not stacked on by the next tick."""
+    coord, probe = _coordinator_running_probe_cycles(monkeypatch)
     coord.async_refresh = AsyncMock()
-    coord._cycle_in_flight = True
+    manual = asyncio.create_task(coord._async_update_data())
+    await _let_tasks_run()
 
     await coord._on_aligned_tick(BASE)
 
     coord.async_refresh.assert_not_awaited()
+    probe.release.set()
+    await asyncio.gather(manual, return_exceptions=True)
 
 
-async def test_aligned_tick_guard_clears_after_a_failed_cycle():
-    """A raising refresh still releases the guard, so ticking resumes."""
+async def test_a_cycle_that_fails_does_not_block_the_next_refresh(monkeypatch):
+    """After a failed cycle the next one still runs."""
+    coord, probe = _coordinator_running_probe_cycles(monkeypatch)
+    probe.release.set()
+
+    await asyncio.gather(coord._async_update_data(), return_exceptions=True)
+    await asyncio.gather(coord._async_update_data(), return_exceptions=True)
+
+    assert probe.started == 2
+
+
+async def test_aligned_tick_runs_again_after_a_failed_cycle():
+    """A raising refresh must not stop the following ticks."""
     coord, _ = _make_coordinator()
-    coord.async_refresh = AsyncMock(side_effect=RuntimeError("boom"))
+    coord.async_refresh = AsyncMock(side_effect=[RuntimeError("boom"), None])
 
     with pytest.raises(RuntimeError):
         await coord._on_aligned_tick(BASE)
+    await coord._on_aligned_tick(BASE)
 
-    assert coord._cycle_in_flight is False
+    assert coord.async_refresh.await_count == 2
 
 
 async def test_shutdown_cancels_the_aligned_tick():
@@ -599,3 +663,71 @@ def test_resolve_home_location(lat, lon, expected):
     """
     resolved = SunSaleCoordinator._resolve_home_location(_location_stub(lat, lon))
     assert resolved == expected
+
+
+# ---------------------------------------------------------------------------
+# Setup ordering — nothing is subscribed until every store has loaded
+# ---------------------------------------------------------------------------
+
+def _setup_ready_coordinator():
+    """Build a coordinator whose entry holds a minimal generic-platform install."""
+    from custom_components.sun_sale.contract import const as c
+
+    hass = MagicMock()
+    hass.async_add_executor_job = AsyncMock()
+    entry = MagicMock()
+    entry.entry_id = "e1"
+    entry.options = {}
+    entry.data = {
+        c.CONF_BATTERY_NOMINAL_CAPACITY: 10,
+        c.CONF_BATTERY_PURCHASE_PRICE: 5000,
+        c.CONF_BATTERY_RATED_CYCLE_LIFE: 6000,
+        c.CONF_BATTERY_MAX_CHARGE_POWER: 5,
+        c.CONF_BATTERY_MAX_DISCHARGE_POWER: 5,
+        c.CONF_BATTERY_MIN_SOC: 10,
+        c.CONF_BATTERY_MAX_SOC: 100,
+        c.CONF_BATTERY_ROUND_TRIP_EFFICIENCY: 90,
+        c.CONF_INVERTER_PLATFORM: "generic",
+        c.CONF_INVERTER_ENTITY_BATTERY_SOC: "sensor.soc",
+        c.CONF_INVERTER_ENTITY_BATTERY_POWER: "sensor.battery_power",
+        c.CONF_INVERTER_ENTITY_GRID_POWER: "sensor.grid_power",
+        c.CONF_INVERTER_ENTITY_CHARGE_CONTROL: "switch.charge",
+    }
+    return SunSaleCoordinator(hass, entry)
+
+
+async def test_setup_failing_on_a_store_load_leaves_no_listener_or_tick(monkeypatch):
+    """A store that cannot load must not leave state-change or tick subscriptions live."""
+    coord = _setup_ready_coordinator()
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(
+        coordinator_module.PersistentStore, "load",
+        AsyncMock(side_effect=RuntimeError("store unreadable")),
+    )
+    track_state = MagicMock()
+    track_tick = MagicMock()
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", track_state)
+    monkeypatch.setattr(coordinator_module, "async_track_utc_time_change", track_tick)
+
+    with pytest.raises(RuntimeError):
+        await coord.async_setup()
+
+    track_state.assert_not_called()
+    track_tick.assert_not_called()
+
+
+async def test_setup_arms_the_tick_once_every_store_has_loaded(monkeypatch):
+    """A complete setup arms the aligned tick, and shutdown releases it."""
+    coord = _setup_ready_coordinator()
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(coordinator_module.PersistentStore, "load", AsyncMock(return_value=None))
+    unsubscribe = MagicMock()
+    track_tick = MagicMock(return_value=unsubscribe)
+    monkeypatch.setattr(coordinator_module, "async_track_utc_time_change", track_tick)
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", MagicMock())
+
+    await coord.async_setup()
+    track_tick.assert_called_once()
+
+    await coord.async_shutdown()
+    unsubscribe.assert_called_once()

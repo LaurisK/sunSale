@@ -15,7 +15,7 @@ average.
   (:func:`inbound.observer.battery_trade.realized_trade_prices`); a day with none
   leaves it unchanged, and with no history at all it starts at the lowest known
   buy price. The same fold as the sell average
-  (:func:`pipeline.discharge_gate.fold_daily_value`).
+  (:func:`pipeline.discharge_gate.fold_running`).
 * **Trigger.** Two facts here, both required: the forecast sun alone (see
   :func:`pipeline.schedule.sun_only_peak_soc`) does not lift the battery to the
   target within the look-ahead days, and a *confirmed* price slot still ahead
@@ -26,7 +26,7 @@ average.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, tzinfo
+from datetime import datetime, tzinfo
 
 from ..contract.models import (
     BaseLoadProfile,
@@ -37,42 +37,8 @@ from ..contract.models import (
     PriceSeries,
     RunningBuyAverage,
 )
-from .discharge_gate import PRICE_EPS, fold_daily_value
+from .discharge_gate import PRICE_EPS
 from .schedule import sun_only_peak_soc
-
-
-def fold_running_buy_average(
-    stored: RunningBuyAverage | None,
-    realized: float | None,
-    today: date,
-    seed: float | None = None,
-) -> RunningBuyAverage | None:
-    """Return the running buy average as of local ``today``.
-
-    Same contract as :func:`pipeline.discharge_gate.fold_running_average`: a
-    stored figure already stamped ``today`` (or later) comes back as the same
-    object, so the caller persists only when the day moved on.
-
-    Args:
-        stored: The persisted average, or ``None`` on a cold start.
-        realized: Yesterday's realized mean buy price, or ``None`` when the
-            battery bought nothing from the grid.
-        today: Local date the figure is wanted for.
-        seed: The lowest buy price currently known, used only when nothing is
-            stored and nothing was ever bought.
-
-    Returns:
-        The average stamped ``today``; the unchanged ``stored`` when it is
-        already current, and ``None`` while there is no history and no price.
-    """
-    if stored is not None and stored.day >= today:
-        return stored
-    value = fold_daily_value(
-        stored.value_eur_kwh if stored is not None else None, realized, seed,
-    )
-    if value is None:
-        return stored
-    return RunningBuyAverage(value_eur_kwh=value, day=today)
 
 
 def plan_precharge(

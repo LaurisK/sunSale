@@ -131,11 +131,10 @@ def test_the_planner_gets_slot_decisions_past_the_auction_edge():
     schedule was empty because calculation had nothing to hand it."""
     from custom_components.sun_sale.contract.models import GenerationSeries
     from custom_components.sun_sale.pipeline.calculation import calculate
-    from tests.conftest import default_battery_state
 
     series = _series(priced_days=(), days=(_TODAY,))
     bare = calculate(
-        series, GenerationSeries(slots=()), default_battery_state(),
+        series, GenerationSeries(slots=()),
         datetime.combine(_TODAY, datetime.min.time(), UTC),
     )
     assert bare.slots == ()
@@ -144,7 +143,7 @@ def test_the_planner_gets_slot_decisions_past_the_auction_edge():
         series, {_TODAY: _curve(0.08)}, flat_tariff(), local_tz=UTC,
     )
     planned = calculate(
-        filled, GenerationSeries(slots=()), default_battery_state(),
+        filled, GenerationSeries(slots=()),
         datetime.combine(_TODAY, datetime.min.time(), UTC),
     )
     assert len(planned.slots) == 96
@@ -237,7 +236,7 @@ def test_a_perfect_forecast_scores_one_and_a_useless_one_hits_the_floor():
 def test_measured_skill_discounts_a_modelled_days_confidence():
     """The banked error has to reach the published number, or it is decoration."""
     from tests.test_online_shape import _trained_history
-    from tests.test_price_forecast import _generation, _price_series
+    from tests.test_price_forecast import _price_series
 
     trained = _trained_history(days=50)
     day = _price_series(days=2).slots[0].start.date()
@@ -253,8 +252,6 @@ def test_measured_skill_discounts_a_modelled_days_confidence():
             price_series=_price_series(days=2),
             history=history,
             weather=None,
-            generation=_generation(),
-            negative_threshold_eur_kwh=0.02,
             now=datetime.combine(day, datetime.min.time(), UTC) + timedelta(hours=10),
             local_tz=UTC,
             latitude=54.9, longitude=23.9,
@@ -319,8 +316,8 @@ def test_todays_prediction_outlives_midnight():
         ),
     )
     updated = pf.settle_days(
-        history, _series(priced_days=(_TODAY,), days=(_TODAY,)), None, None,
-        _TODAY, UTC, 0.02, 400,
+        history, _series(priced_days=(_TODAY,), days=(_TODAY,)), None,
+        _TODAY, UTC, 400,
     )
     assert updated is not None
     assert [p.day for p in updated.predictions] == [_TODAY]

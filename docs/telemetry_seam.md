@@ -62,7 +62,6 @@ codebase (see `CLAUDE.md` → *Derived-power observers*):
 | `GRID_IMPORT` / `GRID_EXPORT` | kW, ≥ 0 directional | clamp ≥ 0; or split net per-sample (`import=max(0,net)`, `export=max(0,−net)`) |
 | `AC_PORT_POWER` | kW, **+ = inverter→grid** (raw) | unit-normalise (consumed by `derived.py`, which flips) |
 | `BACKUP_POWER` | kW magnitude | unit-normalise |
-| `GENERATION_DAILY` / `GRID_IMPORT_DAILY` / `GRID_EXPORT_DAILY` | kWh, daily-resetting | unit-normalise |
 | `BATTERY_SOC` | 0.0–1.0 fraction | percentage normalise |
 | `BATTERY_CHARGE/DISCHARGE_ENERGY_TODAY` | kWh | (stays in `BatterySource`) |
 | `YESTERDAY_TOTAL_*` | kWh | entity read |
@@ -153,7 +152,7 @@ class _BaseTelemetryCodec:
             return _pv_watts(raw, unit)                       # W, clamp ≥ 0
         if signal is TelemetrySignal.BACKUP_POWER:
             return max(0.0, normalize_power_to_kw(raw, unit))
-        # … SoC, daily energy, ac-port (sign preserved) …
+        # … SoC, ac-port (sign preserved) …
         kw = normalize_power_to_kw(raw, unit)
         if signal is TelemetrySignal.BATTERY_POWER:
             return kw * self._signed_battery_factor if role is SignalRole.SIGNED_NET else kw

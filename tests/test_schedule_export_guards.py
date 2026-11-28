@@ -33,7 +33,7 @@ def _plan(spots, solar=None, soc=0.90, terminal_value_discount=0.0):
     prices = build_price_series(
         [make_price(h, p) for h, p in enumerate(spots)], default_tariff_config(), now=NOW,
     )
-    calc = calculate(prices, _make_gen_series(solar or []), state, NOW)
+    calc = calculate(prices, _make_gen_series(solar or []), NOW)
     schedule = optimize_schedule(
         prices, calc, bc, state, deg, NOW,
         terminal_value_discount=terminal_value_discount,

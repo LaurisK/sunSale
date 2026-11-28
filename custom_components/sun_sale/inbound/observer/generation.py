@@ -4,11 +4,13 @@ The PV power sensor is the only intra-day source — `PvPowerTranslator`
 snapshots instantaneous PV power each cycle and the engine averages those
 samples within each price-grid slot:
 
-    slot_kwh = mean(power_W in [slot.start, slot.end)) × slot_duration_h / 1000
+    slot_kwh = time-weighted mean(power_W over the slot) × slot_duration_h / 1000
+
+(each sample holds its value until the next; see ``observer/engine.py``).
 
 `GenerationTranslator` continues to snapshot the inverter's today-total
 counter; the today-total samples are persisted by the coordinator and consumed
-by the once-per-day bake-in operation (Phase 3) — not by this builder. Per-
+by the once-per-day bake-in operation — not by this builder. Per-
 cycle counter-based correction is intentionally absent: yesterday is finalised
 once at the day rollover via the bake-in's proportional adjustment, today
 stays as raw averaged values until the next rollover.
@@ -28,7 +30,7 @@ from ...contract.models import (
     PvPowerReading,
     SunSaleConfig,
 )
-from ...ha_state import read_float_state
+from ...ha_state import read_energy_kwh
 from ..telemetry import (
     GenericCodec,
     HaTelemetryReader,
@@ -36,7 +38,7 @@ from ..telemetry import (
     resolve_bindings,
 )
 from .bake_in import baked_slots_by_date
-from .engine import ObservedSeriesEngine, Side
+from .engine import ObservedSeriesEngine, Side, day_start_utc
 
 # Side identifier for the generation engine instance. Stable across the
 # codebase — referenced by the bake-in store, the integration check, and the
@@ -109,7 +111,7 @@ def build_observed_generation_series(
         return ObservedGenerationSeries(slots=(), computed_at=now)
 
     engine = ObservedSeriesEngine([_generation_side()], local_tz=local_tz)
-    today_start = _day_start(now, local_tz)
+    today_start = day_start_utc(now, local_tz)
     yesterday_start = today_start - timedelta(days=1)
     samples_by_side = {GENERATION_SIDE_ID: pv_power_history.samples}
 
@@ -159,20 +161,6 @@ def build_observed_generation_series(
     )
 
 
-def _day_start(t: datetime, local_tz: TzInfo) -> datetime:
-    """Return local midnight for t's local day, expressed as a UTC-aware datetime.
-
-    Args:
-        t: Any tz-aware datetime.
-        local_tz: Timezone defining "local midnight".
-
-    Returns:
-        UTC-aware datetime of local midnight on t's local date.
-    """
-    local_t = t.astimezone(local_tz)
-    local_midnight = local_t.replace(hour=0, minute=0, second=0, microsecond=0)
-    return local_midnight.astimezone(UTC)
-
 
 # ---------------------------------------------------------------------------
 # Translators (HA-edge readers)
@@ -221,14 +209,13 @@ class PvPowerTranslator:
         return PvPowerReading(power_w=power_w, timestamp=now)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> PvPowerReading | None:
         """DAG translator entry-point; delegates to parse().
 
         Args:
             hass: Home Assistant instance.
             config: Structured SunSale config (unused here).
-            raw_config: Raw config-entry dict (unused here).
             now: Cycle timestamp.
 
         Returns:
@@ -240,9 +227,8 @@ class PvPowerTranslator:
 class GenerationTranslator:
     """Reads the inverter today-total generation sensor; produces GenerationReading.
 
-    The sensor is a cumulative kWh counter that resets at local midnight.
-    Persisted into ``GenerationHistory`` for use by the pre-rollover snapshot
-    module (Phase 2) and the once-per-day bake-in operation (Phase 3).
+    The sensor is a cumulative kWh counter that resets at local midnight. The
+    pre-rollover snapshot reads this reading directly each cycle.
     """
 
     output_type = GenerationReading
@@ -268,20 +254,19 @@ class GenerationTranslator:
         """
         if now is None:
             now = datetime.now(UTC)
-        value = read_float_state(hass, self._entity_id)
+        value = read_energy_kwh(hass, self._entity_id)
         if value is None:
             return None
         return GenerationReading(today_total_kwh=value, timestamp=now)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> GenerationReading | None:
         """DAG translator entry-point; delegates to parse().
 
         Args:
             hass: Home Assistant instance.
             config: Structured SunSale config (unused here).
-            raw_config: Raw config-entry dict (unused here).
             now: Cycle timestamp.
 
         Returns:

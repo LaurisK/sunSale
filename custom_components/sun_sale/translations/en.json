@@ -351,6 +351,8 @@
           "inverter_solis_battery_max_charge_current": "Battery max charge current (number, A)",
           "inverter_solis_battery_max_discharge_current": "Battery max discharge current (number, A)",
           "inverter_solis_rc_setpoint": "Remote-control power setpoint (number, W)",
+          "inverter_solis_rc_grid_adjustment_select": "Remote-control grid-adjustment select",
+          "inverter_solis_rc_timeout": "Remote-control timeout (number)",
           "inverter_solis_backflow_power": "Backflow / export power limit (number, W)",
           "inverter_solis_peak_max_usable_grid_power": "Peak-shaving max usable grid power (number, W)",
           "inverter_solis_self_use_switch": "Self-Use mode switch",
@@ -374,6 +376,38 @@
           "huawei_solar_config_entry_id": "Inverter",
           "goodwe_config_entry_id": "Inverter",
           "deye_config_entry_id": "Inverter",
+          "inverter_huawei_solar_battery_soc": "Battery SoC sensor",
+          "inverter_huawei_solar_battery_power": "Battery power sensor",
+          "inverter_huawei_solar_grid_power": "Grid power sensor",
+          "inverter_huawei_solar_work_mode_select": "Working mode select",
+          "inverter_huawei_solar_charge_from_grid_switch": "Charge-from-grid switch",
+          "inverter_huawei_solar_max_feed_grid_power": "Max feed-in power (W)",
+          "inverter_huawei_solar_battery_device": "Battery device",
+          "inverter_solax_modbus_battery_soc": "Battery SoC sensor",
+          "inverter_solax_modbus_battery_power": "Battery power sensor",
+          "inverter_solax_modbus_grid_power": "Grid power sensor",
+          "inverter_solax_modbus_use_mode_select": "Charger use mode select",
+          "inverter_solax_modbus_manual_mode_select": "Manual mode select",
+          "inverter_solax_modbus_export_limit": "Export control user limit (W)",
+          "inverter_goodwe_battery_soc": "Battery SoC sensor",
+          "inverter_goodwe_battery_power": "Battery power sensor",
+          "inverter_goodwe_grid_power": "Grid power sensor",
+          "inverter_goodwe_operation_mode_select": "Operation mode select",
+          "inverter_goodwe_eco_power": "Eco mode power (W)",
+          "inverter_goodwe_export_limit": "Grid export limit (W)",
+          "inverter_sungrow_battery_soc": "Battery SoC sensor",
+          "inverter_sungrow_battery_power": "Battery power sensor",
+          "inverter_sungrow_grid_power": "Grid power sensor",
+          "inverter_sungrow_ems_mode_select": "EMS mode select",
+          "inverter_sungrow_forced_cmd_select": "Forced charge/discharge cmd",
+          "inverter_sungrow_forced_power": "Forced charge/discharge power (W)",
+          "inverter_sungrow_export_power": "Export power limit (W)",
+          "inverter_deye_battery_soc": "Battery SoC sensor",
+          "inverter_deye_battery_power": "Battery power sensor",
+          "inverter_deye_grid_power": "Grid power sensor",
+          "inverter_deye_work_mode_select": "Work mode select",
+          "inverter_deye_grid_charge_switch": "Grid charge switch",
+          "inverter_deye_max_sell_power": "Max sell power (W)",
           "go_to": "On Confirm"
         },
         "submit": "Confirm",
@@ -558,7 +592,8 @@
       "invalid_season_date": "Enter a calendar day as MM-DD, e.g. 04-01.",
       "seasons_same_start": "Summer and winter cannot start on the same day.",
       "schedule_empty": "Fill in at least one row — e.g. 00:00 with T1 for one tariff all day.",
-      "bms_no_soc": "That device publishes no state of charge, so sunSale could not read the battery from it. Pick the device that reports the pack's state of charge, or leave the field empty to read the battery from the inverter."
+      "bms_no_soc": "That device publishes no state of charge, so sunSale could not read the battery from it. Pick the device that reports the pack's state of charge, or leave the field empty to read the battery from the inverter.",
+      "inverter_already_in_use": "Another sunSale installation already controls this {platform} inverter. Two installations sending commands to one inverter would fight each other — pick a different inverter, or remove the other installation first."
     }
   },
   "options": {
@@ -913,6 +948,8 @@
           "inverter_solis_battery_max_charge_current": "Battery max charge current (number, A)",
           "inverter_solis_battery_max_discharge_current": "Battery max discharge current (number, A)",
           "inverter_solis_rc_setpoint": "Remote-control power setpoint (number, W)",
+          "inverter_solis_rc_grid_adjustment_select": "Remote-control grid-adjustment select",
+          "inverter_solis_rc_timeout": "Remote-control timeout (number)",
           "inverter_solis_backflow_power": "Backflow / export power limit (number, W)",
           "inverter_solis_peak_max_usable_grid_power": "Peak-shaving max usable grid power (number, W)",
           "inverter_solis_self_use_switch": "Self-Use mode switch",
@@ -936,6 +973,38 @@
           "huawei_solar_config_entry_id": "Inverter",
           "goodwe_config_entry_id": "Inverter",
           "deye_config_entry_id": "Inverter",
+          "inverter_huawei_solar_battery_soc": "Battery SoC sensor",
+          "inverter_huawei_solar_battery_power": "Battery power sensor",
+          "inverter_huawei_solar_grid_power": "Grid power sensor",
+          "inverter_huawei_solar_work_mode_select": "Working mode select",
+          "inverter_huawei_solar_charge_from_grid_switch": "Charge-from-grid switch",
+          "inverter_huawei_solar_max_feed_grid_power": "Max feed-in power (W)",
+          "inverter_huawei_solar_battery_device": "Battery device",
+          "inverter_solax_modbus_battery_soc": "Battery SoC sensor",
+          "inverter_solax_modbus_battery_power": "Battery power sensor",
+          "inverter_solax_modbus_grid_power": "Grid power sensor",
+          "inverter_solax_modbus_use_mode_select": "Charger use mode select",
+          "inverter_solax_modbus_manual_mode_select": "Manual mode select",
+          "inverter_solax_modbus_export_limit": "Export control user limit (W)",
+          "inverter_goodwe_battery_soc": "Battery SoC sensor",
+          "inverter_goodwe_battery_power": "Battery power sensor",
+          "inverter_goodwe_grid_power": "Grid power sensor",
+          "inverter_goodwe_operation_mode_select": "Operation mode select",
+          "inverter_goodwe_eco_power": "Eco mode power (W)",
+          "inverter_goodwe_export_limit": "Grid export limit (W)",
+          "inverter_sungrow_battery_soc": "Battery SoC sensor",
+          "inverter_sungrow_battery_power": "Battery power sensor",
+          "inverter_sungrow_grid_power": "Grid power sensor",
+          "inverter_sungrow_ems_mode_select": "EMS mode select",
+          "inverter_sungrow_forced_cmd_select": "Forced charge/discharge cmd",
+          "inverter_sungrow_forced_power": "Forced charge/discharge power (W)",
+          "inverter_sungrow_export_power": "Export power limit (W)",
+          "inverter_deye_battery_soc": "Battery SoC sensor",
+          "inverter_deye_battery_power": "Battery power sensor",
+          "inverter_deye_grid_power": "Grid power sensor",
+          "inverter_deye_work_mode_select": "Work mode select",
+          "inverter_deye_grid_charge_switch": "Grid charge switch",
+          "inverter_deye_max_sell_power": "Max sell power (W)",
           "go_to": "On Confirm"
         },
         "submit": "Confirm",
@@ -1120,81 +1189,8 @@
       "invalid_season_date": "Enter a calendar day as MM-DD, e.g. 04-01.",
       "seasons_same_start": "Summer and winter cannot start on the same day.",
       "schedule_empty": "Fill in at least one row — e.g. 00:00 with T1 for one tariff all day.",
-      "bms_no_soc": "That device publishes no state of charge, so sunSale could not read the battery from it. Pick the device that reports the pack's state of charge, or leave the field empty to read the battery from the inverter."
-    }
-  },
-  "entity": {
-    "switch": {
-      "automation_enabled": {
-        "name": "Automation"
-      },
-      "use_standby": {
-        "name": "Use Standby"
-      },
-      "allow_grid_charging": {
-        "name": "Allow Grid Charging"
-      },
-      "allow_feed_in": {
-        "name": "Allow Feed-In"
-      },
-      "allow_discharge_to_grid": {
-        "name": "Allow Discharge to Grid"
-      },
-      "load_reserve": {
-        "name": "Load Reserve"
-      },
-      "discharge_gate": {
-        "name": "Discharge Above Average"
-      },
-      "feed_in_floor": {
-        "name": "Feed-in Above Average"
-      },
-      "precharge": {
-        "name": "Precharge Below Average"
-      }
-    },
-    "number": {
-      "mode_change_penalty": {
-        "name": "Mode-Change Penalty"
-      },
-      "profitability_tilt_alpha": {
-        "name": "Profitability Tilt α"
-      },
-      "terminal_value_discount": {
-        "name": "Terminal-Value Discount"
-      },
-      "load_reserve_days": {
-        "name": "Load Reserve Days"
-      },
-      "load_reserve_extra_kwh": {
-        "name": "Load Reserve Extra"
-      },
-      "overfill_boost_pct": {
-        "name": "Overfill Generation Boost"
-      },
-      "precharge_days": {
-        "name": "Precharge Days"
-      },
-      "precharge_target_soc_pct": {
-        "name": "Precharge Target SoC"
-      },
-      "precharge_haircut_pct": {
-        "name": "Precharge Forecast Haircut"
-      }
-    },
-    "select": {
-      "mode_override": {
-        "name": "Mode Override",
-        "state": {
-          "sunsale": "sunSale (scheduler)",
-          "self_use": "Self-Use",
-          "no_export": "No Export",
-          "stand_by": "Standby",
-          "grid_charge": "Grid Charge",
-          "discharge": "Discharge",
-          "feed_in": "Feed-In"
-        }
-      }
+      "bms_no_soc": "That device publishes no state of charge, so sunSale could not read the battery from it. Pick the device that reports the pack's state of charge, or leave the field empty to read the battery from the inverter.",
+      "inverter_already_in_use": "Another sunSale installation already controls this {platform} inverter. Two installations sending commands to one inverter would fight each other — pick a different inverter, or remove the other installation first."
     }
   },
   "issues": {

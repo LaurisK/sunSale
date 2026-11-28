@@ -13,6 +13,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -63,30 +64,12 @@ from ..contract.const import (
     DEFAULT_INVERTER_EXPORT_LIMIT_KW,
     DEFAULT_INVERTER_MAX_POWER_KW,
     DEFAULT_PRICE_SOURCE,
-    DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID,
-    DEFAULT_SCHEDULE_ALLOW_FEED_IN,
-    DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
-    DEFAULT_SCHEDULE_DISCHARGE_GATE,
-    DEFAULT_SCHEDULE_FEED_IN_FLOOR,
-    DEFAULT_SCHEDULE_LOAD_RESERVE,
-    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
-    DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH,
-    DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW,
-    DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
-    DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
-    DEFAULT_SCHEDULE_PRECHARGE,
-    DEFAULT_SCHEDULE_PRECHARGE_DAYS,
-    DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT,
-    DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT,
-    DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
-    DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
-    DEFAULT_SCHEDULE_USE_STANDBY,
     DOMAIN,
-    GRID_POWER_HISTORY_RETENTION_DAYS,
     PRICE_CURVE_RETENTION_DAYS,
     PRICE_ERROR_RETENTION_DAYS,
     PRICE_HISTORY_RETENTION_DAYS,
     PRICE_SOURCE_FIXED,
+    RETIRED_STORAGE_KEYS,
     SCHEDULE_SLOT_MINUTES,
     STORAGE_KEY_BAKED_OBSERVED,
     STORAGE_KEY_BUY_AVERAGE,
@@ -131,6 +114,7 @@ from ..contract.models import (
     InverterCapability,
     InverterModeHistory,
     InverterModeReading,
+    InverterPlatform,
     MonthlyBillResult,
     MonthlyBillState,
     NordpoolData,
@@ -152,8 +136,8 @@ from ..contract.models import (
     TariffConfig,
     WeatherForecastData,
 )
-from ..ha_state import normalize_power_to_kw, power_unit_scale, read_power_kw
-from ..inbound import price_backfill
+from ..ha_state import power_unit_scale, read_power_kw
+from ..inbound import tariff as tariff_module
 from ..inbound.battery import BatteryTranslator
 from ..inbound.battery_source import (
     BatterySource,
@@ -210,16 +194,12 @@ from ..outbound.export_guard import (
     ExportGuard,
     SocFloorWatch,
 )
-from ..outbound.inverter import (
-    InverterController,
-    InverterPlatform,
-)
+from ..outbound.inverter import InverterController
 from ..outbound.inverter_control_module import InverterControlModule
 from ..pipeline import online_shape
 from ..pipeline import price_fill as price_fill_module
 from ..pipeline import price_forecast as price_forecast_module
 from ..pipeline import profitability as profitability_module
-from ..pipeline import tariff as tariff_module
 from ..pipeline.battery import CapacityEstimator
 from ..pipeline.dag_engine import DagEngine, run_translators
 from ..pipeline.nodes import (
@@ -227,10 +207,10 @@ from ..pipeline.nodes import (
     BatteryRuntimeNode,
     BatteryStateNode,
     BatteryStatusNode,
+    CalculationNode,
     DegradationNode,
     ForecastErrorNode,
     GenerationNode,
-    LockoutNode,
     MonthlyBillNode,
     ObservedConsumptionNode,
     ObservedGenerationNode,
@@ -243,6 +223,7 @@ from ..pipeline.nodes import (
     ScheduleNode,
 )
 from ..pipeline.price_level import config_from_entry as price_level_config_from_entry
+from . import price_backfill
 from .cycle_steps import (
     CapacityStep,
     ConsumptionDailyStep,
@@ -259,12 +240,11 @@ from .cycle_steps import (
 )
 from .history_stores import (
     ALL_HISTORY_SPECS,
-    GRID_EXPORT_POWER_SPEC,
-    GRID_IMPORT_POWER_SPEC,
 )
 from .persistent_store import (
     PersistentStore,
     entry_storage_key,
+    remove_stores,
 )
 from .price_feed_watchdog import PriceFeedWatchdog
 from .store_codecs import (
@@ -274,94 +254,10 @@ from .store_codecs import (
 
 _LOGGER = logging.getLogger(__name__)
 
-
-async def _backfill_directional_power_from_recorder(
-    hass: HomeAssistant,
-    entity_id: str,
-    reading_cls: type,
-    existing: list,
-    start: datetime,
-    end: datetime,
-) -> list:
-    """Return existing samples merged with recorder state changes for ``entity_id``.
-
-    Used on coordinator setup so the monthly bill's yday→now slots have data
-    even on the first run after the integration is installed/upgraded.
-    Recorder state values are normalised to kW via the entity's
-    ``unit_of_measurement`` attribute, matching the live read path. Negative
-    values are clamped to 0 — directional magnitudes are non-negative by
-    contract.
-
-    Args:
-        hass: Home Assistant instance.
-        entity_id: Power sensor entity ID; empty disables backfill.
-        reading_cls: Reading dataclass to construct (e.g.
-            ``GridImportPowerReading``). Must accept ``power_kw`` and
-            ``timestamp`` keyword args.
-        existing: Samples already loaded from the persistent store.
-        start: Earliest UTC timestamp to backfill.
-        end: Latest UTC timestamp to backfill.
-
-    Returns:
-        Combined, time-sorted list of ``reading_cls`` samples deduplicated by
-        timestamp. Returns ``existing`` unchanged if the recorder is
-        unavailable or the entity_id is empty.
-    """
-    if not entity_id:
-        return existing
-
-    try:
-        from homeassistant.components.recorder import get_instance
-        from homeassistant.components.recorder.history import (
-            state_changes_during_period,
-        )
-    except ImportError:
-        return existing
-
-    try:
-        instance = get_instance(hass)
-        states_dict = await instance.async_add_executor_job(
-            state_changes_during_period,
-            hass,
-            start,
-            end,
-            entity_id,
-        )
-    except Exception:    # pragma: no cover — recorder may be unavailable
-        _LOGGER.warning(
-            "Directional power recorder backfill failed for %s", entity_id, exc_info=True,
-        )
-        return existing
-
-    states = states_dict.get(entity_id, []) if states_dict else []
-    backfilled: list = []
-    for s in states:
-        raw = getattr(s, "state", None)
-        if raw in (None, "unavailable", "unknown", ""):
-            continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        unit = str((getattr(s, "attributes", {}) or {}).get("unit_of_measurement") or "").strip()
-        kw = max(0.0, normalize_power_to_kw(value, unit))
-        ts = getattr(s, "last_updated", None) or getattr(s, "last_changed", None)
-        if ts is None:
-            continue
-        backfilled.append(reading_cls(power_kw=kw, timestamp=ts))
-
-    if not backfilled:
-        return existing
-
-    seen: set[datetime] = set()
-    merged: list = []
-    for sample in (*existing, *backfilled):
-        if sample.timestamp in seen:
-            continue
-        seen.add(sample.timestamp)
-        merged.append(sample)
-    merged.sort(key=lambda x: x.timestamp)
-    return merged
+# How long unload waits for a running cycle (a solve, a recorder fetch, a Modbus
+# write) before shutting down around it. Generous against a cycle's seconds, short
+# enough that HA's own unload timeout is not what ends the wait.
+_SHUTDOWN_CYCLE_WAIT_SECONDS = 30.0
 
 
 class SunSaleCoordinator(DataUpdateCoordinator):
@@ -428,26 +324,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # async_setup once all stores exist. See orchestration/cycle_steps.py.
         self._cycle_steps: tuple[CycleStep, ...] = ()
         self.automation_enabled: bool = False
-        self.use_standby: bool = DEFAULT_SCHEDULE_USE_STANDBY
-        self.allow_grid_charging: bool = DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING
-        self.allow_feed_in: bool = DEFAULT_SCHEDULE_ALLOW_FEED_IN
-        self.allow_discharge_to_grid: bool = DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID
-        self.load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
-        self.load_reserve_days: float = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS
-        self.load_reserve_extra_kwh: float = DEFAULT_SCHEDULE_LOAD_RESERVE_EXTRA_KWH
-        self.discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
-        self.overfill_boost_pct: float = DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
-        self.feed_in_floor_enabled: bool = DEFAULT_SCHEDULE_FEED_IN_FLOOR
-        self.precharge_enabled: bool = DEFAULT_SCHEDULE_PRECHARGE
-        self.precharge_days: float = DEFAULT_SCHEDULE_PRECHARGE_DAYS
-        self.precharge_target_soc_pct: float = DEFAULT_SCHEDULE_PRECHARGE_TARGET_SOC_PCT
-        self.precharge_haircut_pct: float = DEFAULT_SCHEDULE_PRECHARGE_HAIRCUT_PCT
-        self.mode_change_penalty_eur_per_kwh: float = (
-            DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH
-        )
-        self.profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA
-        self.terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT
-        self.max_discharge_to_grid_kw: float | None = DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW
+        # The user-set schedule knobs: one object, written by the switch and number
+        # entities by field name. See ScheduleKnobs.
+        self.knobs = ScheduleKnobs()
         # Deployment export-power cap (W) — set from config in async_setup; the
         # default keeps the panel's power-flow axis sane before setup completes.
         self._export_limit_w: int = DEFAULT_EXPORT_LIMIT_W
@@ -509,12 +388,21 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # Latest SoC from the cycle's BatteryState, recorded at an episode onset.
         self._last_soc: float | None = None
         # Unsubscribe for the wall-clock-aligned cycle tick (set in
-        # ``async_setup``), and its re-entrancy guard — unlike the base class's
-        # interval, which only re-arms once a refresh has finished, the aligned
-        # tick fires on absolute times and would otherwise stack a second cycle
-        # on top of one that overran its interval.
+        # ``async_setup``). Unlike the base class's interval, which only re-arms
+        # once a refresh has finished, the aligned tick fires on absolute times.
         self._unsub_aligned_tick: Callable[[], None] | None = None
-        self._cycle_in_flight: bool = False
+        # Held for the whole of one cycle, whoever asked for it (tick, manual
+        # refresh, start-up refresh): two cycles on the same stores and inverter
+        # must never interleave. The tick skips while it is held; a manual
+        # refresh waits for it.
+        self._cycle_lock = asyncio.Lock()
+        # Set when a tick found the lock held: the slot boundary it stood for is
+        # served by one more cycle straight after the running one. A flag, not a
+        # count, so skipped ticks never stack.
+        self._rerun_pending = False
+        # Set first thing at unload. A cycle that resumes after an await sees it
+        # and returns before it dispatches or saves.
+        self._closing = False
 
     @property
     def battery_config(self) -> BatteryConfig | None:
@@ -644,7 +532,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         )
 
     async def _on_aligned_tick(self, _now: datetime) -> None:
-        """Run one cycle on the aligned tick, skipping if the previous one is still running.
+        """Run one cycle on the aligned tick, or queue one if a cycle is still running.
 
         Uses ``async_refresh`` rather than ``async_request_refresh``: the latter
         goes through the base class's debouncer, which would defer the cycle by
@@ -653,16 +541,14 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         Args:
             _now: Tick time (unused — the cycle reads its own ``now``).
         """
-        if self._cycle_in_flight:
+        if self._cycle_lock.locked():
             _LOGGER.warning(
-                "sunSale cycle still running at the next aligned tick — skipping this one",
+                "sunSale cycle still running at the next aligned tick — "
+                "one more cycle runs when it ends",
             )
+            self._rerun_pending = True
             return
-        self._cycle_in_flight = True
-        try:
-            await self.async_refresh()
-        finally:
-            self._cycle_in_flight = False
+        await self.async_refresh()
 
     def _subscribe_mode_register_changes(self) -> None:
         """Subscribe to the inverter registers that decode the observed mode.
@@ -868,7 +754,11 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         shuts down the control module, so neither a cycle nor its pending
         verify-tick can fire after unload and issue ghost Modbus writes against
         the still-valid solis_modbus entities.
+
+        A cycle already running is waited for (bounded), so it cannot dispatch
+        or save after the control module is shut down and the stores flushed.
         """
+        self._closing = True
         if self._unsub_aligned_tick is not None:
             self._unsub_aligned_tick()
             self._unsub_aligned_tick = None
@@ -878,9 +768,40 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         if self._unsub_export_guard is not None:
             self._unsub_export_guard()
             self._unsub_export_guard = None
-        if self._control_module is not None:
-            self._control_module.shutdown()
+        holds_lock = False
+        try:
+            await asyncio.wait_for(
+                self._cycle_lock.acquire(), timeout=_SHUTDOWN_CYCLE_WAIT_SECONDS,
+            )
+            holds_lock = True
+        except TimeoutError:
+            _LOGGER.warning(
+                "sunSale cycle still running %.0f s after unload began; shutting "
+                "down around it", _SHUTDOWN_CYCLE_WAIT_SECONDS,
+            )
+        try:
+            if self._control_module is not None:
+                self._control_module.shutdown()
+            await self._flush_stores()
+        finally:
+            if holds_lock:
+                self._cycle_lock.release()
         await super().async_shutdown()
+
+    async def _flush_stores(self) -> None:
+        """Write every store's cached value now, cancelling its delayed save.
+
+        A save made inside the debounce window would otherwise be lost to a reload,
+        or recreate a file after entry removal unlinked it.
+        """
+        stores = (
+            self._capacity_store,
+            *self._history_stores.values(),
+            *self._stores.values(),
+        )
+        for store in stores:
+            if store is not None:
+                await store.flush()
 
     @property
     def tariff_config(self) -> TariffConfig | None:
@@ -994,7 +915,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # override restored by MaxDischargeToGridKwNumber (added after this
         # setup) takes precedence; raising the entity to its max restores the
         # "use hardware max" (None) behaviour.
-        self.max_discharge_to_grid_kw = inverter_max_power_w / 1000.0
+        self.knobs.max_discharge_to_grid_kw = inverter_max_power_w / 1000.0
 
         # Platform control driver — the seam where a new inverter platform plugs
         # in. Owns spec composition, the panel control surface, observed-mode
@@ -1009,7 +930,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             get_grid_power=inverter.get_grid_power,
             # Read at write time, so toggling the switch reaches the next
             # dispatch command without a reload.
-            grid_charge_permitted=lambda: self.allow_grid_charging,
+            grid_charge_permitted=lambda: self.knobs.allow_grid_charging,
         )
         driver = make_inverter_driver(
             inverter,
@@ -1020,7 +941,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             inverter_max_power_w=inverter_max_power_w,
         )
         self._validate_driver_role_contract(resolved.platform, driver)
-        # Kept so ``_read_schedule_knobs`` can resolve the live control-point
+        # Kept so ``read_schedule_knobs`` can resolve the live control-point
         # bounds each cycle and reduce the planner's caps to what the hardware
         # will actually accept (see ``_current_capability``).
         self._inverter_driver = driver
@@ -1100,7 +1021,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             ForecastErrorNode(),
             ProfitabilityNode(),
             PriceForecastNode(),
-            LockoutNode(),
+            CalculationNode(),
             ScheduleNode(),
         ]
 
@@ -1111,17 +1032,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             hass=self.hass,
             on_state_change=self._on_control_state_change,
         )
-        # Live mode observation: push the panel's intended-vs-observed readout
-        # on every change of the registers that decode the inverter mode,
-        # instead of only once per 5-min cycle. Read-only — it recomputes
-        # ``register_panel`` / ``observed_mode`` (which read live HA state) and
-        # notifies listeners; it never writes. Complements the verify loop
-        # (which pushes only during its ~60 s post-command window) so a
-        # steady-state change — the inverter altered at its own screen, or an
-        # RC function expiring — surfaces within one solis_modbus poll rather
-        # than lagging up to a full cycle.
-        self._subscribe_mode_register_changes()
-        self._subscribe_export_guard()
 
         # round_trip_efficiency lets the estimator normalise charge (AC-in,
         # over-reads) and discharge (AC-out, under-reads) samples to a single
@@ -1137,6 +1047,8 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         def ekey(base_key: str) -> str:
             """Return the per-entry storage key for ``base_key``."""
             return entry_storage_key(entry_id, base_key)
+
+        await remove_stores(self.hass, entry_id, RETIRED_STORAGE_KEYS)
 
         _rt_eff = battery_config.round_trip_efficiency
         _nominal = battery_config.nominal_capacity_kwh
@@ -1162,24 +1074,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             )
             await store.load()
             self._history_stores[spec.storage_key] = store
-
-        # Backfill the directional grid-power stores from the recorder so the
-        # monthly bill's yday→now slots have data on the first run after the
-        # integration is installed/upgraded.
-        backfill_now = datetime.now(UTC)
-        backfill_start = backfill_now - timedelta(days=GRID_POWER_HISTORY_RETENTION_DAYS)
-        for spec, entity_id in (
-            (GRID_IMPORT_POWER_SPEC, self._grid_import_power_entity_id),
-            (GRID_EXPORT_POWER_SPEC, self._grid_export_power_entity_id),
-        ):
-            store = self._history_stores[spec.storage_key]
-            existing_samples = list(store.value or [])
-            merged_samples = await _backfill_directional_power_from_recorder(
-                self.hass, entity_id, spec.reading_type,
-                existing_samples, backfill_start, backfill_now,
-            )
-            if len(merged_samples) != len(existing_samples):
-                await store.save(merged_samples)
 
         # Singleton (non-history) stores — one PersistentStore per spec, built
         # in one loop from the declarative registry. The dict stays keyed by the
@@ -1249,7 +1143,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             PreRolloverSnapshotStep(self._counter_snapshot_store, self._sun_sale_config),
             WeatherStep(
                 self.hass,
-                WeatherTranslator(self._config.get(CONF_WEATHER_ENTITY, "")),
+                WeatherTranslator(self._config.get(CONF_WEATHER_ENTITY)),
                 self._sun_sale_config,
             ),
             StoredPrimariesStep(
@@ -1269,14 +1163,28 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 self._capacity_store,
                 self._build_capacity_observation,
             ),
-            SchedulePolicyStep(self._read_schedule_knobs),
+            SchedulePolicyStep(self.read_schedule_knobs),
         )
 
-        # Last: everything a cycle touches now exists, so the first aligned tick
-        # can safely land at any moment.
+        # Live mode observation: push the panel's intended-vs-observed readout
+        # on every change of the registers that decode the inverter mode,
+        # instead of only once per 5-min cycle. Read-only — it recomputes
+        # ``register_panel`` / ``observed_mode`` (which read live HA state) and
+        # notifies listeners; it never writes. Complements the verify loop
+        # (which pushes only during its ~60 s post-command window) so a
+        # steady-state change — the inverter altered at its own screen, or an
+        # RC function expiring — surfaces within one solis_modbus poll rather
+        # than lagging up to a full cycle.
+        #
+        # Last: everything a cycle touches now exists, so the subscriptions and
+        # the first aligned tick can safely fire at any moment. Nothing that can
+        # fail (a store load, a config lookup) runs after this point, so a
+        # failed setup never leaves a live listener behind.
+        self._subscribe_mode_register_changes()
+        self._subscribe_export_guard()
         self._start_aligned_tick()
 
-    def _read_schedule_knobs(self) -> ScheduleKnobs:
+    def read_schedule_knobs(self) -> ScheduleKnobs:
         """Snapshot the user-set schedule knobs for one cycle's policy build.
 
         The export / discharge-to-grid caps are reduced by the driver's live
@@ -1287,26 +1195,10 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         solis_modbus resolves them from BMS mirror registers at runtime.
         """
         capability = self._current_capability()
-        return ScheduleKnobs(
-            use_standby=self.use_standby,
-            allow_grid_charging=self.allow_grid_charging,
-            allow_feed_in=self.allow_feed_in,
-            allow_discharge_to_grid=self.allow_discharge_to_grid,
-            load_reserve_enabled=self.load_reserve_enabled,
-            load_reserve_days=self.load_reserve_days,
-            load_reserve_extra_kwh=self.load_reserve_extra_kwh,
-            discharge_gate_enabled=self.discharge_gate_enabled,
-            overfill_boost_pct=self.overfill_boost_pct,
-            feed_in_floor_enabled=self.feed_in_floor_enabled,
-            precharge_enabled=self.precharge_enabled,
-            precharge_days=self.precharge_days,
-            precharge_target_soc_pct=self.precharge_target_soc_pct,
-            precharge_haircut_pct=self.precharge_haircut_pct,
-            mode_change_penalty_eur_per_kwh=self.mode_change_penalty_eur_per_kwh,
-            profitability_tilt_alpha=self.profitability_tilt_alpha,
-            terminal_value_discount=self.terminal_value_discount,
+        return replace(
+            self.knobs,
             max_discharge_to_grid_kw=InverterCapability.reduce(
-                self.max_discharge_to_grid_kw,
+                self.knobs.max_discharge_to_grid_kw,
                 capability.max_grid_discharge_kw if capability else None,
             ),
             export_limit_kw=InverterCapability.reduce(
@@ -1362,17 +1254,40 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             )
 
     async def _async_update_data(self) -> dict:
-        """One DAG cycle: translate → capacity update → DAG → event routing."""
+        """Run one cycle, after any cycle already running has finished.
+
+        A tick that landed on a running cycle left ``_rerun_pending``; the cycle
+        that holds the lock runs once more before releasing it, so the slot
+        boundary the tick stood for is not left to the tick after.
+        """
+        async with self._cycle_lock:
+            data = await self._run_cycle()
+            while self._rerun_pending and not self._closing:
+                self._rerun_pending = False
+                data = await self._run_cycle()
+            return data
+
+    async def _run_cycle(self) -> dict:
+        """One DAG cycle: translate → capacity update → DAG → event routing.
+
+        Returns the previous data unchanged, before it acts, once the entry is
+        closing: a cycle that was waiting on an await at unload must not
+        dispatch to the inverter or save behind the shutdown.
+        """
         # Populated in async_setup() before any update cycle can run.
         assert self._sun_sale_config is not None
         assert self._capacity_estimator is not None
         assert self._engine is not None
+        if self._closing:
+            return self.data
         now = datetime.now(UTC)
 
         try:
             primary = await run_translators(
-                self._translators, self.hass, self._sun_sale_config, self._config, now
+                self._translators, self.hass, self._sun_sale_config, now
             )
+            if self._closing:
+                return self.data
 
             # A price sensor whose integration dropped it never recovers by
             # itself, and everything downstream plans on nothing until it does.
@@ -1382,6 +1297,8 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 await self._price_feed_watchdog.async_tick(
                     self._config, self._sun_sale_config.price_source, now,
                 )
+            if self._closing:
+                return self.data
 
             # Assemble the DAG's primary inputs through the ordered pre-DAG
             # steps: each seeds its fallback primary value (infallible), then
@@ -1392,8 +1309,12 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 step.seed(primary, now)
                 with self._guarded(step.label):
                     await step.persist(primary, now)
+                if self._closing:
+                    return self.data
 
             secondary = await self._engine.run(primary, self._sun_sale_config, now)
+            if self._closing:
+                return self.data
 
             # --- Inverter actuation, ahead of the persistence bookkeeping.
             #     A dispatch failure is logged but never blanks the sensor set,
@@ -1406,6 +1327,8 @@ class SunSaleCoordinator(DataUpdateCoordinator):
 
             # --- Persistence bookkeeping: best-effort, never fatal to the cycle
             #     nor to the dispatch above. ---
+            if self._closing:
+                return self.data
             await self._persist_secondary_outputs(primary, secondary, now)
 
             return self._build_sensor_dict(primary, secondary)
@@ -1565,7 +1488,11 @@ class SunSaleCoordinator(DataUpdateCoordinator):
 
         with self._guarded("monthly-bill save"):
             bill_result: MonthlyBillResult | None = secondary.get(MonthlyBillResult)
-            if bill_result is not None and self._monthly_bill_store is not None:
+            if (
+                bill_result is not None
+                and self._monthly_bill_store is not None
+                and bill_result.updated_state != self._monthly_bill_store.value
+            ):
                 await self._monthly_bill_store.save(bill_result.updated_state)
 
         with self._guarded("price-history save"):
@@ -1595,7 +1522,8 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                     peaks.sort(key=lambda p: p.day)
                     cutoff_day = today_local - timedelta(days=PRICE_HISTORY_RETENTION_DAYS)
                     peaks = [p for p in peaks if p.day >= cutoff_day]
-                    await self._price_history_store.save(peaks)
+                    if peaks != (self._price_history_store.value or []):
+                        await self._price_history_store.save(peaks)
 
         with self._guarded("price-curve-history save"):
             await self._save_price_curve_history(primary, secondary, now)
@@ -1624,12 +1552,10 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         local_tz = self._sun_sale_config.local_tz
         today_local = now.astimezone(local_tz).date()
         history: PriceCurveHistory = self._price_curve_store.value or PriceCurveHistory()
-        generation: GenerationSeries | None = secondary.get(GenerationSeries)
         weather: WeatherForecastData | None = primary.get(WeatherForecastData)
-        threshold = price_forecast_module.export_break_even(self._sun_sale_config.tariff)
 
         updated = price_forecast_module.capture_feature_vintage(
-            history, weather, generation, today_local,
+            history, weather, today_local,
         )
         if updated is not None:
             history = updated
@@ -1655,11 +1581,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         settled = price_forecast_module.settle_days(
             history,
             price_series,
-            generation,
             weather,
             today_local,
             local_tz,
-            threshold,
             PRICE_CURVE_RETENTION_DAYS,
             latitude=config.latitude,
             longitude=config.longitude,
@@ -1705,9 +1629,6 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                     longitude=config.longitude,
                     local_tz=config.local_tz,
                     today=dt_util.now().astimezone(config.local_tz).date(),
-                    negative_threshold_eur_kwh=price_forecast_module.export_break_even(
-                        config.tariff
-                    ),
                     is_holiday=holiday_predicate(config.holiday_country),
                     neighbour_share=online_shape.neighbour_share_fn(
                         config.holiday_country, holiday_predicate,

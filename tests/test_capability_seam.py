@@ -31,6 +31,7 @@ from custom_components.sun_sale.contract.models import (
     Limit,
     StorageMode,
 )
+from custom_components.sun_sale.orchestration.cycle_steps import ScheduleKnobs
 from custom_components.sun_sale.outbound.entity_control import EntityActuator
 from custom_components.sun_sale.outbound.solis_driver import SolisDriver
 
@@ -374,41 +375,23 @@ def test_reduce_passes_through_when_either_side_is_none() -> None:
 # --- Coordinator reduction -------------------------------------------------- #
 #
 # The planner-facing half: the DP must receive min(configured, capable) per leg,
-# recomputed each cycle. Exercised through the real ``_read_schedule_knobs`` with
+# recomputed each cycle. Exercised through the real ``read_schedule_knobs`` with
 # a stub driver, since that method is where the reduction lives.
 
 
 class _KnobCoordinator:
-    """Minimal stand-in exposing just what ``_read_schedule_knobs`` reads."""
-
-    use_standby = True
-    allow_grid_charging = True
-    allow_feed_in = True
-    allow_discharge_to_grid = True
-    load_reserve_enabled = False
-    load_reserve_days = 3
-    load_reserve_extra_kwh = 0.0
-    discharge_gate_enabled = False
-    overfill_boost_pct = 20.0
-    feed_in_floor_enabled = False
-    precharge_enabled = False
-    precharge_days = 3
-    precharge_target_soc_pct = 80.0
-    precharge_haircut_pct = 0.0
-    mode_change_penalty_eur_per_kwh = 0.005
-    profitability_tilt_alpha = 0.5
-    terminal_value_discount = 0.5
+    """Minimal stand-in exposing just what ``read_schedule_knobs`` reads."""
 
     def __init__(self, driver, max_discharge_to_grid_kw, export_limit_w) -> None:
         self._inverter_driver = driver
-        self.max_discharge_to_grid_kw = max_discharge_to_grid_kw
+        self.knobs = ScheduleKnobs(max_discharge_to_grid_kw=max_discharge_to_grid_kw)
         self._export_limit_w = export_limit_w
 
     # Bind the real implementations under test.
     from custom_components.sun_sale.orchestration.coordinator import (  # noqa: PLC0415
         SunSaleCoordinator as _C,
     )
-    _read_schedule_knobs = _C._read_schedule_knobs
+    read_schedule_knobs = _C.read_schedule_knobs
     _current_capability = _C._current_capability
 
 
@@ -416,7 +399,7 @@ def _knobs(limits, max_discharge_to_grid_kw=15.0, export_limit_w=20_000):
     """Return the ScheduleKnobs the DP would receive for ``limits``."""
     driver, _ = _driver(limits)
     return _KnobCoordinator(driver, max_discharge_to_grid_kw, export_limit_w
-                            )._read_schedule_knobs()
+                            ).read_schedule_knobs()
 
 
 def test_planner_caps_reduced_to_binding_capability() -> None:
@@ -450,7 +433,7 @@ def test_planner_caps_survive_a_raising_driver() -> None:
     """A driver that raises must leave the DP on configured caps, not crash."""
     broken = MagicMock()
     broken.capability = MagicMock(side_effect=RuntimeError("modbus down"))
-    knobs = _KnobCoordinator(broken, 15.0, 20_000)._read_schedule_knobs()
+    knobs = _KnobCoordinator(broken, 15.0, 20_000).read_schedule_knobs()
     assert knobs.max_discharge_to_grid_kw == pytest.approx(15.0)
     assert knobs.export_limit_kw == pytest.approx(20.0)
 
@@ -464,9 +447,9 @@ def test_planner_caps_track_a_moving_bound() -> None:
     driver = SolisDriver(inv, _battery_config(), 10_000, 10_000)
     coord = _KnobCoordinator(driver, 15.0, 20_000)
 
-    assert coord._read_schedule_knobs().max_discharge_to_grid_kw == pytest.approx(15.0)
+    assert coord.read_schedule_knobs().max_discharge_to_grid_kw == pytest.approx(15.0)
     state.attributes["max"] = 10_000  # upstream tightens the RC ceiling
-    assert coord._read_schedule_knobs().max_discharge_to_grid_kw == pytest.approx(10.0)
+    assert coord.read_schedule_knobs().max_discharge_to_grid_kw == pytest.approx(10.0)
 
 
 # --- Protocol conformance --------------------------------------------------- #

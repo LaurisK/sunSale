@@ -18,8 +18,7 @@ from ..contract.models import (
     SunSaleConfig,
 )
 from ..ha_state import read_float_state
-from ..outbound.inverter import InverterController
-from .battery_source import BatterySource, InverterBatterySource
+from .battery_source import BatterySource, InverterBatterySource, InverterTelemetrySource
 
 _DEFAULT_HOUSEHOLD_LOAD_KW = 0.2
 
@@ -76,7 +75,7 @@ class BatteryTranslator:
 
     def __init__(
         self,
-        inverter: InverterController,
+        inverter: InverterTelemetrySource,
         household_load_entity: str,
         battery_source: BatterySource | None = None,
     ) -> None:
@@ -96,7 +95,7 @@ class BatteryTranslator:
         self._battery = battery_source or InverterBatterySource(inverter)
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> BatteryReading | None:
         """Read inverter telemetry and household load; produce a BatteryReading.
 
@@ -111,7 +110,6 @@ class BatteryTranslator:
         Args:
             hass: Home Assistant instance.
             config: Structured SunSale config (unused here).
-            raw_config: Raw config-entry dict (unused here).
             now: Cycle timestamp (unused here).
 
         Returns:

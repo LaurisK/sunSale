@@ -62,6 +62,7 @@ from ..contract.models import (
     StorageMode,
 )
 from ..pipeline import online_shape
+from .persistent_store import decode_rows
 
 # ---------------------------------------------------------------------------
 # Spec type + registry
@@ -105,27 +106,29 @@ class YesterdayBuckets:
 
 def _parse_nordpool_entries(payload: dict) -> list[PriceEntry]:
     """Deserialise a list of price entries from a stored payload dict."""
-    return [
-        PriceEntry(
+    return decode_rows(
+        payload.get("nordpool"),
+        lambda e: PriceEntry(
             start=datetime.fromisoformat(e["start"]),
             end=datetime.fromisoformat(e["end"]),
             price_eur_kwh=e["price"],
-        )
-        for e in payload.get("nordpool", [])
-    ]
+        ),
+        "stored price",
+    )
 
 
 def _parse_solar_entries(payload: dict) -> list[SolarEntry]:
     """Deserialise a list of solar entries from a stored payload dict."""
-    return [
-        SolarEntry(
+    return decode_rows(
+        payload.get("solar"),
+        lambda e: SolarEntry(
             start=datetime.fromisoformat(e["start"]),
             end=datetime.fromisoformat(e["end"]),
             expected_kwh=e["kwh"],
             source=e["source"],
-        )
-        for e in payload.get("solar", [])
-    ]
+        ),
+        "stored solar",
+    )
 
 
 def _serialize_yesterday(buckets: YesterdayBuckets) -> dict:
@@ -158,8 +161,10 @@ def _serialize_yesterday(buckets: YesterdayBuckets) -> dict:
 def _deserialize_yesterday(d: dict) -> YesterdayBuckets:
     """Deserialise yesterday buckets, handling the legacy single-bucket layout."""
     if "yesterday" in d or "today" in d:
-        y = d.get("yesterday") or {}
-        t = d.get("today") or {}
+        y = d.get("yesterday")
+        t = d.get("today")
+        y = y if isinstance(y, dict) else {}
+        t = t if isinstance(t, dict) else {}
         return YesterdayBuckets(
             yesterday_date=y.get("date"),
             yesterday_nordpool=_parse_nordpool_entries(y),
@@ -237,27 +242,24 @@ def _serialize_consumption_daily(buckets: ConsumptionDailyBuckets) -> dict:
 def _deserialize_consumption_daily(d: dict) -> ConsumptionDailyBuckets:
     """Deserialise the rolling per-day hour-bucket consumption history.
 
-    Malformed records are skipped silently so a single bad row cannot block
-    startup. Records that don't carry a full 24-tuple for either ``kwh`` or
+    Malformed records are skipped (and counted in a warning) so a single bad row
+    cannot block startup. Records that don't carry a full 24-tuple for either ``kwh`` or
     ``cov`` are dropped — the builder requires fixed shape.
     """
-    records: list[ConsumptionDayRecord] = []
-    for r in d.get("records", []):
-        try:
-            kwh = tuple(float(x) for x in r["kwh"])
-            cov = tuple(float(x) for x in r["cov"])
-            if len(kwh) != 24 or len(cov) != 24:
-                continue
-            records.append(
-                ConsumptionDayRecord(
-                    local_date=date.fromisoformat(r["date"]),
-                    hour_kwh=kwh,
-                    hour_completeness=cov,
-                    finalised_at=datetime.fromisoformat(r["at"]),
-                )
-            )
-        except (KeyError, ValueError, TypeError):
-            continue
+    def decode(r: dict) -> ConsumptionDayRecord:
+        """Decode one day record; a row without a full 24-tuple is rejected."""
+        kwh = tuple(float(x) for x in r["kwh"])
+        cov = tuple(float(x) for x in r["cov"])
+        if len(kwh) != 24 or len(cov) != 24:
+            raise ValueError("a day record needs 24 hourly values")
+        return ConsumptionDayRecord(
+            local_date=date.fromisoformat(r["date"]),
+            hour_kwh=kwh,
+            hour_completeness=cov,
+            finalised_at=datetime.fromisoformat(r["at"]),
+        )
+
+    records = decode_rows(d.get("records"), decode, "consumption day")
     return ConsumptionDailyBuckets(records=tuple(records))
 
 
@@ -269,22 +271,20 @@ def _serialize_price_history(peaks: list[DailyPeak]) -> dict:
 
 
 def _deserialize_price_history(d: dict) -> list[DailyPeak]:
-    """Deserialise a list of daily peaks, silently skipping malformed entries."""
-    result: list[DailyPeak] = []
-    for p in d.get("peaks", []):
-        try:
-            result.append(DailyPeak(
-                day=date.fromisoformat(p["day"]),
-                peak_eur_kwh=p["peak"],
-                day_class=DayClass(p["class"]),
-            ))
-        except (KeyError, ValueError):
-            continue
-    return result
+    """Deserialise a list of daily peaks, skipping malformed entries."""
+    return decode_rows(
+        d.get("peaks"),
+        lambda p: DailyPeak(
+            day=date.fromisoformat(p["day"]),
+            peak_eur_kwh=p["peak"],
+            day_class=DayClass(p["class"]),
+        ),
+        "daily peak",
+    )
 
 
 def _serialize_price_curve_history(history: PriceCurveHistory) -> dict:
-    """Serialise the rolling settled-day price statistics.
+    """Serialise the rolling settled-day price curves.
 
     Keys are abbreviated because this store holds one record per day for well
     over a year; the payload is written on every rollover and the shorthand
@@ -294,17 +294,8 @@ def _serialize_price_curve_history(history: PriceCurveHistory) -> dict:
         "records": [
             {
                 "day": r.day.isoformat(),
-                "cls": r.day_class.value,
-                "p1": r.peak_1h_eur_kwh,
-                "p4": r.peak_4h_eur_kwh,
-                "t1": r.trough_1h_eur_kwh,
-                "t4": r.trough_4h_eur_kwh,
-                "nh": r.negative_hours,
-                "mean": r.mean_eur_kwh,
                 "wind": r.wind_speed_kmh,
                 "temp": r.temperature_c,
-                "solar": r.solar_kwh,
-                "ngen": r.negative_generation_kwh,
                 "cloud": r.cloud_coverage_pct,
                 # Four decimals is a hundredth of a cent per kWh — below any
                 # price the market quotes, and it keeps 24 floats a day cheap.
@@ -320,7 +311,6 @@ def _serialize_price_curve_history(history: PriceCurveHistory) -> dict:
                 "lead": v.lead_days,
                 "wind": v.wind_speed_kmh,
                 "temp": v.temperature_c,
-                "solar": v.solar_kwh,
                 "cloud": v.cloud_coverage_pct,
             }
             for v in history.vintages
@@ -368,12 +358,17 @@ def _serialize_shape_state(state: OnlineShapeState | None) -> dict | None:
         "weights": [[[round(v, 6) for v in knot] for knot in effector]
                     for effector in state.weights],
         "days_seen": state.days_seen,
+        "rev": online_shape.STATE_REVISION,
     }
 
 
 def _deserialize_shape_state(d: dict | None) -> OnlineShapeState | None:
     """Rebuild the online shape engine's state, or None when unusable."""
     if not isinstance(d, dict):
+        return None
+    # A state without the current revision was trained on a different input
+    # meaning; None makes the next cycle replay it from the stored records.
+    if d.get("rev") != online_shape.STATE_REVISION:
         return None
     try:
         state = OnlineShapeState(
@@ -391,79 +386,70 @@ def _deserialize_shape_state(d: dict | None) -> OnlineShapeState | None:
     return state if online_shape.state_matches(state) else None
 
 
+def _decode_price_day(r: dict) -> PriceDayRecord:
+    """Decode one settled-day record."""
+    return PriceDayRecord(
+        day=date.fromisoformat(r["day"]),
+        # Stored records may still carry keys of fields that no longer
+        # exist (day class, peak and trough bands, mean, negative hours
+        # and generation, solar total); they are never read.
+        wind_speed_kmh=_opt_float(r.get("wind")),
+        temperature_c=_opt_float(r.get("temp")),
+        cloud_coverage_pct=_opt_float(r.get("cloud")),
+        curve=_opt_curve(r.get("curve")),
+        predicted_curve=_opt_curve(r.get("pcurve")),
+    )
+
+
+def _decode_vintage(v: dict) -> DayFeatureVintage:
+    """Decode one frozen feature vintage."""
+    return DayFeatureVintage(
+        day=date.fromisoformat(v["day"]),
+        lead_days=int(v.get("lead", 0)),
+        wind_speed_kmh=_opt_float(v.get("wind")),
+        temperature_c=_opt_float(v.get("temp")),
+        cloud_coverage_pct=_opt_float(v.get("cloud")),
+    )
+
+
+def _decode_prediction(entry: dict) -> PredictedDay:
+    """Decode one frozen prediction; a row without a usable curve is rejected."""
+    curve = _opt_curve(entry.get("curve"))
+    if curve is None:
+        raise ValueError("a prediction needs a 24-hour curve")
+    return PredictedDay(
+        day=date.fromisoformat(entry["day"]),
+        lead_days=int(entry.get("lead", 1)),
+        curve=curve,
+    )
+
+
+def _decode_error_point(entry: dict) -> PriceErrorPoint:
+    """Decode one banked forecast error."""
+    forecast = float(entry["f"])
+    actual = float(entry["a"])
+    return PriceErrorPoint(
+        start=datetime.fromisoformat(entry["t"]),
+        forecast_eur_kwh=forecast,
+        actual_eur_kwh=actual,
+        # Recomputed rather than stored: it is a difference of the two
+        # fields beside it, and a stored third could contradict them.
+        error_eur_kwh=actual - forecast,
+    )
+
+
 def _deserialize_price_curve_history(d: dict) -> PriceCurveHistory:
     """Deserialise settled-day price statistics, skipping malformed records."""
-    records: list[PriceDayRecord] = []
-    for r in d.get("records", []):
-        try:
-            records.append(PriceDayRecord(
-                day=date.fromisoformat(r["day"]),
-                day_class=DayClass(r["cls"]),
-                peak_1h_eur_kwh=float(r["p1"]),
-                # Records saved before the 3 h → 4 h widening carry "p3"/"t3",
-                # deliberately not read: a 3 h value is not a 4 h one. They keep
-                # their other statistics and simply lack the 4 h band.
-                peak_4h_eur_kwh=_opt_float(r.get("p4")),
-                trough_1h_eur_kwh=float(r["t1"]),
-                trough_4h_eur_kwh=_opt_float(r.get("t4")),
-                negative_hours=float(r["nh"]),
-                mean_eur_kwh=float(r["mean"]),
-                wind_speed_kmh=_opt_float(r.get("wind")),
-                temperature_c=_opt_float(r.get("temp")),
-                solar_kwh=_opt_float(r.get("solar")),
-                negative_generation_kwh=_opt_float(r.get("ngen")),
-                cloud_coverage_pct=_opt_float(r.get("cloud")),
-                curve=_opt_curve(r.get("curve")),
-                predicted_curve=_opt_curve(r.get("pcurve")),
-            ))
-        except (KeyError, ValueError, TypeError):
-            continue
+    records = decode_rows(d.get("records"), _decode_price_day, "price day")
     records.sort(key=lambda r: r.day)
 
-    vintages: list[DayFeatureVintage] = []
-    for v in d.get("vintages", []):
-        try:
-            vintages.append(DayFeatureVintage(
-                day=date.fromisoformat(v["day"]),
-                lead_days=int(v.get("lead", 0)),
-                wind_speed_kmh=_opt_float(v.get("wind")),
-                temperature_c=_opt_float(v.get("temp")),
-                solar_kwh=_opt_float(v.get("solar")),
-                cloud_coverage_pct=_opt_float(v.get("cloud")),
-            ))
-        except (KeyError, ValueError, TypeError):
-            continue
+    vintages = decode_rows(d.get("vintages"), _decode_vintage, "feature vintage")
     vintages.sort(key=lambda v: v.day)
-    predictions: list[PredictedDay] = []
-    for entry in d.get("predictions", []):
-        curve = _opt_curve(entry.get("curve"))
-        if curve is None:
-            continue
-        try:
-            predictions.append(PredictedDay(
-                day=date.fromisoformat(entry["day"]),
-                lead_days=int(entry.get("lead", 1)),
-                curve=curve,
-            ))
-        except (KeyError, ValueError, TypeError):
-            continue
+
+    predictions = decode_rows(d.get("predictions"), _decode_prediction, "predicted day")
     predictions.sort(key=lambda p: p.day)
 
-    errors: list[PriceErrorPoint] = []
-    for entry in d.get("errors", []):
-        try:
-            forecast = float(entry["f"])
-            actual = float(entry["a"])
-            errors.append(PriceErrorPoint(
-                start=datetime.fromisoformat(entry["t"]),
-                forecast_eur_kwh=forecast,
-                actual_eur_kwh=actual,
-                # Recomputed rather than stored: it is a difference of the two
-                # fields beside it, and a stored third could contradict them.
-                error_eur_kwh=actual - forecast,
-            ))
-        except (KeyError, ValueError, TypeError):
-            continue
+    errors = decode_rows(d.get("errors"), _decode_error_point, "price error")
     errors.sort(key=lambda e: e.start)
 
     return PriceCurveHistory(
@@ -511,19 +497,15 @@ def _serialize_counter_snapshot(history: CounterSnapshotHistory) -> dict:
 
 def _deserialize_counter_snapshot(d: dict) -> CounterSnapshotHistory:
     """Deserialise the rolling pre-rollover counter snapshot history."""
-    records: list[CounterSnapshotRecord] = []
-    for r in d.get("records", []):
-        try:
-            records.append(
-                CounterSnapshotRecord(
-                    side_id=r["side"],
-                    captured_at=datetime.fromisoformat(r["ts"]),
-                    today_total_kwh=float(r["kwh"]),
-                )
-            )
-        except (KeyError, ValueError, TypeError):
-            continue
-    return CounterSnapshotHistory(records=tuple(records))
+    return CounterSnapshotHistory(records=tuple(decode_rows(
+        d.get("records"),
+        lambda r: CounterSnapshotRecord(
+            side_id=r["side"],
+            captured_at=datetime.fromisoformat(r["ts"]),
+            today_total_kwh=float(r["kwh"]),
+        ),
+        "counter snapshot",
+    )))
 
 
 def _serialize_baked_observed(history: BakedObservedHistory) -> dict:
@@ -550,34 +532,29 @@ def _serialize_baked_observed(history: BakedObservedHistory) -> dict:
 def _deserialize_baked_observed(d: dict) -> BakedObservedHistory:
     """Deserialise the rolling baked-observed history.
 
-    Malformed entries are skipped silently so a single bad row cannot block
-    startup. Slot lists with non-parseable timestamps are dropped wholesale.
+    Malformed entries are skipped (and counted in a warning) so a single bad row
+    cannot block startup. Slot lists with non-parseable timestamps are dropped wholesale.
     """
-    records: list[BakedDayRecord] = []
-    for r in d.get("records", []):
-        try:
-            slots = tuple(
+    def decode(r: dict) -> BakedDayRecord:
+        """Decode one baked day; unparseable slot timestamps reject the whole day."""
+        return BakedDayRecord(
+            date_str=r["date"],
+            side_id=r["side"],
+            counter_total_used=float(r["ctotal"]),
+            source_kind=r["src"],
+            baked_slots=tuple(
                 SlotKwh(
-                    start=datetime.fromisoformat(s["s"]),
-                    end=datetime.fromisoformat(s["e"]),
-                    kwh=float(s["kwh"]),
+                    start=datetime.fromisoformat(slot["s"]),
+                    end=datetime.fromisoformat(slot["e"]),
+                    kwh=float(slot["kwh"]),
                 )
-                for s in r["slots"]
-            )
-            records.append(
-                BakedDayRecord(
-                    date_str=r["date"],
-                    side_id=r["side"],
-                    counter_total_used=float(r["ctotal"]),
-                    source_kind=r["src"],
-                    baked_slots=slots,
-                    baked_sum=float(r["sum"]),
-                    baked_at=datetime.fromisoformat(r["at"]),
-                )
-            )
-        except (KeyError, ValueError, TypeError):
-            continue
-    return BakedObservedHistory(records=tuple(records))
+                for slot in r["slots"]
+            ),
+            baked_sum=float(r["sum"]),
+            baked_at=datetime.fromisoformat(r["at"]),
+        )
+
+    return BakedObservedHistory(records=tuple(decode_rows(d.get("records"), decode, "baked day")))
 
 
 def _serialize_mode_history(history: InverterModeHistory) -> dict:
@@ -596,22 +573,21 @@ def _deserialize_mode_history(d: dict) -> InverterModeHistory:
     Unknown mode strings (e.g. from older versions) are coerced to UNKNOWN so
     the integration starts cleanly after a release that retired a mode value.
     """
-    samples: list[InverterModeChange] = []
-    for s in d.get("samples", []):
+    def decode(s: dict) -> InverterModeChange:
+        """Decode one mode change; an unknown mode string becomes UNKNOWN."""
         try:
             mode = StorageMode(s["mode"])
         except ValueError:
             mode = StorageMode.UNKNOWN
-        samples.append(
-            InverterModeChange(
-                timestamp=datetime.fromisoformat(s["ts"]),
-                mode=mode,
-                # Accept the legacy "reg" key so histories persisted before the
-                # raw_state rename still load.
-                raw_state=int(s["raw_state"] if "raw_state" in s else s["reg"]),
-            )
+        return InverterModeChange(
+            timestamp=datetime.fromisoformat(s["ts"]),
+            mode=mode,
+            # Accept the legacy "reg" key so histories persisted before the
+            # raw_state rename still load.
+            raw_state=int(s["raw_state"] if "raw_state" in s else s["reg"]),
         )
-    return InverterModeHistory(samples=tuple(samples))
+
+    return InverterModeHistory(samples=tuple(decode_rows(d.get("samples"), decode, "mode change")))
 
 
 def _serialize_sell_average(avg: RunningSellAverage) -> dict:
@@ -672,12 +648,13 @@ def _deserialize_monthly_bill(d: dict) -> MonthlyBillState:
     rebuilds from the next priceable day forward (older days' prices are gone,
     so they are unrecoverable regardless).
     """
-    raw = d.get("finalized_days") or {}
-    return MonthlyBillState(
-        finalized_days=tuple(
-            (str(ds), float(cost)) for ds, cost in raw.items()
-        ),
+    raw = d.get("finalized_days")
+    days = decode_rows(
+        list(raw.items()) if isinstance(raw, dict) else [],
+        lambda item: (str(item[0]), float(item[1])),
+        "billed day",
     )
+    return MonthlyBillState(finalized_days=tuple(days))
 
 
 # ---------------------------------------------------------------------------

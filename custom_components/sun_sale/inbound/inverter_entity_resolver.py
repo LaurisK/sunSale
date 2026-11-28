@@ -32,7 +32,7 @@ from ..contract.const import (
     CONF_INVERTER_ENTITY_SOLAR_ENERGY,
     CONF_INVERTER_PLATFORM,
 )
-from ..outbound.inverter import InverterPlatform
+from ..contract.models import InverterPlatform
 from .inverter_discovery import discovery_for
 
 

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound import platform_profiles as pp
 from custom_components.sun_sale.inbound.platform_profiles import (
     ControlProfile,
@@ -27,7 +28,6 @@ from custom_components.sun_sale.outbound.deye_driver import make_deye_driver
 from custom_components.sun_sale.outbound.entity_control import InverterContext
 from custom_components.sun_sale.outbound.goodwe_driver import make_goodwe_driver
 from custom_components.sun_sale.outbound.huawei_driver import make_huawei_driver
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 from custom_components.sun_sale.outbound.solax_driver import make_solax_driver
 from custom_components.sun_sale.outbound.sungrow_driver import make_sungrow_driver
 from tests.conftest import default_battery_config

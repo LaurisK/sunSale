@@ -36,11 +36,11 @@ Only the **next-day** prediction trains the weights — the day-ahead auction is
 the only ground truth that arrives at a known lead — and days further out reuse
 those weights with their own forecast.
 
-Measured on 910 days of Lithuanian day-ahead history against a trailing
-day-class climatology, with the daily-resolution weather this integration can
-actually read: **+26.5 % at D+1, +20.5 % at D+3, +13.4 % at D+7**. Supplying
-hourly weather instead is worth 0.06 c/kWh, which is why none is asked for. See
-``docs/price_forecast_online_shape.md``.
+Measured offline on 910 days of Lithuanian day-ahead history against a
+trailing day-class climatology, with the daily-resolution weather this
+integration can actually read: **+26.5 % at D+1, +20.5 % at D+3, +13.4 % at
+D+7**. Supplying hourly weather instead is worth 0.06 c/kWh, which is why none
+is asked for. The study script is not kept in the repository.
 
 Pure Python — no Home Assistant imports, no third-party deps.
 """
@@ -52,8 +52,17 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, tzinfo
 
 from ..contract.models import OnlineShapeState, WeatherDaily
+from .clear_sky import clear_sky_dni_wm2
+from .solar_geometry import solar_elevation_deg
 
 HOURS = 24
+
+# Revision of what the learned state was trained on, beyond its shape. Bump it
+# when an input changes meaning, so a state stored under the old meaning is
+# discarded on load and replayed from the stored records.
+#   1 (unwritten): the solar profile was shifted by the local UTC offset.
+#   2: the solar profile is evaluated at the true local hour.
+STATE_REVISION = 2
 
 # --- Effector table ---------------------------------------------------------
 # Knot counts come from a sweep over the same history: a straight-line response
@@ -227,16 +236,15 @@ class DayInputs:
         ]
 
 
-def bucket_of(day: date, is_holiday: bool = False) -> int:
+def bucket_of(day: date) -> int:
     """Return which running average a date belongs to.
 
-    Holidays stay in the workday bucket and are corrected by their own
+    Public holidays stay in the workday bucket and are corrected by their own
     effector: there are too few of them a year to support a fourth running
     average, and what they mostly do is look like a weak weekend.
 
     Args:
         day: Local date.
-        is_holiday: Whether the day is a public holiday.
 
     Returns:
         Index into :data:`BUCKETS`.
@@ -293,9 +301,12 @@ def predict_curve(state: OnlineShapeState, inputs: DayInputs) -> list[float] | N
     """
     if not is_ready(state):
         return None
-    # A bucket with no day of its own — a fresh install's first Saturday —
-    # borrows the workday average rather than predicting nothing.
-    bucket = inputs.bucket if state.bucket_days[inputs.bucket] >= MIN_BUCKET_DAYS else 0
+    # A bucket with no day of its own borrows the first trained one — workday,
+    # then Saturday, then Sunday — rather than predicting nothing. An untrained
+    # bucket holds zeroes, so reading it would publish a free-energy day.
+    bucket = inputs.bucket
+    if state.bucket_days[bucket] < MIN_BUCKET_DAYS:
+        bucket = next(i for i, n in enumerate(state.bucket_days) if n >= MIN_BUCKET_DAYS)
     level = state.levels[bucket]
     silhouette = state.silhouettes[bucket]
     curve = [level + silhouette[hour] for hour in range(HOURS)]
@@ -380,8 +391,6 @@ def solar_profile(
     longitude: float,
     local_tz: tzinfo,
     cloud_coverage_pct: float | None,
-    position: Callable[[datetime, float, float], object] | None = None,
-    irradiance: Callable[[float], float] | None = None,
 ) -> tuple[float, ...]:
     """Return a 24-hour relative irradiance profile for one local day.
 
@@ -396,33 +405,23 @@ def solar_profile(
         longitude: Site longitude.
         local_tz: Local timezone.
         cloud_coverage_pct: Forecast cloud cover, 0-100, or None for clear.
-        position: Solar-position function; defaults to the pipeline's.
-        irradiance: Clear-sky beam function; defaults to the pipeline's.
 
     Returns:
         Twenty-four values in 0-1, scaled against a fixed clear-sky reference
         so that both the season and the cloud cover move the level.
     """
-    if position is None or irradiance is None:
-        from .clear_sky import clear_sky_dni_wm2  # noqa: PLC0415 — avoids a cycle
-        from .solar_geometry import solar_position  # noqa: PLC0415
-        position = position or solar_position
-        irradiance = irradiance or clear_sky_dni_wm2
-
     cloud = 0.0 if cloud_coverage_pct is None else min(100.0, max(0.0, cloud_coverage_pct))
     # A fully overcast sky still passes roughly a quarter of clear-sky global.
     transmission = 1.0 - 0.75 * (cloud / 100.0)
     values: list[float] = []
     for hour in range(HOURS):
         when = datetime.combine(day, time(hour=hour, minute=30), tzinfo=local_tz)
-        sun = position(when.astimezone(None) if when.tzinfo is None else when,
-                       latitude, longitude)
-        elevation = getattr(sun, "elevation_deg", 0.0)
+        elevation = solar_elevation_deg(when, latitude, longitude)
         if elevation <= 0.0:
             values.append(0.0)
             continue
-        ghi = irradiance(elevation) * math.sin(math.radians(elevation))
-        values.append(max(0.0, ghi) * transmission)
+        horizontal_beam_wm2 = clear_sky_dni_wm2(elevation) * math.sin(math.radians(elevation))
+        values.append(max(0.0, horizontal_beam_wm2) * transmission)
     return tuple(min(1.0, value / _SOLAR_REFERENCE_WM2) for value in values)
 
 
@@ -454,7 +453,7 @@ def build_inputs(
     holiday = bool(is_holiday(day)) if is_holiday is not None else False
     return DayInputs(
         day=day,
-        bucket=bucket_of(day, holiday),
+        bucket=bucket_of(day),
         wind_index=wind_power_index(weather.wind_speed_kmh if weather else None),
         solar_profile=solar_profile(
             day, latitude, longitude, local_tz,

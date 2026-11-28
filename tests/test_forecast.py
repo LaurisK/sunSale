@@ -16,10 +16,7 @@ def _empty_price_series() -> PriceSeries:
 
 def _make_solar_data_from_watts(watts_by_iso: dict[str, float], now=NOW) -> SolarData:
     """Build SolarData from {iso_str: watts} dict."""
-    from custom_components.sun_sale.inbound.forecast import (
-        _make_solar_data,
-        _watts_to_solar_entries,
-    )
+    from custom_components.sun_sale.inbound.forecast import _watts_to_solar_entries
     parsed: dict[datetime, float] = {}
     for ts_str, w in watts_by_iso.items():
         dt = datetime.fromisoformat(ts_str)
@@ -27,7 +24,7 @@ def _make_solar_data_from_watts(watts_by_iso: dict[str, float], now=NOW) -> Sola
             dt = dt.replace(tzinfo=UTC)
         parsed[dt.astimezone(UTC).replace(second=0, microsecond=0)] = w
     entries = _watts_to_solar_entries(parsed)
-    return _make_solar_data(entries, "open_meteo", now)
+    return SolarData(entries=entries)
 
 
 def _make_solar_data_from_forecast(forecast_slots: list[dict], now=NOW) -> SolarData:
@@ -42,8 +39,7 @@ def _make_solar_data_from_forecast(forecast_slots: list[dict], now=NOW) -> Solar
             entries.append(SolarEntry(start=dt, end=dt + timedelta(hours=1), expected_kwh=kwh, source="forecast_solar"))
         except (KeyError, ValueError):
             continue
-    from custom_components.sun_sale.inbound.forecast import _make_solar_data
-    return _make_solar_data(entries, "forecast_solar" if entries else "none", now)
+    return SolarData(entries=entries)
 
 
 # ---------------------------------------------------------------------------
@@ -51,13 +47,13 @@ def _make_solar_data_from_forecast(forecast_slots: list[dict], now=NOW) -> Solar
 # ---------------------------------------------------------------------------
 
 def test_empty_when_no_data():
-    solar = SolarData(entries=[], total_today_kwh=0.0, today_remaining_kwh=0.0, primary_source="none")
+    solar = SolarData(entries=[])
     gen = build_generation_series(solar, _empty_price_series().slots, now=NOW)
     assert gen.slots == ()
 
 
 def test_empty_when_empty_forecast_slots():
-    solar = SolarData(entries=[], total_today_kwh=0.0, today_remaining_kwh=0.0, primary_source="none")
+    solar = SolarData(entries=[])
     gen = build_generation_series(solar, _empty_price_series().slots, now=NOW)
     assert gen.slots == ()
 
@@ -280,7 +276,7 @@ def test_today_remaining_excludes_past_slots():
 
 
 def test_empty_solar_yields_zero_totals():
-    solar = SolarData(entries=[], total_today_kwh=0.0, today_remaining_kwh=0.0, primary_source="none")
+    solar = SolarData(entries=[])
     gen = build_generation_series(solar, _empty_price_series().slots, now=NOW)
     assert gen.total_yesterday_kwh == 0.0
     assert gen.total_today_kwh == 0.0
@@ -351,7 +347,6 @@ def test_translator_empty_base_entities_yields_empty():
 
     solar = SolarTranslator(base_entities=[]).parse(_FakeHass({}), now=NOW)
     assert solar.entries == []
-    assert solar.primary_source == "none"
 
 
 def test_translator_filters_empty_strings():
@@ -416,3 +411,17 @@ def test_local_tz_post_midnight_buckets_by_local_date():
     totals_local = _compute_totals(all_slots, now_utc, local_tz=tz_plus3)
     assert abs(totals_local["today"] - 13.0) < 1e-4
     assert abs(totals_local["tomorrow"] - 0.0) < 1e-4
+
+
+def test_watts_slot_length_ignores_a_missing_leading_slot():
+    """A hole between the first two timestamps does not stretch every slot to 2 h."""
+    from custom_components.sun_sale.inbound.forecast import _watts_to_solar_entries
+
+    entries = _watts_to_solar_entries({
+        NOW + timedelta(hours=10): 1000.0,
+        NOW + timedelta(hours=12): 2000.0,
+        NOW + timedelta(hours=13): 3000.0,
+        NOW + timedelta(hours=14): 4000.0,
+    })
+    assert {e.end - e.start for e in entries} == {timedelta(hours=1)}
+    assert [e.expected_kwh for e in entries] == [1.0, 2.0, 3.0, 4.0]

@@ -87,7 +87,7 @@ def _assert_mass_balance(
 # ---------------------------------------------------------------------------
 
 
-def test_stby_idle_battery_solar_covers_load():
+def test_standby_idle_battery_solar_covers_load():
     """StandBy: solar covers load entirely; battery untouched, no grid flow."""
     cfg = default_battery_config()
     out = _sim(mode=StorageMode.StandBy, solar_kwh=1.0, baseload_kwh=1.0)
@@ -100,7 +100,7 @@ def test_stby_idle_battery_solar_covers_load():
     _assert_mass_balance(out, solar_kwh=1.0, baseload_kwh=1.0, eff=cfg.round_trip_efficiency)
 
 
-def test_stby_charges_surplus_but_never_discharges():
+def test_standby_charges_surplus_but_never_discharges():
     """StandBy holds (no drain) but still soaks surplus solar; export stays off."""
     cfg = default_battery_config()
     out = _sim(mode=StorageMode.StandBy, solar_kwh=3.0, baseload_kwh=1.0, sell_eur_kwh=0.15)
@@ -113,7 +113,7 @@ def test_stby_charges_surplus_but_never_discharges():
     _assert_mass_balance(out, solar_kwh=3.0, baseload_kwh=1.0, eff=cfg.round_trip_efficiency)
 
 
-def test_stby_load_only_imports_from_grid():
+def test_standby_load_only_imports_from_grid():
     """StandBy: no solar, only load → battery untouched, grid imports load."""
     out = _sim(mode=StorageMode.StandBy, solar_kwh=0.0, baseload_kwh=0.5)
     assert out.grid_in_kwh == pytest.approx(0.5)
@@ -174,7 +174,7 @@ def test_self_use_exports_even_when_sell_negative():
     assert out.reward_eur < 0
 
 
-def test_store_caps_export_above_limit():
+def test_self_use_caps_export_above_limit():
     """SelfUse: export cap clips export; above-cap surplus curtails."""
     out = _sim(
         mode=StorageMode.SelfUse,
@@ -190,7 +190,7 @@ def test_store_caps_export_above_limit():
     assert out.curtailed_kwh == pytest.approx(leftover - 3.0)
 
 
-def test_hoard_curtails_all_surplus():
+def test_no_export_curtails_all_surplus():
     """NoExport: no export at all — surplus that exceeds headroom curtails."""
     out = _sim(
         mode=StorageMode.NoExport,
@@ -205,7 +205,7 @@ def test_hoard_curtails_all_surplus():
     assert out.curtailed_kwh == pytest.approx(surplus_after_load - 4.5)
 
 
-def test_hoard_still_discharges_for_baseload():
+def test_no_export_still_discharges_for_baseload():
     """NoExport: no export, but battery still covers deficit (it's self-use)."""
     out = _sim(mode=StorageMode.NoExport, solar_kwh=0.0, baseload_kwh=2.0, soc_in=0.50)
     assert out.batt_discharge_kwh == pytest.approx(2.0)
@@ -244,7 +244,7 @@ def test_self_use_at_max_soc_cannot_charge():
 # ---------------------------------------------------------------------------
 
 
-def test_gulp_charges_battery_at_max_rate():
+def test_grid_charge_charges_battery_at_max_rate():
     """GridCharge: battery charges at min(max_charge, headroom); load also from grid."""
     out = _sim(mode=StorageMode.GridCharge, solar_kwh=0.0, baseload_kwh=0.5, soc_in=0.50)
     # max_charge_kwh = 5.0, headroom = 4.5 → batt_charge = 4.5
@@ -253,7 +253,7 @@ def test_gulp_charges_battery_at_max_rate():
     assert out.batt_discharge_kwh == 0.0
 
 
-def test_gulp_full_battery_no_charge_grid_still_serves_load():
+def test_grid_charge_full_battery_no_charge_grid_still_serves_load():
     """GridCharge at max_soc — no charging, but baseload still imports."""
     cfg = default_battery_config()
     out = _sim(mode=StorageMode.GridCharge, solar_kwh=0.0, baseload_kwh=0.3, soc_in=cfg.max_soc)
@@ -261,7 +261,7 @@ def test_gulp_full_battery_no_charge_grid_still_serves_load():
     assert out.grid_in_kwh == pytest.approx(0.3)
 
 
-def test_gulp_solar_charges_the_battery_before_the_grid_does():
+def test_grid_charge_solar_charges_the_battery_before_the_grid_does():
     """GridCharge is a battery target: solar fills it first, the grid tops up.
 
     sodas, 2026-10-06: a fixed grid import shed the panels. The inverter now
@@ -283,7 +283,7 @@ def test_gulp_solar_charges_the_battery_before_the_grid_does():
     assert out.grid_out_kwh == 0.0
 
 
-def test_gulp_every_solar_kwh_displaces_a_grid_kwh():
+def test_grid_charge_every_solar_kwh_displaces_a_grid_kwh():
     """Solar is used before the grid whether it lands in the load or the battery."""
     dark = _sim(mode=StorageMode.GridCharge, solar_kwh=0.0, baseload_kwh=0.5, soc_in=0.50)
     sunny = _sim(mode=StorageMode.GridCharge, solar_kwh=1.5, baseload_kwh=0.5, soc_in=0.50)
@@ -294,7 +294,7 @@ def test_gulp_every_solar_kwh_displaces_a_grid_kwh():
     assert sunny.reward_eur > dark.reward_eur
 
 
-def test_gulp_curtails_only_solar_beyond_baseload_plus_the_charge_target():
+def test_grid_charge_curtails_only_solar_beyond_baseload_plus_the_charge_target():
     """GridCharge locks export to 0 by spec: only the true excess curtails."""
     out = _sim(
         mode=StorageMode.GridCharge,
@@ -310,7 +310,7 @@ def test_gulp_curtails_only_solar_beyond_baseload_plus_the_charge_target():
     assert out.grid_out_kwh == 0.0
 
 
-def test_gulp_solar_offsets_baseload_import():
+def test_grid_charge_solar_offsets_baseload_import():
     """GridCharge: solar absorbs into baseload first, reducing grid import."""
     out = _sim(mode=StorageMode.GridCharge, solar_kwh=0.5, baseload_kwh=2.0, soc_in=0.50)
     # batt_charge = 4.5; baseload_from_solar = 0.5; baseload_from_grid = 1.5
@@ -323,7 +323,7 @@ def test_gulp_solar_offsets_baseload_import():
 # ---------------------------------------------------------------------------
 
 
-def test_dump_discharges_battery_and_exports():
+def test_discharge_discharges_battery_and_exports():
     """Discharge: battery drains at max rate; AC after baseload exports."""
     out = _sim(mode=StorageMode.Discharge, solar_kwh=0.0, baseload_kwh=0.5, soc_in=0.50)
     # storage drawdown = 4 kWh; max_discharge_storage = 5/0.9 ≈ 5.56 → storage drained = 4
@@ -335,7 +335,7 @@ def test_dump_discharges_battery_and_exports():
     assert out.curtailed_kwh == 0.0
 
 
-def test_dump_at_min_soc_exports_solar_only():
+def test_discharge_at_min_soc_exports_solar_only():
     """Discharge at min_soc: battery empty, solar still exports, deficit imports."""
     cfg = default_battery_config()
     out = _sim(
@@ -350,7 +350,7 @@ def test_dump_at_min_soc_exports_solar_only():
     assert out.grid_in_kwh == 0.0
 
 
-def test_dump_exports_even_at_negative_sell_price():
+def test_discharge_exports_even_at_negative_sell_price():
     """Discharge is price-blind — runs even at negative prices. Reward is negative."""
     out = _sim(mode=StorageMode.Discharge, solar_kwh=0.0, baseload_kwh=0.0, sell_eur_kwh=-0.10)
     assert out.grid_out_kwh == pytest.approx(3.6)
@@ -358,7 +358,7 @@ def test_dump_exports_even_at_negative_sell_price():
     assert out.reward_eur < 0    # paying to export
 
 
-def test_dump_export_cap_throttles_battery_discharge():
+def test_discharge_export_cap_throttles_battery_discharge():
     """Discharge under the cap drains only what load + export can absorb."""
     out = _sim(
         mode=StorageMode.Discharge,
@@ -374,7 +374,7 @@ def test_dump_export_cap_throttles_battery_discharge():
     assert out.curtailed_kwh == 0.0
 
 
-def test_dump_solar_over_cap_curtails_and_blocks_battery_export():
+def test_discharge_solar_over_cap_curtails_and_blocks_battery_export():
     """Over-cap solar fills the export budget; excess curtails, battery holds."""
     out = _sim(
         mode=StorageMode.Discharge,
@@ -393,7 +393,7 @@ def test_dump_solar_over_cap_curtails_and_blocks_battery_export():
 # ---------------------------------------------------------------------------
 
 
-def test_sell_exports_solar_up_to_cap_then_charges():
+def test_feed_in_exports_solar_up_to_cap_then_charges():
     """FeedIn: solar exports first; over-cap surplus charges battery."""
     out = _sim(
         mode=StorageMode.FeedIn,
@@ -411,7 +411,7 @@ def test_sell_exports_solar_up_to_cap_then_charges():
     assert out.curtailed_kwh == 0.0
 
 
-def test_sell_discharges_battery_for_load_deficit():
+def test_feed_in_discharges_battery_for_load_deficit():
     """FeedIn: native feed-in priority covers load from the battery, not the grid."""
     out = _sim(mode=StorageMode.FeedIn, solar_kwh=0.0, baseload_kwh=1.0, soc_in=0.50)
     # deficit 1.0 kWh AC; drawdown 4.0 storage × 0.9 = 3.6 AC available → the
@@ -420,7 +420,7 @@ def test_sell_discharges_battery_for_load_deficit():
     assert out.grid_in_kwh == pytest.approx(0.0)
 
 
-def test_sell_curtails_when_battery_full_and_export_capped():
+def test_feed_in_curtails_when_battery_full_and_export_capped():
     """FeedIn with full battery and tight cap → over-cap surplus curtails."""
     cfg = default_battery_config()
     out = _sim(

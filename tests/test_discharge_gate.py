@@ -1,6 +1,6 @@
 """Tests for the discharge gate: running sell average and the passes it switches on.
 
-Pure Python, no HA required. The unit tests pin ``fold_running_average``; the
+Pure Python, no HA required. The unit tests pin ``fold_running``; the
 scenario tests drive ``optimize_schedule`` over a two-day hourly horizon (today
 2024-01-15, tomorrow 2024-01-16, UTC) where the default battery is 10 kWh, 5 kW,
 10-95 % SoC and a slot sells for ``spot - 0.025`` (the default flat tariff). The
@@ -9,6 +9,7 @@ the least that may discharge.
 """
 from __future__ import annotations
 
+import threading
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -88,7 +89,7 @@ def plan(prices, *, avg: float | None, soc: float = 0.90, solar: dict[int, float
     state = default_battery_state(soc)
     deg = degradation_cost_per_kwh(bc, state)
     series = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(series, _gen(solar or {}), state, now)
+    calc = calculate(series, _gen(solar or {}), now)
     return optimize_schedule(
         series, calc, bc, state, deg, now, local_tz=UTC,
         running_average=None if avg is None else RunningSellAverage(avg, TODAY),
@@ -103,53 +104,53 @@ def _sell_by_start(schedule: Schedule, prices) -> dict[datetime, float]:
 
 
 # ---------------------------------------------------------------------------
-# fold_running_average
+# fold_running (sell average)
 # ---------------------------------------------------------------------------
 
 
 def test_cold_start_seeds_with_the_realized_mean():
-    got = discharge_gate.fold_running_average(None, 0.20, TODAY)
+    got = discharge_gate.fold_running(RunningSellAverage, None, 0.20, TODAY)
     assert got == RunningSellAverage(value_eur_kwh=pytest.approx(0.20), day=TODAY)
 
 
 def test_new_day_keeps_ninety_percent_of_previous():
     stored = RunningSellAverage(value_eur_kwh=0.50, day=date(2024, 1, 14))
-    got = discharge_gate.fold_running_average(stored, 0.20, TODAY)
+    got = discharge_gate.fold_running(RunningSellAverage, stored, 0.20, TODAY)
     assert got.value_eur_kwh == pytest.approx(0.9 * 0.50 + 0.1 * 0.20)
     assert got.day == TODAY
 
 
 def test_same_day_returns_the_stored_object_untouched():
     stored = RunningSellAverage(value_eur_kwh=0.50, day=TODAY)
-    got = discharge_gate.fold_running_average(stored, 9.0, TODAY)
+    got = discharge_gate.fold_running(RunningSellAverage, stored, 9.0, TODAY)
     assert got is stored            # identity is how the coordinator skips the save
 
 
 def test_a_stored_figure_from_the_future_is_not_rewound():
     stored = RunningSellAverage(value_eur_kwh=0.50, day=date(2024, 1, 16))
-    assert discharge_gate.fold_running_average(stored, 0.1, TODAY) is stored
+    assert discharge_gate.fold_running(RunningSellAverage, stored, 0.1, TODAY) is stored
 
 
 def test_a_day_without_a_sale_keeps_the_value_and_moves_the_day():
     stored = RunningSellAverage(value_eur_kwh=0.50, day=date(2024, 1, 14))
-    got = discharge_gate.fold_running_average(stored, None, TODAY)
+    got = discharge_gate.fold_running(RunningSellAverage, stored, None, TODAY)
     assert got == RunningSellAverage(value_eur_kwh=0.50, day=TODAY)
 
 
 def test_nothing_ever_sold_and_no_price_leaves_the_average_unset():
-    assert discharge_gate.fold_running_average(None, None, TODAY) is None
+    assert discharge_gate.fold_running(RunningSellAverage, None, None, TODAY) is None
 
 
 def test_a_fresh_start_with_no_trading_seeds_from_the_seed_price():
-    got = discharge_gate.fold_running_average(None, None, TODAY, seed=0.45)
+    got = discharge_gate.fold_running(RunningSellAverage, None, None, TODAY, seed=0.45)
     assert got == RunningSellAverage(value_eur_kwh=0.45, day=TODAY)
 
 
 def test_the_seed_is_ignored_once_there_is_history():
-    realized = discharge_gate.fold_running_average(None, 0.20, TODAY, seed=0.45)
+    realized = discharge_gate.fold_running(RunningSellAverage, None, 0.20, TODAY, seed=0.45)
     assert realized.value_eur_kwh == pytest.approx(0.20)
     stored = RunningSellAverage(value_eur_kwh=0.50, day=date(2024, 1, 14))
-    kept = discharge_gate.fold_running_average(stored, None, TODAY, seed=0.99)
+    kept = discharge_gate.fold_running(RunningSellAverage, stored, None, TODAY, seed=0.99)
     assert kept.value_eur_kwh == pytest.approx(0.50)
 
 
@@ -426,7 +427,7 @@ def _ctx(
     )
     primary = {
         PriceSeries: series,
-        CalculationResult: calculate(series, _gen({}), state, NOW),
+        CalculationResult: calculate(series, _gen({}), NOW),
         BatteryState: state,
         DegradationCost: DegradationCost(value_kwh=degradation_cost_per_kwh(bc, state)),
         BaseLoadProfile: BaseLoadProfile(
@@ -449,6 +450,22 @@ def _yesterday_sell(at_hour: int) -> float:
         _yesterday_prices() + _prices(_TWO_PEAKS), default_tariff_config(), now=NOW,
     )
     return next(s.sell_eur_kwh for s in series.slots if s.start == YESTERDAY.replace(hour=at_hour))
+
+
+async def test_node_solves_off_the_event_loop_thread(monkeypatch):
+    """The DP is CPU-bound; it must run in a worker so Home Assistant's loop is not stalled."""
+    loop_thread = threading.get_ident()
+    solve_threads: list[int] = []
+    real = schedule_module.optimize_schedule
+
+    def spy(*args, **kwargs):
+        solve_threads.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(schedule_module, "optimize_schedule", spy)
+    await ScheduleNode()._compute(_ctx(None, enabled=False))
+    assert len(solve_threads) == 1
+    assert solve_threads[0] != loop_thread
 
 
 async def test_node_seeds_a_fresh_start_with_the_highest_known_sell_price():

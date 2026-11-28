@@ -7,6 +7,7 @@ and that everything after that moves toward the truth rather than away from it.
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -14,8 +15,7 @@ from custom_components.sun_sale.contract.models import (
     OnlineShapeState,
     PriceCurveHistory,
 )
-from custom_components.sun_sale.inbound import price_backfill
-from custom_components.sun_sale.orchestration import store_codecs
+from custom_components.sun_sale.orchestration import price_backfill, store_codecs
 from custom_components.sun_sale.pipeline import online_shape
 
 _MONDAY = date(2026, 6, 1)
@@ -83,6 +83,21 @@ def test_an_unseen_bucket_borrows_the_workday_average():
     assert predicted == pytest.approx(_curve(0.20))
 
 
+def test_workday_is_predicted_from_a_trained_weekend_when_no_workday_was_seen():
+    """A fresh install whose first learned day is a Saturday must not predict Monday at zero."""
+    state = online_shape.absorb(online_shape.initial_state(), _inputs(_SATURDAY), _curve(0.12))
+    predicted = online_shape.predict_curve(state, _inputs(_SATURDAY + timedelta(days=2)))
+    assert predicted == pytest.approx(_curve(0.12)), "untrained workday bucket did not borrow the trained one"
+    assert min(predicted) > 0.0, "an untrained bucket produced a zero price"
+
+
+def test_sunday_borrows_a_trained_saturday_when_no_workday_was_seen():
+    """The borrow must find any trained bucket, not only the workday one."""
+    state = online_shape.absorb(online_shape.initial_state(), _inputs(_SATURDAY), _curve(0.12))
+    predicted = online_shape.predict_curve(state, _inputs(_SUNDAY))
+    assert predicted == pytest.approx(_curve(0.12))
+
+
 def test_an_effector_learns_the_direction_of_its_error():
     """Wind that coincides with cheap days pushes later windy days down."""
     state = online_shape.absorb(online_shape.initial_state(), _inputs(_MONDAY), _curve(0.20))
@@ -134,6 +149,17 @@ def test_state_survives_the_store_round_trip():
     assert restored.shape_state.days_seen == state.days_seen
 
 
+def test_state_stored_before_the_solar_profile_fix_is_discarded_on_load():
+    """A state trained on the UTC-offset-shifted profile must not be reused."""
+    state = online_shape.absorb(online_shape.initial_state(), _inputs(_MONDAY), _curve())
+    payload = store_codecs._serialize_price_curve_history(
+        PriceCurveHistory(shape_state=state)
+    )
+    assert store_codecs._deserialize_price_curve_history(payload).shape_state is not None
+    payload["shape"].pop("rev", None)    # what the old serializer wrote
+    assert store_codecs._deserialize_price_curve_history(payload).shape_state is None
+
+
 class _Slot:
     """Minimal price slot for the hourly-curve extraction."""
 
@@ -172,6 +198,18 @@ def test_solar_profile_follows_the_sun_and_the_cloud():
     assert 0.0 < sum(cloudy) < sum(clear)
 
 
+@pytest.mark.parametrize(("day", "peak_hour"), [
+    (date(2026, 11, 28), 12),   # solar noon about 12:17 EET
+    (date(2026, 6, 21), 13),    # solar noon about 13:26 EEST
+])
+def test_solar_profile_peaks_at_local_solar_noon_in_vilnius(day, peak_hour):
+    """The profile is indexed by local hour, so it peaks around local solar noon."""
+    profile = online_shape.solar_profile(
+        day, 54.9110344, 23.9253644, ZoneInfo("Europe/Vilnius"), 0.0,
+    )
+    assert profile.index(max(profile)) == peak_hour
+
+
 @pytest.mark.parametrize(("kmh", "expected"), [
     (None, 0.0), (0.0, 0.0), (7.2, 0.0), (50.0, 1.0), (100.0, 0.0),
 ])
@@ -202,7 +240,7 @@ def test_backfill_builds_records_and_a_trained_state():
         for offset in range(40)
     }
     history = price_backfill.build_history(
-        curves, {}, UTC, 54.9, 23.9, negative_threshold_eur_kwh=0.02,
+        curves, {}, UTC, 54.9, 23.9,
     )
     assert len(history.records) == 40
     assert all(record.curve is not None for record in history.records)
@@ -218,22 +256,20 @@ def test_the_forecast_uses_the_engine_once_it_has_history():
         WeatherForecastData,
     )
     from custom_components.sun_sale.pipeline import price_forecast as pf
-    from tests.test_price_forecast import _generation, _price_series
+    from tests.test_price_forecast import _price_series
 
     curves = {
         _MONDAY + timedelta(days=offset): _curve(0.10 + offset / 200)
         for offset in range(60)
     }
     history = price_backfill.build_history(
-        curves, {}, UTC, 54.9, 23.9, negative_threshold_eur_kwh=0.02,
+        curves, {}, UTC, 54.9, 23.9,
     )
     now = datetime(2026, 8, 1, 9, tzinfo=UTC)
     forecast = pf.compute_price_forecast(
         price_series=_price_series(),
         history=history,
         weather=WeatherForecastData(days=()),
-        generation=_generation(),
-        negative_threshold_eur_kwh=0.02,
         now=now,
         local_tz=UTC,
         shape_state=history.shape_state,
@@ -252,18 +288,16 @@ def test_the_forecast_uses_the_engine_once_it_has_history():
 def test_a_flat_forecast_still_appears_without_weather():
     """No weather entity is not a reason to publish nothing."""
     from custom_components.sun_sale.pipeline import price_forecast as pf
-    from tests.test_price_forecast import _generation, _price_series
+    from tests.test_price_forecast import _price_series
 
     curves = {_MONDAY + timedelta(days=o): _curve(0.12) for o in range(20)}
     history = price_backfill.build_history(
-        curves, {}, UTC, 54.9, 23.9, negative_threshold_eur_kwh=0.02,
+        curves, {}, UTC, 54.9, 23.9,
     )
     forecast = pf.compute_price_forecast(
         price_series=_price_series(),
         history=history,
         weather=None,
-        generation=_generation(),
-        negative_threshold_eur_kwh=0.02,
         now=datetime(2026, 8, 1, 9, tzinfo=UTC),
         local_tz=UTC,
         shape_state=history.shape_state,
@@ -280,22 +314,20 @@ def _trained_history(days: int = 60):
         for offset in range(days)
     }
     return price_backfill.build_history(
-        curves, {}, UTC, 54.9, 23.9, negative_threshold_eur_kwh=0.02,
+        curves, {}, UTC, 54.9, 23.9,
     )
 
 
 def test_the_forecast_publishes_an_hourly_curve_for_unsettled_days():
     """The predicted day is drawable, not just summarised into four numbers."""
     from custom_components.sun_sale.pipeline import price_forecast as pf
-    from tests.test_price_forecast import _generation, _price_series
+    from tests.test_price_forecast import _price_series
 
     history = _trained_history()
     forecast = pf.compute_price_forecast(
         price_series=_price_series(),
         history=history,
         weather=None,
-        generation=_generation(),
-        negative_threshold_eur_kwh=0.02,
         now=datetime(2026, 8, 1, 9, tzinfo=UTC),
         local_tz=UTC,
         latitude=54.9, longitude=23.9,
@@ -340,7 +372,7 @@ def test_the_error_series_covers_the_days_that_have_both_curves():
     """Once a day settles, its hourly error is published for the chart."""
     from custom_components.sun_sale.contract.models import PriceCurveHistory, PriceDayRecord
     from custom_components.sun_sale.pipeline import price_forecast as pf
-    from tests.test_price_forecast import _generation, _price_series
+    from tests.test_price_forecast import _price_series
 
     history = _trained_history()
     yesterday = datetime(2026, 8, 1, tzinfo=UTC).date() - timedelta(days=1)
@@ -348,10 +380,6 @@ def test_the_error_series_covers_the_days_that_have_both_curves():
     predicted = _curve(0.18)
     record = PriceDayRecord(
         day=yesterday,
-        day_class=history.records[0].day_class,
-        peak_1h_eur_kwh=max(settled), peak_4h_eur_kwh=max(settled),
-        trough_1h_eur_kwh=min(settled), trough_4h_eur_kwh=min(settled),
-        negative_hours=0.0, mean_eur_kwh=sum(settled) / 24,
         curve=tuple(settled), predicted_curve=tuple(predicted),
     )
     history = PriceCurveHistory(
@@ -362,8 +390,6 @@ def test_the_error_series_covers_the_days_that_have_both_curves():
         price_series=_price_series(),
         history=history,
         weather=None,
-        generation=_generation(),
-        negative_threshold_eur_kwh=0.02,
         now=datetime(2026, 8, 1, 9, tzinfo=UTC),
         local_tz=UTC,
         latitude=54.9, longitude=23.9,

@@ -8,12 +8,9 @@ physics is delegated to ``pipeline.slot_physics.simulate_slot`` so the planner
 and any diagnostics see identical energy flows for the same (mode, slot) pair.
 
 Scope:
-  - phase 2: SoC-bucketed DP, no baseload, no terminal value, no mode-change penalty.
-  - phase 3: per-slot baseload from BaseLoadProfile (local-hour buckets).
-  - phase 4 (this file): terminal value tilted by ProfitabilityScore; mode-change
-    penalty scaled by battery throughput; state augmented to (t, soc, prev_mode).
-  - phase 4 (deferred): ε-improvement gate against the persisted last schedule —
-    requires coordinator-side wiring beyond this module.
+  - per-slot baseload from BaseLoadProfile (local-hour buckets).
+  - terminal value tilted by ProfitabilityScore; mode-change penalty scaled by
+    battery throughput; state augmented to (t, soc, prev_mode).
   - passes (opt-in): the features below are *passes* — each one solves the DP
     again and appends to the plan before it. A pass pins the grid-trading slots
     (GridCharge, Discharge) the earlier passes chose and may only fill the free
@@ -54,12 +51,19 @@ at the exact SoC to keep rewards and projected SoC continuous.
 from __future__ import annotations
 
 import math
+from array import array
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 from statistics import median
 from typing import NamedTuple
 
-from ..contract.const import DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT
+from ..contract.const import (
+    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
+    DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
+    DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
+    DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
+    DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
+)
 from ..contract.models import (
     DISPATCHABLE_MODES,
     BaseLoadProfile,
@@ -89,33 +93,10 @@ _ACTIONS: tuple[StorageMode, ...] = DISPATCHABLE_MODES
 
 # SoC discretization. 51 buckets across [min_soc, max_soc] gives ~1.7% steps
 # on the default 0.10..0.95 envelope — about 170 Wh per bucket on a 10 kWh
-# pack. The DP is O(T × B × |A|²) with the mode-change penalty; with T≈288
-# (72 h @ 15-min) and |A|=6 that stays well under 10 ms.
+# pack. One solve is O(T × B × |A|²) with the mode-change penalty; with T≈288
+# (72 h @ 15-min) and |A|=6 it measured ≈ 0.2 s of CPU (2026-11), and each pass
+# of the gate / precharge / floor adds one more solve.
 _SOC_BUCKETS = 51
-
-# Default mode-change penalty: a small EUR cost per storage-side kWh moved by
-# the battery whenever the chosen mode differs from the previous slot's mode.
-# Scales with throughput so passive→passive transitions (StandBy ↔ SelfUse with no
-# battery activity) are free, while flapping between GridCharge/Discharge gets punished.
-DEFAULT_MODE_CHANGE_PENALTY_EUR_PER_KWH = 0.005
-
-# Strength of the profitability tilt on the terminal value. score=1 (today is
-# a peak day) → no boost; score=0 (today is unusually cheap) → +α boost on
-# end-SoC value, biasing the DP toward holding charge for a better day.
-DEFAULT_PROFITABILITY_TILT_ALPHA = 0.5
-
-# Discount applied to the end-of-horizon SoC valuation. The horizon is 72 h
-# but the integration runs forever; the discount acknowledges that next
-# horizon's prices are not guaranteed to match this horizon's median. Without
-# it the DP behaves as if end-SoC could be sold at the in-horizon median for
-# certain, which makes it hoard charge past every horizon boundary.
-DEFAULT_TERMINAL_VALUE_DISCOUNT = 0.5
-
-# Default local days after the horizon end whose uncovered household load the
-# load reserve holds charge for (user-tunable 3–6 via SchedulePolicy). Three
-# matched the backtest (docs/load_reserve_plan.md): long enough to span a dark
-# winter spell, short enough that the forecast's daily totals still mean something.
-LOAD_RESERVE_DAYS = 3
 
 # Fraction added to every future slot's solar when the discharge gate plans, so
 # the plan leaves room for a stronger sun than forecast (user-tunable via
@@ -249,13 +230,13 @@ def optimize_schedule(
     export_limit_kw: float | None = None,
     profitability_score: ProfitabilityScore | None = None,
     current_mode: StorageMode | None = None,
-    mode_change_penalty: float = DEFAULT_MODE_CHANGE_PENALTY_EUR_PER_KWH,
+    mode_change_penalty: float = DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     use_standby: bool = True,
     allow_grid_charging: bool = True,
     allow_feed_in: bool = True,
     allow_discharge_to_grid: bool = True,
-    profitability_tilt_alpha: float = DEFAULT_PROFITABILITY_TILT_ALPHA,
-    terminal_value_discount: float = DEFAULT_TERMINAL_VALUE_DISCOUNT,
+    profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
+    terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT,
     max_discharge_to_grid_kw: float | None = None,
     load_reserve_kwh: float = 0.0,
     running_average: RunningSellAverage | None = None,
@@ -467,18 +448,24 @@ def optimize_schedule(
             max_discharge_to_grid_kw,
         )
 
+    # One table per distinct solar vector (real, boosted, haircut) — see _OutcomeTable.
+    outcome_tables: dict[tuple[float, ...], _OutcomeTable] = {}
+
     def plan(
         valuation: TerminalValuation, solar: list[float], pins: list[StorageMode | None] | None,
         closed: frozenset[StorageMode], discharge_mask: list[bool],
         feed_in_mask: list[bool] | None,
     ) -> _Plan:
         """Run one pass's DP and roll its policy forward on the real forecast."""
+        outcomes = outcome_tables.setdefault(
+            tuple(solar), _OutcomeTable(len(future_slots) * bucketer.n_buckets * len(actions)),
+        )
         choice = _run_dp(
             future_slots, baseload_kwh, solar, slot_hours,
             battery_config, cap_kwh, degradation_cost, export_limit_kw,
             bucketer, valuation, mode_change_penalty, actions,
             max_discharge_to_grid_kw, discharge_mask,
-            feed_in_mask, pins, closed,
+            feed_in_mask, pins, closed, outcomes,
         )
         return _Plan(choice, roll(choice, solar_kwh))
 
@@ -614,17 +601,17 @@ def optimize_schedule(
         )
 
     passes = run_passes(feed_in_blocked)
-    overfill = False
+    floor_overfilled = False
     if feed_in_blocked is not None:
-        overfill = max(
+        floor_overfilled = max(
             slot.expected_soc_after for slot in passes.schedule.slots
         ) >= battery_config.max_soc - _FULL_SOC_EPS
-        if overfill:
+        if floor_overfilled:
             feed_in_blocked = None
             passes = run_passes(None)
     floor_out = FeedInFloor(
         floor_eur_kwh=floor_per_kwh, active=feed_in_blocked is not None,
-        overfill=overfill,
+        overfill=floor_overfilled,
     ) if feed_in_floor_enabled else None
 
     return replace(
@@ -678,9 +665,8 @@ def _filter_actions(
         allow_discharge_to_grid: Keep Discharge when True.
 
     Returns:
-        Filtered action tuple, preserving original order. SelfUse is always
-        retained as a safe fallback — if the caller managed to disable every
-        policy flag we still need at least one mode for the DP.
+        Filtered action tuple, preserving original order. SelfUse has no flag
+        and is therefore always retained, so the DP always has a mode.
     """
     excluded: set[StorageMode] = set()
     if not use_standby:
@@ -693,8 +679,7 @@ def _filter_actions(
         excluded.add(StorageMode.Discharge)
     if not excluded:
         return actions
-    filtered = tuple(a for a in actions if a not in excluded)
-    return filtered if filtered else (StorageMode.SelfUse,)
+    return tuple(a for a in actions if a not in excluded)
 
 
 # ---------------------------------------------------------------------------
@@ -860,7 +845,7 @@ def estimate_load_reserve_kwh(
     now: datetime,
     local_tz: tzinfo,
     eff: float,
-    days: int = LOAD_RESERVE_DAYS,
+    days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
     extra_kwh: float = 0.0,
 ) -> float:
     """Estimate the storage kWh the house will need from the battery after the horizon.
@@ -1110,7 +1095,7 @@ class _Bucketer:
             index: Bucket index.
 
         Returns:
-            Continuous SoC at the bucket centre.
+            Continuous SoC of the bucket node (``min + index × step``).
         """
         return self._min + index * self._step
 
@@ -1144,6 +1129,27 @@ class _Bucketer:
         return lo, lo + 1, raw - lo
 
 
+class _OutcomeTable:
+    """Per-cell ``simulate_slot`` results for one solar vector, filled on demand.
+
+    A cell is (slot, SoC bucket, action). Its outcome depends on nothing a pass
+    changes (masks, pins, terminal tiers) — only on the solar vector the pass
+    plans on — so passes that plan on the same solar share one table instead of
+    simulating the same cells again. Flat arrays: ~25 bytes per cell.
+    """
+
+    __slots__ = ("frac", "hi", "known", "lo", "reward", "throughput")
+
+    def __init__(self, n_cells: int) -> None:
+        """Allocate an all-unknown table of ``n_cells`` cells."""
+        self.known = bytearray(n_cells)
+        self.reward = array("d", bytes(8 * n_cells))
+        self.frac = array("d", bytes(8 * n_cells))
+        self.throughput = array("d", bytes(8 * n_cells))
+        self.lo = array("H", bytes(2 * n_cells))
+        self.hi = array("H", bytes(2 * n_cells))
+
+
 def _run_dp(
     future_slots: list[PriceSlot],
     baseload_kwh: list[float],
@@ -1162,14 +1168,16 @@ def _run_dp(
     feed_in_blocked: list[bool] | None = None,
     pinned: list[StorageMode | None] | None = None,
     closed: frozenset[StorageMode] = frozenset(),
+    outcomes: _OutcomeTable | None = None,
 ) -> list[list[list[StorageMode]]]:
     """Backward DP — compute the optimal mode for every (slot, soc_bucket, prev_mode) cell.
 
     State is augmented with ``prev_mode`` so the mode-change penalty can be
     charged correctly during recursion. The terminal value (see
     :func:`_terminal_value`) rewards keeping charge in the battery at
-    end-of-horizon — the load reserve at its own price, the rest at the flat
-    price, into which the profitability tilt is already baked.
+    end-of-horizon in tiers — the load reserve, the precharge target and the
+    pass hold each at their own price, the rest at the flat price, into which
+    the profitability tilt is already baked.
 
     Args:
         future_slots: Slots to schedule (chronological).
@@ -1181,7 +1189,8 @@ def _run_dp(
         deg_cost: Degradation cost EUR/kWh.
         export_limit_kw: Deployment export cap.
         bucketer: SoC bucketization helper.
-        terminal: Two-tier worth of storage-side kWh held at end-of-horizon.
+        terminal: Worth of storage-side kWh held at end-of-horizon, in tiers
+            (load reserve, precharge, hold, flat).
         mode_change_penalty: EUR per storage-kWh moved when mode changes.
         actions: Modes the DP may pick from (possibly filtered by policy).
         max_discharge_to_grid_kw: AC-power cap for Discharge mode; ``None``
@@ -1197,6 +1206,10 @@ def _run_dp(
             earlier pass gave the slot). ``None`` pins nothing.
         closed: Modes removed from the choices of every slot that is not pinned
             (e.g. GridCharge while a pass may only sell).
+        outcomes: Table sized ``n_slots × n_buckets × len(actions)`` holding the
+            simulation results of earlier solves on this same ``solar_kwh`` (and
+            everything else but the masks, pins and ``terminal``); read from and
+            filled in. ``None`` simulates every cell afresh.
 
     Returns:
         ``choice[t][b][m]`` — the optimal StorageMode for slot ``t`` when the
@@ -1257,10 +1270,17 @@ def _run_dp(
             # (e.g. storing a small solar surplus every slot), which makes
             # the DP miss long arbitrage chains built out of tiny per-slot
             # SoC moves.
-            per_action: list[tuple[SlotOutcome, int, int, float, float] | None] = []
+            per_action: list[tuple[float, int, int, float, float] | None] = []
             for action_idx, action in enumerate(actions):
                 if not allowed[action_idx]:
                     per_action.append(None)
+                    continue
+                cell = (t * n_buckets + b) * n_modes + action_idx
+                if outcomes is not None and outcomes.known[cell]:
+                    per_action.append((
+                        outcomes.reward[cell], outcomes.lo[cell], outcomes.hi[cell],
+                        outcomes.frac[cell], outcomes.throughput[cell],
+                    ))
                     continue
                 outcome = simulate_slot(
                     soc_in=soc_in,
@@ -1278,7 +1298,14 @@ def _run_dp(
                 )
                 lo, hi, frac = bucketer.to_interp(outcome.soc_out)
                 throughput = _storage_throughput(outcome, battery_config.round_trip_efficiency)
-                per_action.append((outcome, lo, hi, frac, throughput))
+                per_action.append((outcome.reward_eur, lo, hi, frac, throughput))
+                if outcomes is not None:
+                    outcomes.known[cell] = 1
+                    outcomes.reward[cell] = outcome.reward_eur
+                    outcomes.lo[cell] = lo
+                    outcomes.hi[cell] = hi
+                    outcomes.frac[cell] = frac
+                    outcomes.throughput[cell] = throughput
 
             for prev_m in range(n_prev):
                 best_total = float("-inf")
@@ -1287,7 +1314,7 @@ def _run_dp(
                     entry = per_action[action_idx]
                     if entry is None:
                         continue
-                    outcome, lo, hi, frac, throughput = entry
+                    reward, lo, hi, frac, throughput = entry
                     # Penalty applies only when the chosen action differs from
                     # the previous mode and the battery actually moves energy.
                     if prev_m == sentinel_prev or prev_m == action_idx:
@@ -1298,7 +1325,7 @@ def _run_dp(
                         next_layer[lo][action_idx]
                         + frac * (next_layer[hi][action_idx] - next_layer[lo][action_idx])
                     )
-                    total = outcome.reward_eur - penalty + v_next
+                    total = reward - penalty + v_next
                     if total > best_total:
                         best_total = total
                         best_mode = action

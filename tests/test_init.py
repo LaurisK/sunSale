@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from custom_components.sun_sale import async_setup_entry, async_unload_entry
+import pytest
+
+from custom_components.sun_sale import _PANEL_URLS_KEY, async_setup_entry, async_unload_entry
 from custom_components.sun_sale.contract.const import DOMAIN
 
 
@@ -196,3 +198,173 @@ async def test_async_unload_entry_keeps_coordinator_on_failure():
     # A failed platform unload leaves the coordinator live; it must not be
     # shut down.
     coord.async_shutdown.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# A failed setup must not leave a live coordinator behind
+# ---------------------------------------------------------------------------
+
+def _failing_coordinator(*, setup_error=None, refresh_error=None) -> MagicMock:
+    coord = MagicMock()
+    coord.async_setup = AsyncMock(side_effect=setup_error)
+    coord.async_config_entry_first_refresh = AsyncMock(side_effect=refresh_error)
+    coord.async_shutdown = AsyncMock()
+    return coord
+
+
+async def test_first_refresh_failure_shuts_the_coordinator_down():
+    """A ConfigEntryNotReady retry must not leave the first coordinator ticking."""
+    import pytest
+
+    hass = make_hass()
+    hass.is_running = True
+    entry = make_entry()
+    coord = _failing_coordinator(refresh_error=RuntimeError("inverter offline"))
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord):
+        with pytest.raises(Exception):  # ConfigEntryNotReady is a stub class here
+            await async_setup_entry(hass, entry)
+
+    coord.async_shutdown.assert_awaited_once()
+    assert "test_entry" not in hass.data.get(DOMAIN, {})
+
+
+async def test_setup_failure_shuts_the_coordinator_down():
+    """A store or config error inside async_setup releases what it had started."""
+    import pytest
+
+    hass = make_hass()
+    entry = make_entry()
+    coord = _failing_coordinator(setup_error=KeyError("battery_nominal_capacity"))
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord):
+        with pytest.raises(KeyError):
+            await async_setup_entry(hass, entry)
+
+    coord.async_shutdown.assert_awaited_once()
+
+
+async def test_platform_forward_failure_shuts_the_coordinator_down():
+    """A failing platform setup leaves no coordinator running behind the entry."""
+    import pytest
+
+    hass = make_hass()
+    hass.config_entries.async_forward_entry_setups = AsyncMock(side_effect=RuntimeError("platform"))
+    entry = make_entry()
+    coord = _failing_coordinator()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord):
+        with pytest.raises(RuntimeError):
+            await async_setup_entry(hass, entry)
+
+    coord.async_shutdown.assert_awaited_once()
+    assert "test_entry" not in hass.data.get(DOMAIN, {})
+
+
+async def test_a_failure_after_the_last_registration_step_leaves_no_platforms_forwarded():
+    """The platforms are forwarded last: a panel failure must not leave them set up.
+
+    HA does not unload the platforms of an entry whose setup failed, so a retry
+    would be refused by the entity component.
+    """
+    import pytest
+
+    hass = make_hass()
+    entry = make_entry()
+    coord = _failing_coordinator()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord), \
+            patch(
+                "custom_components.sun_sale.async_register_panel",
+                new=AsyncMock(side_effect=RuntimeError("panel")),
+            ):
+        with pytest.raises(RuntimeError):
+            await async_setup_entry(hass, entry)
+
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+    coord.async_shutdown.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failing_step", ["service registration", "platform forward"])
+async def test_a_failure_after_the_panel_registration_leaves_no_panel_and_no_listener(failing_step):
+    """A failed setup that HA does not unload must not leave a tab or listeners behind."""
+    hass = make_hass()
+    hass.is_running = False
+    if failing_step == "service registration":
+        hass.services.async_register = MagicMock(side_effect=RuntimeError(failing_step))
+    else:
+        hass.config_entries.async_forward_entry_setups = AsyncMock(
+            side_effect=RuntimeError(failing_step),
+        )
+    entry = make_entry()
+    coord = _failing_coordinator()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord), \
+            patch("custom_components.sun_sale.async_register_panel", new=AsyncMock()), \
+            patch("custom_components.sun_sale.async_remove_panel") as remove_panel:
+        with pytest.raises(RuntimeError):
+            await async_setup_entry(hass, entry)
+
+    remove_panel.assert_called_once_with(hass, "sun-sale")
+    assert hass.data[_PANEL_URLS_KEY] == set()
+    entry.add_update_listener.assert_not_called()
+    hass.bus.async_listen_once.assert_not_called()
+    entry.async_on_unload.assert_not_called()
+
+
+async def test_a_successful_setup_registers_the_update_and_started_listeners():
+    """The listeners move behind the platform forward; a good setup still has both."""
+    hass = make_hass()
+    hass.is_running = False
+    entry = make_entry()
+    coord = _failing_coordinator()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord), \
+            patch("custom_components.sun_sale.async_register_panel", new=AsyncMock()):
+        await async_setup_entry(hass, entry)
+
+    entry.add_update_listener.assert_called_once()
+    hass.bus.async_listen_once.assert_called_once()
+    assert entry.async_on_unload.call_count == 2
+
+
+async def test_setup_removes_the_registry_entries_of_the_retired_sensors():
+    """The forecast and calculation sensors no longer exist; their entries must not linger."""
+    registry = MagicMock()
+    registered = {
+        "test_entry_forecast_pipeline": "sensor.sunsale_forecast",
+        "test_entry_calculation_pipeline": "sensor.sunsale_calculation",
+        "test_entry_dashboard": "sensor.sunsale_dashboard",
+        "other_entry_forecast_pipeline": "sensor.other_forecast",
+    }
+    registry.async_get_entity_id.side_effect = (
+        lambda domain, platform, unique_id: (
+            registered.get(unique_id) if (domain, platform) == ("sensor", DOMAIN) else None
+        )
+    )
+    hass = make_hass()
+    entry = make_entry()
+    coord = _failing_coordinator()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=coord), \
+            patch("custom_components.sun_sale.er") as er_module:
+        er_module.async_get.return_value = registry
+        await async_setup_entry(hass, entry)
+
+    removed = {c.args[0] for c in registry.async_remove.call_args_list}
+    assert removed == {"sensor.sunsale_forecast", "sensor.sunsale_calculation"}
+
+
+async def test_setup_with_no_retired_sensor_entries_removes_nothing():
+    """A fresh install has nothing to clean up."""
+    registry = MagicMock()
+    registry.async_get_entity_id.return_value = None
+    hass = make_hass()
+    entry = make_entry()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=_failing_coordinator()), \
+            patch("custom_components.sun_sale.er") as er_module:
+        er_module.async_get.return_value = registry
+        await async_setup_entry(hass, entry)
+
+    registry.async_remove.assert_not_called()

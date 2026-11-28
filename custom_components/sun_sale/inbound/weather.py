@@ -19,7 +19,8 @@ Hourly forecasts are deliberately not used. The published targets are daily
 statistics, the study behind them was fitted on daily means, and hourly
 coverage is typically only ~48 h — far short of the week this feeds.
 
-Entity selection prefers the explicitly configured entity, then auto-detects.
+Entity selection prefers the explicitly configured entity, then auto-detects;
+an explicitly empty setting means the user turned weather off.
 Auto-detection exists because requiring configuration for an optional accuracy
 improvement would leave most installs on the baseline forever.
 """
@@ -30,6 +31,7 @@ from datetime import UTC, datetime, tzinfo
 from typing import Any, NamedTuple
 
 from ..contract.models import WeatherDaily, WeatherForecastData
+from ..ha_state import is_usable_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ def detect_weather_entity(hass: Any, configured: str = "") -> str:
             return candidate
 
     for state in hass.states.async_all(_WEATHER_DOMAIN):
-        if state.state not in ("unavailable", "unknown", "", None):
+        if is_usable_state(state.state):
             return state.entity_id
     return ""
 
@@ -203,14 +205,15 @@ class WeatherTranslator:
 
     output_type = WeatherForecastData
 
-    def __init__(self, configured_entity: str = "") -> None:
+    def __init__(self, configured_entity: str | None = None) -> None:
         """Initialise with the optionally-configured weather entity ID.
 
         Args:
-            configured_entity: Entity ID from config; blank enables
-                auto-detection.
+            configured_entity: Entity ID from config. None (setting absent)
+                enables auto-detection; "" (the user picked "No weather")
+                switches weather off and is never re-filled from detection.
         """
-        self._configured = configured_entity or ""
+        self._configured = configured_entity
         self._resolved = ""
 
     @property
@@ -233,7 +236,10 @@ class WeatherTranslator:
             WeatherForecastData; empty when no weather entity is available or
             the service call fails.
         """
-        entity_id = detect_weather_entity(hass, self._configured)
+        if self._configured == "":
+            self._resolved = ""
+            return WeatherForecastData()
+        entity_id = detect_weather_entity(hass, self._configured or "")
         self._resolved = entity_id
         if not entity_id:
             return WeatherForecastData()

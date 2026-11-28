@@ -21,8 +21,8 @@ from ..contract.const import (
     FORMULA_SCHEDULES,
 )
 from ..inbound.pricing import detect_price_sensors
+from ..inbound.tariff import ALL_SCHEDULE_KEYS, schedule_keys, tariff_count
 from ..inbound.weather import DetectedWeather, detect_weather_entities
-from ..pipeline.tariff import ALL_SCHEDULE_KEYS, schedule_keys, tariff_count
 from .core import HubCore
 from .fields import NONE
 from .prices import (
@@ -210,9 +210,20 @@ class PriceSteps(HubCore):
         detected = self._weather_entities()
         if user_input is not None:
             picked = user_input.get(CONF_WEATHER_ENTITY)
-            # Absent (a cleared plain picker) and the None row both mean "no
-            # weather"; stored empty is what keeps detection from re-filling it.
-            self._data[CONF_WEATHER_ENTITY] = "" if picked in (None, "", NONE) else picked
+            if picked == NONE and detected:
+                # The user's explicit off; stored empty keeps detection from
+                # re-filling it.
+                self._data[CONF_WEATHER_ENTITY] = ""
+            elif picked in (None, "", NONE):
+                # No choice made (the plain picker, shown when no weather entity
+                # exists, was left empty): nothing overrides auto-detection. An
+                # existing key becomes None rather than vanishing, so an off an
+                # earlier release stored in the entry's data cannot show through
+                # the data + options merge.
+                if CONF_WEATHER_ENTITY in self._data:
+                    self._data[CONF_WEATHER_ENTITY] = None
+            else:
+                self._data[CONF_WEATHER_ENTITY] = picked
             return await self._async_page_done(PAGE_PRICE_FORECAST, SECTION_PRICES)
 
         return self._show_form(

@@ -23,9 +23,9 @@ Design decisions:
     day. Higher percentile than the classic P10 to avoid being anchored to
     one outlier early in the rolling window.
   - **Per-hour completeness gate**: a day's contribution to a particular
-    hour bucket is dropped when fewer than 80% of the expected coordinator
-    cycles in that hour produced a derived sample. Prevents inverter
-    outages from artificially depressing the floor.
+    hour bucket is dropped when the held derived samples cover less than 80%
+    of that hour (each sample holds its value until the next). Prevents
+    inverter outages from artificially depressing the floor.
   - All bucket keys are computed in local time; persistent records key on
     ``date`` so DST and timezone changes are unambiguous.
   - Runtime estimate ignores forecast solar and the schedule.
@@ -110,8 +110,8 @@ def build_base_load_profile(
         now: Reference time for the rolling window; defaults to UTC now.
         window_days: How many recent finalised days to include.
         percentile: Per-bucket percentile (default 0.15). 0 ≤ p ≤ 1.
-        min_hour_completeness: Per-day per-hour minimum fraction of expected
-            samples (0..1) for that day's contribution to qualify.
+        min_hour_completeness: Per-day per-hour minimum share of the hour
+            covered by held samples (0..1) for that day's contribution to qualify.
 
     Returns:
         BaseLoadProfile with 24 slots; uses fallback_kw for sparse buckets

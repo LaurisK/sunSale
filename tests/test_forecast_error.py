@@ -14,6 +14,9 @@ from custom_components.sun_sale.pipeline.forecast_error import build_forecast_er
 from tests.conftest import BASE_DT
 
 NOW = BASE_DT
+# Every fixture slot below ends within a day of NOW, so grading at this instant
+# sees them all as complete.
+GRADED_AT = NOW + timedelta(days=1)
 UTC = UTC
 
 
@@ -53,11 +56,33 @@ def _observed(*slots: ObservedGenerationSlot) -> ObservedGenerationSeries:
 
 
 # ---------------------------------------------------------------------------
+# The slot still running
+# ---------------------------------------------------------------------------
+
+def test_running_slot_is_pending_not_graded_against_its_full_forecast():
+    """A slot that has not ended holds a partial observation: no error bar for it."""
+    fc = _forecast(_fc_slot(0, 1.0))
+    partial = _observed(_obs_slot(0, 0.1))
+    result = build_forecast_error_series(fc, partial, now=NOW + timedelta(minutes=10))
+    assert result.slots[0].error_kwh == -1.0, "the running slot was graded on its partial observation"
+    assert result.matched_slot_count == 0, "the running slot entered the accuracy statistics"
+
+
+def test_slot_that_has_ended_is_graded():
+    """The slot is graded from the moment it ends."""
+    fc = _forecast(_fc_slot(0, 1.0))
+    full = _observed(_obs_slot(0, 0.8))
+    result = build_forecast_error_series(fc, full, now=NOW + timedelta(hours=1))
+    assert result.slots[0].error_kwh == -0.2
+    assert result.matched_slot_count == 1
+
+
+# ---------------------------------------------------------------------------
 # Degenerate inputs
 # ---------------------------------------------------------------------------
 
 def test_empty_inputs_yield_empty_series():
-    result = build_forecast_error_series(_forecast(), _observed(), now=NOW)
+    result = build_forecast_error_series(_forecast(), _observed(), now=GRADED_AT)
     assert result.slots == ()
     assert result.total_forecast_kwh == 0.0
     assert result.total_observed_kwh == 0.0
@@ -70,7 +95,7 @@ def test_empty_observed_yields_pending_sentinels():
     """Forecast present but observation history not yet recovered: one -1
     sentinel slot per forecast slot, totals also -1, MAPE remains None."""
     result = build_forecast_error_series(
-        _forecast(_fc_slot(10, 2.0)), _observed(), now=NOW,
+        _forecast(_fc_slot(10, 2.0)), _observed(), now=GRADED_AT,
     )
     assert len(result.slots) == 1
     s = result.slots[0]
@@ -92,7 +117,7 @@ def test_no_overlap_yields_pending_sentinels():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(5, 1.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     assert len(result.slots) == 1
     s = result.slots[0]
@@ -114,7 +139,7 @@ def test_single_slot_perfect_forecast():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 2.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     assert len(result.slots) == 1
     s = result.slots[0]
@@ -132,7 +157,7 @@ def test_under_forecast_yields_positive_error():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 3.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     s = result.slots[0]
     assert s.error_kwh == 1.0
@@ -146,7 +171,7 @@ def test_over_forecast_yields_negative_error():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 0.5)),
-        now=NOW,
+        now=GRADED_AT,
     )
     s = result.slots[0]
     assert s.error_kwh == -1.5
@@ -164,7 +189,7 @@ def test_mae_bias_mape_across_multiple_slots():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0), _fc_slot(11, 2.0), _fc_slot(12, 2.0)),
         _observed(_obs_slot(10, 3.0), _obs_slot(11, 1.0), _obs_slot(12, 2.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     assert len(result.slots) == 3
     assert result.total_forecast_kwh == 6.0
@@ -181,7 +206,7 @@ def test_partial_overlap_emits_sentinel_for_unmatched_slots():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0), _fc_slot(11, 2.0), _fc_slot(12, 2.0)),
         _observed(_obs_slot(10, 2.0), _obs_slot(11, 1.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     assert len(result.slots) == 3
     assert result.slots[2].observed_kwh == -1.0
@@ -202,7 +227,7 @@ def test_zero_forecast_relative_error_is_none():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 0.0)),
         _observed(_obs_slot(10, 1.5)),
-        now=NOW,
+        now=GRADED_AT,
     )
     s = result.slots[0]
     assert s.error_kwh == 1.5
@@ -221,7 +246,7 @@ def test_no_export_undergeneration_is_censored():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 0.5)),
-        now=NOW,
+        now=GRADED_AT,
         mode_history=_history((9, StorageMode.NoExport)),
     )
     s = result.slots[0]
@@ -238,7 +263,7 @@ def test_no_export_overgeneration_not_censored():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 3.0)),
-        now=NOW,
+        now=GRADED_AT,
         mode_history=_history((9, StorageMode.NoExport)),
     )
     s = result.slots[0]
@@ -251,7 +276,7 @@ def test_export_mode_undergeneration_not_censored():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 0.5)),
-        now=NOW,
+        now=GRADED_AT,
         mode_history=_history((9, StorageMode.SelfUse)),
     )
     assert result.slots[0].censored is False
@@ -263,7 +288,7 @@ def test_small_undergeneration_below_noise_not_censored():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 1.98)),   # -0.02 kWh, under the 0.05 floor
-        now=NOW,
+        now=GRADED_AT,
         mode_history=_history((9, StorageMode.NoExport)),
     )
     assert result.slots[0].censored is False
@@ -275,7 +300,7 @@ def test_mode_change_mid_slot_is_conservative():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 0.5)),
-        now=NOW,
+        now=GRADED_AT,
         mode_history=_history(
             (9, StorageMode.SelfUse),
             (10.5, StorageMode.NoExport),
@@ -289,7 +314,7 @@ def test_no_history_disables_censoring():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 2.0)),
         _observed(_obs_slot(10, 0.5)),
-        now=NOW,
+        now=GRADED_AT,
     )
     assert result.slots[0].censored is False
     assert result.bias_kwh == -1.5
@@ -301,7 +326,7 @@ def test_zero_forecast_mixed_with_nonzero():
     result = build_forecast_error_series(
         _forecast(_fc_slot(10, 0.0), _fc_slot(11, 2.0)),
         _observed(_obs_slot(10, 0.5), _obs_slot(11, 1.0)),
-        now=NOW,
+        now=GRADED_AT,
     )
     # MAE = (0.5 + 1.0) / 2 = 0.75
     assert abs(result.mean_absolute_error_kwh - 0.75) < 1e-6

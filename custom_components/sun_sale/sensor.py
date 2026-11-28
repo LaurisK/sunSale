@@ -18,15 +18,14 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .contract.const import (
     CONF_INVERTER_ENTITY_BATTERY_SOC,
-    CONF_INVERTER_ENTITY_SOLAR_ENERGY,
     DOMAIN,
+    SLOT_BOUNDARY_MINUTES,
 )
 from .contract.models import (
     PRICE_STAT_SOURCE_ACTUAL,
     BakedObservedHistory,
     BaseLoadProfile,
     BatteryRuntimeEstimate,
-    CalculationResult,
     DerivedPowerHistory,
     ForecastErrorSeries,
     GenerationSeries,
@@ -46,12 +45,9 @@ from .contract.models import (
     StorageMode,
 )
 from .currency import currency_icon, per_kwh_unit, resolve_currency
+from .inbound.observer.derived import consumption_kw, losses_kw
 from .orchestration.coordinator import SunSaleCoordinator
 from .pipeline.price_level import price_level_status
-
-# Price slots start on the quarter hour; re-evaluate price-level state then
-# instead of waiting for the next (~5-min) coordinator refresh.
-SLOT_BOUNDARY_MINUTES = (0, 15, 30, 45)
 
 
 async def async_setup_entry(
@@ -82,8 +78,6 @@ async def async_setup_entry(
         InverterModeSensor(coordinator, entry),
         ObservedInverterModeSensor(coordinator, entry),
         PricingPipelineSensor(coordinator, entry),
-        ForecastPipelineSensor(coordinator, entry),
-        CalculationPipelineSensor(coordinator, entry),
         PriceForecastSensor(coordinator, entry),
         CurrentBaseloadSensor(coordinator, entry),
         BatteryRuntimeMinutesSensor(coordinator, entry),
@@ -105,26 +99,23 @@ async def async_setup_entry(
 
 
 def _serialize_forecast_slots(series: GenerationSeries | None) -> list[dict]:
-    """Convert GenerationSeries.slots to [{t, forecast_kwh, forecast_w}] for the frontend.
+    """Convert GenerationSeries.slots to [{t, forecast_kwh}] for the frontend.
 
     Args:
         series: GenerationSeries produced by the forecast pipeline stage, or None.
 
     Returns:
-        List of dicts with epoch-ms timestamp, kWh, and watts per slot.
+        List of dicts with epoch-ms timestamp and kWh per slot.
     """
     if series is None:
         return []
-    result = []
-    for slot in series.slots:
-        slot_h = (slot.end - slot.start).total_seconds() / 3600.0
-        w = slot.expected_kwh / slot_h * 1000.0 if slot_h > 0 else 0.0
-        result.append({
+    return [
+        {
             "t": int(slot.start.timestamp() * 1000),
             "forecast_kwh": round(slot.expected_kwh, 4),
-            "forecast_w": round(w),
-        })
-    return result
+        }
+        for slot in series.slots
+    ]
 
 
 def _serialize_price_estimates(forecast: PriceForecast | None) -> dict[str, dict]:
@@ -283,6 +274,19 @@ class _BaseSensor(CoordinatorEntity, SensorEntity):
         if getattr(self, "_attr_icon", None) == "mdi:currency-eur":
             self._attr_icon = currency_icon(code)
 
+    def _now(self) -> datetime:
+        """Return the current instant in UTC (the clock the day-boundary sensors read)."""
+        return datetime.now(UTC)
+
+    def _local_tz(self):
+        """Return the configured local timezone, falling back to UTC.
+
+        Falls back when the coordinator config is not yet initialised (HA can
+        read ``last_reset`` before the first refresh completes).
+        """
+        cfg = getattr(self.coordinator, "_sun_sale_config", None)
+        return getattr(cfg, "local_tz", UTC) or UTC
+
     @property
     def device_info(self) -> dict:
         """Return device info grouping all sunSale entities under one device."""
@@ -423,9 +427,13 @@ class ExpectedProfitSensor(_BaseSensor):
         schedule = self._schedule
         if not schedule:
             return 0.0
-        today = datetime.now(UTC).date()
+        local_tz = self._local_tz()
+        today = self._now().astimezone(local_tz).date()
         return round(
-            sum(s.expected_profit_eur for s in schedule.slots if s.start.date() == today),
+            sum(
+                s.expected_profit_eur for s in schedule.slots
+                if s.start.astimezone(local_tz).date() == today
+            ),
             4,
         )
 
@@ -834,7 +842,6 @@ class DashboardSensor(_PanelPayloadSensor):
         forecast_price_slots = [
             {
                 "t": int(point.start.timestamp() * 1000),
-                "spot_eur_kwh": round(point.spot_eur_kwh, 4),
                 "buy_eur_kwh": round(point.buy_eur_kwh, 4),
                 "sell_eur_kwh": round(point.sell_eur_kwh, 4),
             }
@@ -845,7 +852,6 @@ class DashboardSensor(_PanelPayloadSensor):
                 "t": int(point.start.timestamp() * 1000),
                 "forecast_eur_kwh": round(point.forecast_eur_kwh, 4),
                 "actual_eur_kwh": round(point.actual_eur_kwh, 4),
-                "error_eur_kwh": round(point.error_eur_kwh, 4),
             }
             for point in (price_forecast.error_slots if price_forecast else ())
         ]
@@ -897,9 +903,6 @@ class DashboardSensor(_PanelPayloadSensor):
         mode_history: InverterModeHistory | None = self.coordinator.data.get(
             "inverter_mode_history"
         )
-        mode_reading: InverterModeReading | None = self.coordinator.data.get(
-            "inverter_mode_reading"
-        )
         inverter_mode_plan = (
             [
                 {
@@ -921,22 +924,7 @@ class DashboardSensor(_PanelPayloadSensor):
             if mode_history is not None
             else []
         )
-        # Resolve "now" target from the schedule slot covering this instant.
-        target_mode = None
-        if schedule_obj is not None:
-            cur = next(
-                (s for s in schedule_obj.slots if s.start <= now < s.end), None,
-            )
-            if cur is not None:
-                target_mode = cur.mode.value
-        inverter_mode_now = {
-            "observed": mode_reading.mode.value if mode_reading is not None else None,
-            "target": target_mode,
-            "automation_enabled": self.coordinator.automation_enabled,
-        }
-
         return {
-            "generated_at": now.isoformat(),
             "now_ts": int(now.timestamp() * 1000),
             "currency": self._currency,
             "forecast_slots": _serialize_forecast_slots(self.coordinator.data.get("forecast")),
@@ -952,9 +940,7 @@ class DashboardSensor(_PanelPayloadSensor):
             "battery_set_capacity_kwh": set_capacity_kwh,
             "battery_soc_pct": soc_pct,
             "battery_remaining_kwh": remaining_kwh,
-            "battery_power_kw": round(power_kw, 3) if power_kw is not None else None,
             "battery_state": battery_state,
-            "solar_energy_entity_id": config.get(CONF_INVERTER_ENTITY_SOLAR_ENERGY, ""),
             # Resolved role ID, not raw config: platform auto-detect (e.g. Solis)
             # never writes CONF_INVERTER_ENTITY_BATTERY_SOC back into the config
             # entry, so config.get() here would always be empty for those installs.
@@ -970,7 +956,6 @@ class DashboardSensor(_PanelPayloadSensor):
             **_serialize_planning_averages(schedule_obj),
             "inverter_mode_plan": inverter_mode_plan,
             "inverter_mode_history": inverter_mode_history,
-            "inverter_mode_now": inverter_mode_now,
             "live_flows": live_flows,
             "live_flow_sources": self.coordinator.data.get("live_flow_sources"),
             "export_limit_kw": self.coordinator.data.get("export_limit_kw"),
@@ -1000,24 +985,21 @@ class DashboardSensor(_PanelPayloadSensor):
         if hist is None or not hist.samples:
             return None
         s = hist.samples[-1]
-        home_kw = max(0.0, s.backup_kw + s.ac_port_kw_signed + s.grid_net_kw_signed)
-        losses_kw = max(
-            0.0,
-            s.solar_kw - s.battery_kw_signed - s.ac_port_kw_signed - s.backup_kw,
-        )
+        home_kw = consumption_kw(s)
+        loss_kw = losses_kw(s)
         return {
             "ts": int(s.timestamp.timestamp() * 1000),
             "solar_kw": round(s.solar_kw, 3),
             "battery_kw": round(s.battery_kw_signed, 3),
             "grid_kw": round(s.grid_net_kw_signed, 3),
             "home_kw": round(home_kw, 3),
-            "losses_kw": round(losses_kw, 3),
+            "losses_kw": round(loss_kw, 3),
             "battery_soc_pct": soc_pct,
         }
 
 
 class PricingPipelineSensor(_PanelPayloadSensor):
-    """Diagnostic sensor — exposes full PriceSeries for chart rendering."""
+    """Panel payload sensor — every price slot, for chart rendering."""
 
     _attr_name = "sunSale Pricing"
     _attr_icon = "mdi:currency-eur"
@@ -1038,7 +1020,7 @@ class PricingPipelineSensor(_PanelPayloadSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return full pricing slot data and summary statistics.
+        """Return every price slot with the fields the panel chart draws.
 
         Every slot is published, forecast-filled ones included: the panel needs
         the unbroken grid, and a filled slot now carries the engine's predicted
@@ -1048,105 +1030,36 @@ class PricingPipelineSensor(_PanelPayloadSensor):
         set rather than false, to keep the attribute payload small.
 
         Returns:
-            Dict with resolution, computed_at, buy/sell min/max, and per-slot detail.
+            Dict with a ``slots`` list of ``start`` / ``buy_eur_kwh`` /
+            ``sell_eur_kwh`` (and ``forecast`` where set), or empty without prices.
         """
         pricing: PriceSeries | None = (self.coordinator.data or {}).get("pricing")
         if not pricing:
             return {}
-        buy_prices = [s.buy_eur_kwh for s in pricing.slots]
-        sell_prices = [s.sell_eur_kwh for s in pricing.slots]
 
         def slot_payload(s: PriceSlot) -> dict[str, Any]:
             """Serialise one slot, flagging it only when it is forecast-filled."""
             payload = {
                 "start": s.start.isoformat(),
-                "end": s.end.isoformat(),
                 "buy_eur_kwh": round(s.buy_eur_kwh, 4),
                 "sell_eur_kwh": round(s.sell_eur_kwh, 4),
-                "spot_eur_kwh": round(s.spot_eur_kwh, 4),
             }
             if s.forecast:
                 payload["forecast"] = True
             return payload
 
-        return {
-            "resolution_s": int(pricing.resolution.total_seconds()),
-            "computed_at": pricing.computed_at.isoformat(),
-            "negative_sell_count": sum(1 for s in pricing.slots if s.sell_eur_kwh <= 0),
-            "priced_slot_count": len(pricing.priced_slots),
-            "forecast_slot_count": sum(1 for s in pricing.slots if s.forecast),
-            "min_buy": round(min(buy_prices), 4) if buy_prices else None,
-            "max_buy": round(max(buy_prices), 4) if buy_prices else None,
-            "min_sell": round(min(sell_prices), 4) if sell_prices else None,
-            "max_sell": round(max(sell_prices), 4) if sell_prices else None,
-            "slots": [slot_payload(s) for s in pricing.slots],
-        }
-
-
-class ForecastPipelineSensor(_PanelPayloadSensor):
-    """Diagnostic sensor — exposes full GenerationSeries for chart rendering."""
-
-    _attr_name = "sunSale Forecast"
-    _attr_icon = "mdi:solar-panel"
-
-    def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
-        """Initialise forecast pipeline diagnostic sensor."""
-        super().__init__(coordinator, entry, "forecast_pipeline")
-
-    @property
-    def native_value(self) -> float:
-        """Return total expected solar generation for today in kWh.
-
-        Returns:
-            Sum of expected_kwh across today's forecast slots, or 0.0 when unavailable.
-        """
-        gen: GenerationSeries | None = (self.coordinator.data or {}).get("forecast")
-        if not gen:
-            return 0.0
-        today = datetime.now(UTC).date()
-        return round(
-            sum(s.expected_kwh for s in gen.slots if s.start.date() == today),
-            2,
-        )
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return full forecast slot data and per-day totals.
-
-        Returns:
-            Dict with daily kWh totals and per-slot detail.
-        """
-        gen: GenerationSeries | None = (self.coordinator.data or {}).get("forecast")
-        if not gen:
-            return {}
-        price: PriceForecast | None = (self.coordinator.data or {}).get("price_forecast")
-        return {
-            **gen.daily_totals_kwh(4),
-            # Week-ahead price sits on the same day axis as the week-ahead
-            # generation above, so a consumer can read "how much will I make"
-            # against "how much will I generate" without a second lookup.
-            **(price.daily_price_stats(4) if price is not None else {}),
-            "slots": [
-                {
-                    "start": s.start.isoformat(),
-                    "end": s.end.isoformat(),
-                    "expected_kwh": round(s.expected_kwh, 4),
-                }
-                for s in gen.slots
-            ],
-        }
+        return {"slots": [slot_payload(s) for s in pricing.slots]}
 
 
 class PriceForecastSensor(_PanelPayloadSensor):
-    """Week-ahead price forecast — peak/trough bands and negative-price exposure.
+    """Week-ahead price forecast — daily peak and trough bands.
 
     The state is tomorrow's expected 4 h peak, because that is the nearest
     figure a hold-or-sell decision turns on; everything else (today through
-    d6, the trough bands, negative hours and the PV exposed to them) is in the
-    attributes. ``shape_days`` is published alongside so the forecast's own
-    maturity is visible: it counts the settled days the shape engine has
-    learned from, and a day the engine cannot yet speak for is absent from the
-    horizon rather than guessed.
+    d6 and the trough bands) is in the attributes. ``shape_days`` is published
+    alongside so the forecast's own maturity is visible: it counts the settled
+    days the shape engine has learned from, and a day the engine cannot yet
+    speak for is absent from the horizon rather than guessed.
     """
 
     _attr_name = "sunSale Price Forecast"
@@ -1184,56 +1097,6 @@ class PriceForecastSensor(_PanelPayloadSensor):
                 forecast.computed_at.isoformat()
                 if forecast.computed_at is not None else None
             ),
-        }
-
-
-class CalculationPipelineSensor(_PanelPayloadSensor):
-    """Diagnostic sensor — exposes CalculationResult (lockout windows, etc.)."""
-
-    _attr_name = "sunSale Calculation"
-    _attr_icon = "mdi:calculator"
-
-    def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
-        """Initialise calculation pipeline diagnostic sensor."""
-        super().__init__(coordinator, entry, "calculation_pipeline")
-
-    @property
-    def native_value(self) -> int:
-        """Return the number of active feed-in lockout windows.
-
-        Returns:
-            Count of lockout windows, or 0 when no calculation data is present.
-        """
-        calc: CalculationResult | None = (self.coordinator.data or {}).get("calculation")
-        return len(calc.feed_in_lockout_windows) if calc else 0
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return full calculation result including lockout windows and slot detail.
-
-        Returns:
-            Dict with computed_at, negative sale total, lockout windows, and per-slot data.
-        """
-        calc: CalculationResult | None = (self.coordinator.data or {}).get("calculation")
-        if not calc:
-            return {}
-        return {
-            "computed_at": calc.computed_at.isoformat(),
-            "total_negative_sale_kwh": round(calc.total_negative_sale_kwh, 4),
-            "feed_in_lockout_windows": [
-                {"start": w[0].isoformat(), "end": w[1].isoformat()}
-                for w in calc.feed_in_lockout_windows
-            ],
-            "slots": [
-                {
-                    "start": s.start.isoformat(),
-                    "end": s.end.isoformat(),
-                    "expected_solar_kwh": round(s.expected_solar_kwh, 4),
-                    "expected_solar_negative_sale_kwh": round(s.expected_solar_negative_sale_kwh, 4),
-                    "notes": list(s.notes),
-                }
-                for s in calc.slots
-            ],
         }
 
 
@@ -1429,21 +1292,28 @@ class MonthlyBillSensor(_PanelPayloadSensor):
 
     @property
     def last_reset(self) -> datetime:
-        """Return the start of the current calendar month in UTC.
+        """Return the start of the current local calendar month as a UTC instant.
+
+        The bill ledger and ``month_str`` are keyed by the local month, so the
+        statistics reset must turn at local midnight too.
 
         Returns:
-            Timezone-aware datetime for midnight on the 1st of the current month.
+            Timezone-aware UTC datetime of local midnight on the 1st of the month.
         """
-        now = datetime.now(UTC)
-        return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        local_tz = self._local_tz()
+        today = self._now().astimezone(local_tz).date()
+        return datetime(today.year, today.month, 1, tzinfo=local_tz).astimezone(UTC)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return bill breakdown: carry, yday-to-now, month, and per-slot detail.
+        """Return the bill breakdown the panel draws: totals and the live window's slots.
+
+        The slots cover local yesterday 00:00 to now, which is the panel's own
+        chart window, so nothing the panel does not draw is published.
 
         Returns:
             Dict with month_str, carry_eur, yday_to_now_eur, total_month_eur,
-            slot_count, computed_at, and per-slot import/export/cost data.
+            the previous month, and per-slot import/export/cost data.
         """
         result: MonthlyBillResult | None = (self.coordinator.data or {}).get("monthly_bill")
         if result is None:
@@ -1455,16 +1325,11 @@ class MonthlyBillSensor(_PanelPayloadSensor):
             "total_month_eur": round(result.total_month_eur, 4),
             "previous_month_str": result.previous_month_str,
             "previous_month_eur": round(result.previous_month_eur, 4),
-            "slot_count": len(result.slots),
-            "computed_at": result.computed_at.isoformat(),
             "slots": [
                 {
                     "start": s.start.isoformat(),
-                    "end": s.end.isoformat(),
                     "imported_kwh": round(s.imported_kwh, 4),
                     "exported_kwh": round(s.exported_kwh, 4),
-                    "buy_eur_kwh": round(s.buy_eur_kwh, 4),
-                    "sell_eur_kwh": round(s.sell_eur_kwh, 4),
                     "net_cost_eur": round(s.net_cost_eur, 6),
                 }
                 for s in result.slots
@@ -1491,15 +1356,6 @@ class _DailyCostSensorBase(_BaseSensor):
         """Return the current MonthlyBillResult, or None when unavailable."""
         return (self.coordinator.data or {}).get("monthly_bill")
 
-    def _local_tz(self):
-        """Return the configured local timezone, falling back to UTC.
-
-        Falls back when the coordinator config is not yet initialised (HA can
-        read ``last_reset`` before the first refresh completes).
-        """
-        cfg = getattr(self.coordinator, "_sun_sale_config", None)
-        return getattr(cfg, "local_tz", UTC) or UTC
-
     def _local_midnight_utc(self, days_ago: int) -> datetime:
         """Return the UTC instant of local midnight ``days_ago`` days back.
 
@@ -1510,7 +1366,7 @@ class _DailyCostSensorBase(_BaseSensor):
             Timezone-aware UTC datetime of that local midnight.
         """
         local_tz = self._local_tz()
-        d = datetime.now(UTC).astimezone(local_tz).date() - timedelta(days=days_ago)
+        d = self._now().astimezone(local_tz).date() - timedelta(days=days_ago)
         return datetime(d.year, d.month, d.day, tzinfo=local_tz).astimezone(UTC)
 
     @staticmethod

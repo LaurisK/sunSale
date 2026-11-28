@@ -17,11 +17,11 @@ from custom_components.sun_sale.contract.const import (
     DEFAULT_SOLIS_RC_TIMEOUT,
     DEFAULT_SOLIS_SELF_USE_SWITCH,
 )
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound import solis_entity_resolver as solis
 from custom_components.sun_sale.inbound.inverter_entity_resolver import (
     resolve_inverter_entities,
 )
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 
 
 def _hass_with_solis_entries(entries):

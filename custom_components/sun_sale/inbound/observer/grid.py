@@ -41,7 +41,7 @@ from ...contract.models import (
     SlotKwh,
     SunSaleConfig,
 )
-from ...ha_state import read_float_state
+from ...ha_state import read_energy_kwh
 from ..telemetry import (
     GenericCodec,
     HaTelemetryReader,
@@ -49,7 +49,7 @@ from ..telemetry import (
     resolve_bindings,
 )
 from .bake_in import baked_slots_by_date
-from .engine import ObservedSeriesEngine, Side
+from .engine import ObservedSeriesEngine, Side, day_start_utc
 
 # Side identifiers for the grid engine. Stable across the codebase —
 # referenced by the bake-in store, the integration check, and the debug view
@@ -190,7 +190,7 @@ class GridImportPowerObserver(_DirectionalPowerObserver):
     _directional_key = "grid_import_power"
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime,
+        self, hass: Any, config: SunSaleConfig, now: datetime,
     ) -> GridImportPowerReading | None:
         """DAG translator entry-point; delegates to ``_parse``."""
         return self._parse(hass, now)
@@ -205,7 +205,7 @@ class GridExportPowerObserver(_DirectionalPowerObserver):
     _directional_key = "grid_export_power"
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime,
+        self, hass: Any, config: SunSaleConfig, now: datetime,
     ) -> GridExportPowerReading | None:
         """DAG translator entry-point; delegates to ``_parse``."""
         return self._parse(hass, now)
@@ -245,7 +245,7 @@ class _DailyTotalKwhTranslator:
         """
         if now is None:
             now = datetime.now(UTC)
-        value = read_float_state(hass, self._entity_id)
+        value = read_energy_kwh(hass, self._entity_id)
         if value is None:
             return None
         return self.reading_cls(today_total_kwh=value, timestamp=now)
@@ -258,7 +258,7 @@ class GridImportTotalTranslator(_DailyTotalKwhTranslator):
     output_type = GridImportTodayReading
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> GridImportTodayReading | None:
         """DAG translator entry-point; delegates to _parse()."""
         return self._parse(hass, now)
@@ -271,7 +271,7 @@ class GridExportTotalTranslator(_DailyTotalKwhTranslator):
     output_type = GridExportTodayReading
 
     async def translate(
-        self, hass: Any, config: SunSaleConfig, raw_config: dict, now: datetime
+        self, hass: Any, config: SunSaleConfig, now: datetime
     ) -> GridExportTodayReading | None:
         """DAG translator entry-point; delegates to _parse()."""
         return self._parse(hass, now)
@@ -323,7 +323,7 @@ def build_observed_grid_series(
         return ObservedGridSeries(slots=(), computed_at=now)
 
     engine = build_grid_engine(local_tz=local_tz)
-    today_start = _day_start(now, local_tz)
+    today_start = day_start_utc(now, local_tz)
     yesterday_start = today_start - timedelta(days=1)
     two_days_ago_start = today_start - timedelta(days=2)
 
@@ -446,17 +446,3 @@ def _resolve_past_day(
     )
     return imp_slots, exp_slots
 
-
-def _day_start(t: datetime, local_tz: TzInfo) -> datetime:
-    """Return local midnight for t's local day, expressed as a UTC-aware datetime.
-
-    Args:
-        t: Any tz-aware datetime.
-        local_tz: Timezone defining "local midnight".
-
-    Returns:
-        UTC-aware datetime of local midnight on t's local date.
-    """
-    local_t = t.astimezone(local_tz)
-    local_midnight = local_t.replace(hour=0, minute=0, second=0, microsecond=0)
-    return local_midnight.astimezone(UTC)

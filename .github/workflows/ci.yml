@@ -32,9 +32,15 @@ jobs:
       # init, before conftest runs, which would shadow the stubs and change what
       # is under test. `textual` is required because test_baked_observed_check.py
       # imports through tools.integration_check, whose TUI (tools/checks/app.py)
-      # imports textual (rich comes in transitively).
+      # imports textual (rich comes in transitively). `holidays` (the integration's
+      # runtime requirement, manifest.json) and `pyyaml` are required because
+      # test_pricing_check, test_profitability_check, test_holiday_calendar and
+      # test_solis_modbus_contract `importorskip` them: without them those tests
+      # skip silently and the holiday-tariff selection is untested in CI. Keep
+      # this set equal to the test subset of requirements_dev.txt (all of it except
+      # pytest-homeassistant-custom-component).
       - name: Install test dependencies
-        run: pip install pytest pytest-asyncio pytest-cov textual
+        run: pip install pytest pytest-asyncio pytest-cov textual "holidays>=0.35" "pyyaml>=6.0"
       - name: Run test suite
         run: >-
           pytest -q

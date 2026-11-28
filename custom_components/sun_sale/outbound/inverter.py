@@ -22,18 +22,17 @@ state-read telemetry needed by the rest of the pipeline; their
 from __future__ import annotations
 
 import logging
-from enum import Enum
 
 from homeassistant.core import HomeAssistant
 
 from ..contract.models import (
     BatteryConfig,
+    InverterPlatform,
     Limit,
     StorageMode,
 )
 from ..ha_state import (
-    available_state,
-    normalize_energy_to_kwh,
+    read_energy_kwh,
     read_float_state,
     read_soc_fraction,
 )
@@ -46,36 +45,10 @@ from ..inbound.telemetry import (
     TelemetrySignal,
     resolve_bindings,
 )
+from .entity_control import EntityActuator
 from .storage_mode_specs import StorageModeSpec
 
 _LOGGER = logging.getLogger(__name__)
-
-
-class InverterPlatform(Enum):
-    """Supported HA inverter integrations.
-
-    ``SOLIS`` has the original register-level write path (``InverterController``
-    + ``SolisDriver``). ``HUAWEI_SOLAR``, ``SOLAX``, ``SUNGROW``, ``GOODWE`` and
-    ``DEYE`` have entity-driven control drivers built on
-    ``outbound/entity_control.py`` — implemented but **untested against
-    hardware** (see each ``*_driver.py`` module's observations). ``FRONIUS``,
-    ``SMA`` and ``KOSTAL`` are stubs carrying implementation notes only (their
-    HA integrations are read-only or need raw-Modbus plumbing the driver layer
-    does not yet have). The remaining values expose telemetry with a no-op
-    ``apply_mode``.
-    """
-
-    HUAWEI_SOLAR = "huawei_solar"
-    SOLAREDGE = "solaredge"
-    GOODWE = "goodwe"
-    SOLIS = "solis_modbus"
-    SOLAX = "solax_modbus"
-    SUNGROW = "sungrow"
-    DEYE = "deye"
-    FRONIUS = "fronius"
-    SMA = "sma"
-    KOSTAL = "kostal_plenticore"
-    GENERIC = "generic"
 
 
 # Tolerance (amps / watts) below which a number write is treated as a no-op.
@@ -165,12 +138,9 @@ class InverterController:
         self._platform = platform
         self._entity_ids = entity_ids
         self._battery_config = battery_config
-        # Shared idempotent number/select write path. Imported lazily because
-        # ``entity_control`` imports ``InverterPlatform`` from this module — a
-        # top-level import here would close the cycle. ``log_prefix="inverter"``
+        # Shared idempotent number/select write path. ``log_prefix="inverter"``
         # keeps this controller's register-level diagnostics on their historical
         # "inverter:" tag.
-        from .entity_control import EntityActuator
         self._actuator = EntityActuator(hass, entity_ids, log_prefix="inverter")
         # Platform telemetry codec — the single source of truth for the
         # battery / grid sign conventions. The controller is the platform
@@ -239,7 +209,7 @@ class InverterController:
         Returns:
             Cumulative charge energy in kWh, or None when unavailable.
         """
-        return self._read_energy_kwh_optional("battery_charge_energy_today")
+        return read_energy_kwh(self._hass, self._entity_ids.get("battery_charge_energy_today", ""))
 
     def get_battery_discharge_energy_today(self) -> float | None:
         """Return today's cumulative battery discharge energy in kWh, or None.
@@ -250,7 +220,7 @@ class InverterController:
         Returns:
             Cumulative discharge energy in kWh, or None when unavailable.
         """
-        return self._read_energy_kwh_optional("battery_discharge_energy_today")
+        return read_energy_kwh(self._hass, self._entity_ids.get("battery_discharge_energy_today", ""))
 
     def get_grid_power(self) -> float:
         """Return grid power in kW (positive = importing). 0.0 when unavailable.
@@ -650,27 +620,3 @@ class InverterController:
             Parsed float, or ``None``.
         """
         return read_float_state(self._hass, self._entity_ids.get(key, ""))
-
-    def _read_energy_kwh_optional(self, key: str) -> float | None:
-        """Read a cumulative-energy entity and normalise to kWh, or None.
-
-        For energy counters an empty or
-        unrecognised unit is treated as kWh (the canonical internal unit); a
-        ``Wh`` / ``MWh`` sensor is rescaled. Returns None when the entity is
-        unmapped, unavailable, or non-numeric.
-
-        Args:
-            key: Entity-ID map key (e.g. "battery_charge_energy_today").
-
-        Returns:
-            Cumulative energy in kWh, or None when unavailable.
-        """
-        state = available_state(self._hass, self._entity_ids.get(key, ""))
-        if state is None:
-            return None
-        try:
-            value = float(state.state)
-        except (TypeError, ValueError):
-            return None
-        unit = str(state.attributes.get("unit_of_measurement") or "").strip()
-        return normalize_energy_to_kwh(value, unit)

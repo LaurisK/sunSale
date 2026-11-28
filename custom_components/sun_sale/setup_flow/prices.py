@@ -303,6 +303,24 @@ def weather_label(entity: DetectedWeather) -> str:
     return f"{label} — in use now" if entity.auto else label
 
 
+def weather_choice_default(d: dict, detected: list[DetectedWeather]) -> str:
+    """Return the row the price-forecast page pre-selects.
+
+    Args:
+        d: Existing config/options dict.
+        detected: The weather entities on this system.
+
+    Returns:
+        ``NONE`` for a stored empty string — the user's explicit off, which must
+        survive re-opening the page — else the stored entity, else the one the
+        translator auto-detects (absent or None means auto-detect), else ``NONE``.
+    """
+    stored = d.get(CONF_WEATHER_ENTITY)
+    if stored == "":
+        return NONE
+    return str(stored) if stored else next((e.entity_id for e in detected if e.auto), NONE)
+
+
 def price_forecast_schema(d: dict, detected: list[DetectedWeather]) -> vol.Schema:
     """Build the price-forecast schema: which weather entity the model reads.
 
@@ -326,11 +344,7 @@ def price_forecast_schema(d: dict, detected: list[DetectedWeather]) -> vol.Schem
     known = {entity.entity_id for entity in detected}
     if stored and stored not in known:
         rows.append({"value": stored, "label": f"{stored} (picked by hand)"})
-    default = stored or next((entity.entity_id for entity in detected if entity.auto), NONE)
-    if CONF_WEATHER_ENTITY in d and not stored:
-        # Stored empty means the user turned the weather correction off; that
-        # must survive re-opening the page, so it is not re-filled from detection.
-        default = NONE
+    default = weather_choice_default(d, detected)
     selector = detected_selector(rows, none="None — predict from this install's own history only")
     return vol.Schema({vol.Required(CONF_WEATHER_ENTITY, default=default): selector})
 

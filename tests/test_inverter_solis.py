@@ -7,13 +7,11 @@ import pytest
 
 from custom_components.sun_sale.contract.models import (
     BatteryConfig,
+    InverterPlatform,
     StorageMode,
 )
 from custom_components.sun_sale.ha_state import normalize_power_to_kw
-from custom_components.sun_sale.outbound.inverter import (
-    InverterController,
-    InverterPlatform,
-)
+from custom_components.sun_sale.outbound.inverter import InverterController
 from custom_components.sun_sale.outbound.storage_mode_specs import build_specs
 
 # ---------------------------------------------------------------------------

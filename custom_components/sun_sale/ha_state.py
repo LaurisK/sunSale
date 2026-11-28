@@ -95,6 +95,18 @@ def normalize_energy_to_kwh(value: float, unit: str) -> float:
     return value * _ENERGY_UNIT_SCALERS.get(unit.strip(), 1.0)
 
 
+def is_usable_state(raw: Any) -> bool:
+    """Return whether a raw HA state string carries a reading.
+
+    Args:
+        raw: A state's ``state`` value (or a recorder row's).
+
+    Returns:
+        False for None and the ``unavailable`` / ``unknown`` / blank sentinels.
+    """
+    return raw is not None and raw not in _UNUSABLE_STATES
+
+
 def available_state(hass: Any, entity_id: str) -> State | None:
     """Return the entity's HA ``State`` when it carries a usable value.
 
@@ -115,7 +127,7 @@ def available_state(hass: Any, entity_id: str) -> State | None:
     if not entity_id:
         return None
     state = hass.states.get(entity_id)
-    if state is None or state.state in _UNUSABLE_STATES:
+    if state is None or not is_usable_state(state.state):
         return None
     return state
 
@@ -186,6 +198,32 @@ def read_power_kw(
                 return None
     unit = str((state.attributes or {}).get("unit_of_measurement") or "").strip()
     return normalize_power_to_kw(value, unit)
+
+
+def read_energy_kwh(hass: Any, entity_id: str) -> float | None:
+    """Read a cumulative-energy sensor and normalise it to kWh.
+
+    Reads the sensor's ``unit_of_measurement`` and rescales to kWh (Wh → /1000,
+    MWh → ×1000, kWh / missing → as-is), since vendors are inconsistent about
+    the published unit.
+
+    Args:
+        hass: Home Assistant instance.
+        entity_id: Entity ID of the energy counter; empty yields ``None``.
+
+    Returns:
+        Energy in kWh, or ``None`` when the entity is unmapped, unavailable or
+        non-numeric.
+    """
+    state = available_state(hass, entity_id)
+    if state is None:
+        return None
+    try:
+        value = float(state.state)
+    except (TypeError, ValueError):
+        return None
+    unit = str((state.attributes or {}).get("unit_of_measurement") or "").strip()
+    return normalize_energy_to_kwh(value, unit)
 
 
 def read_soc_fraction(hass: Any, entity_id: str) -> float | None:

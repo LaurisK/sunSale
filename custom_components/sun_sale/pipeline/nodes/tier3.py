@@ -4,9 +4,6 @@ from __future__ import annotations
 import logging
 
 from ...contract.models import (
-    BaseLoadProfile,
-    BatteryState,
-    BatteryStatus,
     CalculationResult,
     ForecastErrorSeries,
     GenerationSeries,
@@ -76,64 +73,44 @@ class MonthlyBillNode(DagNode):
         return result
 
 
-class LockoutNode(DagNode):
-    """Detect feed-in lockout windows and per-slot flags → CalculationResult."""
+class CalculationNode(DagNode):
+    """Attribute the expected solar energy to each plannable price slot → CalculationResult."""
 
     output_type = CalculationResult
-    consumes = [PriceSeries, GenerationSeries, BatteryState]
+    consumes = [PriceSeries, GenerationSeries]
 
     async def _compute(self, ctx: NodeContext) -> CalculationResult:
-        """Detect feed-in lockout windows and per-slot solar attribution."""
-        price_series = ctx.require(PriceSeries)
-        generation = ctx.require(GenerationSeries)
-        battery_state = ctx.require(BatteryState)
-
-        result = calculation.calculate(
-            prices=price_series,
-            generation=generation,
-            battery_state=battery_state,
+        """Build the per-slot solar attribution the schedule plans over."""
+        return calculation.calculate(
+            prices=ctx.require(PriceSeries),
+            generation=ctx.require(GenerationSeries),
             now=ctx.now,
         )
-        return result
 
 
 class PriceForecastNode(DagNode):
     """Week-ahead daily price statistics → PriceForecast.
 
-    Settled auction days are reported verbatim; the rest are predicted from the
-    install's own day-class climatology, corrected by a weather model only in
-    proportion to that model's measured out-of-sample skill. ``PriceCurveHistory``
-    and ``WeatherForecastData`` are primaries read via ``ctx.get`` — both are
-    optional, and the forecast degrades rather than failing when either is
-    absent (a fresh install has no history; an install with no weather
-    integration has no weather).
-
-    ``BatteryStatus`` and ``BaseLoadProfile`` size the headroom used to split
-    each day's negative-price generation into what the site could absorb and
-    what it cannot. Without a battery size the split is left unreported rather
-    than guessed.
+    Settled auction days are reported verbatim; the rest are predicted by the
+    online shape engine from its learned state and the daily weather forecast.
+    ``PriceCurveHistory`` and ``WeatherForecastData`` are primaries read via
+    ``ctx.get`` — both are optional, and the forecast degrades rather than
+    failing when either is absent (a fresh install has no history; an install
+    with no weather integration has no weather).
     """
 
     output_type = PriceForecast
-    consumes = [PriceSeries, GenerationSeries]
-    # Battery size and baseload only refine the absorbable/surplus split; a
-    # forecast without them is still complete, so neither gates readiness.
-    consumes_optional = [BatteryStatus, BaseLoadProfile]
+    consumes = [PriceSeries]
 
     async def _compute(self, ctx: NodeContext) -> PriceForecast:
         """Build the week-ahead price forecast for the configured horizon."""
-        battery = ctx.get(BatteryStatus)
         history = ctx.get(PriceCurveHistory)
         return price_forecast_module.compute_price_forecast(
             price_series=ctx.require(PriceSeries),
             history=history,
             weather=ctx.get(WeatherForecastData),
-            generation=ctx.require(GenerationSeries),
-            negative_threshold_eur_kwh=price_forecast_module.export_break_even(ctx.config.tariff),
             now=ctx.now,
             local_tz=ctx.config.local_tz,
-            battery_capacity_kwh=battery.total_capacity_kwh if battery else None,
-            base_load=ctx.get(BaseLoadProfile),
             shape_state=history.shape_state if history is not None else None,
             latitude=ctx.config.latitude,
             longitude=ctx.config.longitude,

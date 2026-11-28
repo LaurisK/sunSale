@@ -48,7 +48,7 @@ Known gaps / weak spots
 """
 from __future__ import annotations
 
-from ..contract.models import BatteryConfig, StorageMode
+from ..contract.models import BatteryConfig, InverterPlatform, StorageMode
 from .entity_control import (
     ControlPlan,
     EntityControlDriver,
@@ -56,7 +56,6 @@ from .entity_control import (
     InverterContext,
     number_write,
 )
-from .inverter import InverterPlatform
 
 _EMS_SELF = "Self-consumption mode (default)"
 _EMS_FORCED = "Forced mode"

@@ -55,7 +55,7 @@ Known gaps / weak spots
 """
 from __future__ import annotations
 
-from ..contract.models import BatteryConfig, StorageMode
+from ..contract.models import BatteryConfig, InverterPlatform, StorageMode
 from .entity_control import (
     ControlPlan,
     EntityControlDriver,
@@ -64,7 +64,6 @@ from .entity_control import (
     ServiceWrite,
     number_write,
 )
-from .inverter import InverterPlatform
 
 # Working-mode select option labels (CONFIRM on hardware — locale-dependent).
 _WM_SELF_CONSUMPTION = "Maximise Self Consumption"

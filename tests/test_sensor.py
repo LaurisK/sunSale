@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 from custom_components.sun_sale.contract.models import (
     BillSlot,
@@ -21,6 +22,7 @@ from custom_components.sun_sale.sensor import (
     DegradationCostSensor,
     EstimatedCapacitySensor,
     ExpectedProfitSensor,
+    MonthlyBillSensor,
     NextActionSensor,
     YesterdayCostSensor,
 )
@@ -136,7 +138,7 @@ def test_expected_profit_sums_today_slots():
                          mode=StorageMode.SelfUse, power_kw=0, expected_soc_after=0.5,
                          expected_profit_eur=0.20, reason="")
     schedule = make_schedule([slot1, slot2])
-    sensor = ExpectedProfitSensor(make_coord({"schedule": schedule}), make_entry())
+    sensor = ExpectedProfitSensor(_coord_with_local_tz({"schedule": schedule}), make_entry())
     assert abs(sensor.native_value - 0.30) < 1e-6
 
 
@@ -642,7 +644,56 @@ def test_pricing_sensor_flags_forecast_filled_slots():
     ).extra_state_attributes
 
     assert len(attrs["slots"]) == 8
-    assert attrs["priced_slot_count"] == 4
-    assert attrs["forecast_slot_count"] == 4
     assert "forecast" not in attrs["slots"][0]
     assert attrs["slots"][4]["forecast"] is True
+
+
+# ---------------------------------------------------------------------------
+# Local-day boundaries: the sensors agree with the rest of sunSale on "today"
+# ---------------------------------------------------------------------------
+
+_VILNIUS = ZoneInfo("Europe/Vilnius")  # UTC+3 in summer, UTC+2 in winter
+
+
+def _frozen(sensor, instant: datetime):
+    """Pin the sensor's clock to ``instant`` (UTC)."""
+    sensor._now = lambda: instant
+    return sensor
+
+
+def _slot_at(start: datetime, profit: float) -> ScheduleSlot:
+    return ScheduleSlot(
+        start=start, end=start + timedelta(hours=1), mode=StorageMode.SelfUse,
+        power_kw=0, expected_soc_after=0.5, expected_profit_eur=profit, reason="",
+    )
+
+
+def test_expected_profit_counts_the_local_day_not_the_utc_day():
+    """At 01:30 local (22:30 UTC the day before) today's slots start at local midnight."""
+    coord = _coord_with_local_tz({})
+    coord._sun_sale_config.local_tz = _VILNIUS
+    # Local 2026-07-11 01:30 is 2026-07-10 22:30 UTC.
+    now = datetime(2026, 7, 10, 22, 30, tzinfo=UTC)
+    before_local_midnight = datetime(2026, 7, 10, 20, 0, tzinfo=UTC)   # local 23:00 on the 10th
+    after_local_midnight = datetime(2026, 7, 10, 21, 0, tzinfo=UTC)    # local 00:00 on the 11th
+    coord.data = {"schedule": make_schedule([
+        _slot_at(before_local_midnight, 5.0),
+        _slot_at(after_local_midnight, 0.25),
+    ])}
+
+    sensor = _frozen(ExpectedProfitSensor(coord, make_entry()), now)
+
+    assert sensor.native_value == 0.25
+
+
+def test_monthly_bill_last_reset_is_the_local_month_start():
+    """The bill resets when the local month turns, not three hours later at UTC midnight."""
+    coord = _coord_with_local_tz({})
+    coord._sun_sale_config.local_tz = _VILNIUS
+    # Local 2026-08-01 01:00 is still 2026-07-31 22:00 UTC.
+    now = datetime(2026, 7, 31, 22, 0, tzinfo=UTC)
+
+    sensor = _frozen(MonthlyBillSensor(coord, make_entry()), now)
+
+    # Local August 1st 00:00 is July 31st 21:00 UTC.
+    assert sensor.last_reset == datetime(2026, 7, 31, 21, 0, tzinfo=UTC)

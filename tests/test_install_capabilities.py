@@ -39,6 +39,7 @@ from custom_components.sun_sale.contract.install_capabilities import (
     INSTALL_CAPABILITY_KEYS,
     resolve_install_capabilities,
 )
+from custom_components.sun_sale.contract.models import InverterPlatform
 from custom_components.sun_sale.inbound.pricing import (
     AmberTranslator,
     EntsoeTranslator,
@@ -48,7 +49,6 @@ from custom_components.sun_sale.inbound.pricing import (
 )
 from custom_components.sun_sale.orchestration import persistent_store
 from custom_components.sun_sale.orchestration.coordinator import SunSaleCoordinator
-from custom_components.sun_sale.outbound.inverter import InverterPlatform
 
 _PRICE_TRANSLATORS = (
     NordpoolTranslator,

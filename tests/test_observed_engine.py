@@ -1,8 +1,11 @@
 """Tests for inbound/observer/engine.py — pure Python, no HA required."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from custom_components.sun_sale.contract.models import SlotKwh
 from custom_components.sun_sale.inbound.observer.engine import (
@@ -100,14 +103,14 @@ def test_build_window_single_sample_in_slot() -> None:
     assert out["generation"][1].kwh == 0.0
 
 
-def test_build_window_multiple_samples_average_to_mean_kw() -> None:
-    """Three samples 1, 2, 3 kW in same slot → mean 2 kW × 1 h = 2.0 kWh."""
+def test_build_window_evenly_spaced_samples_average_to_their_mean_kw() -> None:
+    """Samples 1, 2, 3 kW each held 10 min, then 10 min to slot end -> 2 kW x 1 h."""
     engine = ObservedSeriesEngine([_gen_side()], local_tz=UTC)
     slots = _hourly_slots(NOW, 1)
     samples = [
-        _PowerSample(NOW + timedelta(minutes=10), kw=1.0),
-        _PowerSample(NOW + timedelta(minutes=30), kw=2.0),
-        _PowerSample(NOW + timedelta(minutes=50), kw=3.0),
+        _PowerSample(NOW + timedelta(minutes=0), kw=1.0),
+        _PowerSample(NOW + timedelta(minutes=20), kw=2.0),
+        _PowerSample(NOW + timedelta(minutes=40), kw=3.0),
     ]
     out = engine.build_slots_for_window(
         samples_by_side={"generation": samples},
@@ -135,6 +138,128 @@ def test_build_window_clamps_slot_end_to_window_end() -> None:
     )
     # 4 kW mean × 0.5 h = 2.0 kWh
     assert out["generation"][0].kwh == 2.0
+
+
+# --- Time weighting: each sample holds until the next one -------------------
+
+QUARTER = timedelta(minutes=15)
+
+
+def _one_slot_engine() -> ObservedSeriesEngine:
+    """Engine with the single generation side, UTC."""
+    return ObservedSeriesEngine([_gen_side()], local_tz=UTC)
+
+
+def _quarter_kwh(engine: ObservedSeriesEngine, samples: list[_PowerSample]) -> float:
+    """Return the energy of the first quarter-hour slot at NOW for ``samples``."""
+    out = engine.build_slots_for_window(
+        samples_by_side={"generation": samples},
+        price_slots=[_Slot(NOW, NOW + QUARTER)],
+        window_start=NOW,
+        window_end=NOW + timedelta(hours=1),
+    )
+    return out["generation"][0].kwh
+
+
+def test_build_window_value_held_long_outweighs_a_burst_of_changes() -> None:
+    """10 kW held 14 min, then ten 0.1 kW changes in the last minute -> time-weighted 2.335 kWh."""
+    engine = _one_slot_engine()
+    samples = [_PowerSample(NOW, kw=10.0)] + [
+        _PowerSample(NOW + timedelta(minutes=14, seconds=6 * k), kw=0.1) for k in range(10)
+    ]
+    # (10 kW x 14 min + 0.1 kW x 1 min) / 15 min x 0.25 h
+    assert _quarter_kwh(engine, samples) == pytest.approx(2.335, abs=1e-4)
+
+
+def test_build_window_sample_before_slot_start_is_carried_in() -> None:
+    """The value in force at slot start counts until the slot's first sample."""
+    engine = _one_slot_engine()
+    samples = [
+        _PowerSample(NOW - timedelta(minutes=7), kw=4.0),
+        _PowerSample(NOW + timedelta(minutes=5), kw=8.0),
+    ]
+    # 4 kW for 5 min, 8 kW for 10 min -> (20 + 80) / 15 = 6.667 kW x 0.25 h
+    assert _quarter_kwh(engine, samples) == pytest.approx(100 / 15 * 0.25, abs=1e-5)
+
+
+def test_build_window_sample_older_than_a_slot_is_not_carried_in() -> None:
+    """A value last reported more than a slot before the slot start is not known to still hold."""
+    engine = _one_slot_engine()
+    samples = [
+        _PowerSample(NOW - timedelta(minutes=16), kw=9.0),
+        _PowerSample(NOW + timedelta(minutes=5), kw=2.0),
+    ]
+    # Only the 2 kW sample counts: it holds 10 min of the 10 covered -> 2 kW x 0.25 h
+    assert _quarter_kwh(engine, samples) == pytest.approx(0.5, abs=1e-5)
+
+
+def test_build_window_without_carry_in_averages_over_the_sampled_span() -> None:
+    """With nothing before the slot, only the time from the first sample on is weighed."""
+    engine = _one_slot_engine()
+    samples = [
+        _PowerSample(NOW + timedelta(minutes=5), kw=2.0),
+        _PowerSample(NOW + timedelta(minutes=13), kw=6.0),
+    ]
+    # 2 kW for 8 min, 6 kW for 2 min -> 2.8 kW over the 10 min covered x 0.25 h
+    assert _quarter_kwh(engine, samples) == pytest.approx(0.7, abs=1e-5)
+
+
+def test_build_window_slot_without_samples_is_zero_even_with_an_earlier_sample() -> None:
+    """A carried-in value alone does not make energy: no sample inside the slot -> 0.0."""
+    engine = _one_slot_engine()
+    samples = [_PowerSample(NOW - timedelta(minutes=30), kw=9.0)]
+    assert _quarter_kwh(engine, samples) == 0.0
+
+
+def test_build_window_last_sample_holds_to_the_clamped_window_end() -> None:
+    """In the in-progress slot the newest sample holds up to window_end, not to the slot end."""
+    engine = _one_slot_engine()
+    samples = [
+        _PowerSample(NOW + timedelta(minutes=5), kw=4.0),
+        _PowerSample(NOW + timedelta(minutes=10), kw=2.0),
+    ]
+    out = engine.build_slots_for_window(
+        samples_by_side={"generation": samples},
+        price_slots=[_Slot(NOW, NOW + timedelta(hours=1))],
+        window_start=NOW,
+        window_end=NOW + timedelta(minutes=30),
+    )
+    # 4 kW for 5 min, 2 kW for 20 min -> (20 + 40) / 25 = 2.4 kW x 0.5 h
+    assert out["generation"][0].kwh == pytest.approx(1.2, abs=1e-5)
+
+
+def test_build_window_unsorted_samples_give_the_same_energy_as_sorted() -> None:
+    """The result does not depend on the order the samples arrive in."""
+    engine = _one_slot_engine()
+    samples = [
+        _PowerSample(NOW - timedelta(minutes=7), kw=4.0),
+        _PowerSample(NOW + timedelta(minutes=5), kw=8.0),
+        _PowerSample(NOW + timedelta(minutes=12), kw=1.0),
+    ]
+    assert _quarter_kwh(engine, list(reversed(samples))) == _quarter_kwh(engine, samples)
+
+
+def test_build_window_per_tick_samples_stay_close_to_the_plain_mean() -> None:
+    """Near-uniform 5-minute samples (the coarse per-tick path) barely change under weighting."""
+    engine = _one_slot_engine()
+    # A day of 5-minute samples on a smooth solar-like bell, 0..6 kW.
+    samples = [
+        _PowerSample(NOW + timedelta(minutes=5 * i), kw=6.0 * math.sin(math.pi * i / 288) ** 2)
+        for i in range(288)
+    ]
+    slots = [_Slot(NOW + QUARTER * i, NOW + QUARTER * (i + 1)) for i in range(96)]
+    out = engine.build_slots_for_window(
+        samples_by_side={"generation": samples},
+        price_slots=slots,
+        window_start=NOW,
+        window_end=NOW + timedelta(days=1),
+    )["generation"]
+    plain_means_kwh = [
+        sum(s.kw for s in samples[3 * i:3 * i + 3]) / 3 * 0.25 for i in range(96)
+    ]
+    assert sum(s.kwh for s in out) == pytest.approx(sum(plain_means_kwh), rel=0.01)
+    for weighted, plain in zip(out, plain_means_kwh, strict=True):
+        assert weighted.kwh == pytest.approx(plain, abs=0.06)
 
 
 def test_build_window_drops_slots_outside_window() -> None:
@@ -206,8 +331,8 @@ def test_build_window_negative_extract_clamped_to_zero() -> None:
     engine = ObservedSeriesEngine([_gen_side()], local_tz=UTC)
     slots = _hourly_slots(NOW, 1)
     samples = [
-        _PowerSample(NOW + timedelta(minutes=15), kw=-5.0),  # negative → 0
-        _PowerSample(NOW + timedelta(minutes=45), kw=4.0),
+        _PowerSample(NOW, kw=-5.0),  # negative → 0, held 30 min
+        _PowerSample(NOW + timedelta(minutes=30), kw=4.0),  # held 30 min
     ]
     out = engine.build_slots_for_window(
         samples_by_side={"generation": samples},
@@ -215,7 +340,7 @@ def test_build_window_negative_extract_clamped_to_zero() -> None:
         window_start=NOW,
         window_end=NOW + timedelta(hours=1),
     )
-    # mean = (0 + 4) / 2 = 2 kW → 2.0 kWh
+    # (0 kW x 30 min + 4 kW x 30 min) / 60 min = 2 kW → 2.0 kWh
     assert out["generation"][0].kwh == 2.0
 
 

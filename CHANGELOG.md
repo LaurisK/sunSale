@@ -10,20 +10,196 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Added
+- **The panel serves its chart library from the integration.** ECharts 5.5.1 is
+  bundled with sunSale instead of loaded from the jsdelivr CDN, so the charts draw
+  without internet access, and a failed load is retried every 15 s.
+- **A second sunSale entry is refused for an inverter another entry already
+  controls.** Two entries dispatching to one inverter fight over its registers. The
+  check compares the vendor integration entry; a manually mapped set of entities is
+  not checked, and an existing entry stays editable.
+- **The manual Solis form has the remote-control grid-adjustment select and
+  timeout.** Both can be set by hand when the entities are not auto-detected.
+
+### Changed
+- **The schedule solve no longer stalls Home Assistant.** The planner's 0.2–0.6 s
+  of CPU per cycle runs in a worker thread instead of on the event loop. It is
+  also about 35 % faster with the discharge gate, feed-in floor and precharge on
+  (passes now share the per-slot simulation results); plans are unchanged.
+- **Three stores are no longer rewritten every cycle with identical content.** The
+  yesterday/today price and solar buckets (about 38 KB per write), the monthly bill
+  ledger and the daily price peaks are saved only when their value changes.
+- **The dashboard, monthly-bill and pricing sensors publish only what the panel
+  reads.** The dashboard drops `generated_at`, `battery_power_kw`,
+  `solar_energy_entity_id` and `inverter_mode_now`, and the per-slot `forecast_w`,
+  predicted-price `spot_eur_kwh` and price-error `error_eur_kwh`; the monthly bill
+  drops `slot_count`, `computed_at` and each slot's `end`, `buy_eur_kwh` and
+  `sell_eur_kwh`; the pricing sensor drops `resolution_s`, `computed_at`,
+  `negative_sell_count`, `priced_slot_count`, `forecast_slot_count`, `min_buy`,
+  `max_buy`, `min_sell`, `max_sell` and each slot's `end` and `spot_eur_kwh`. About
+  8 KB of the dashboard, 15 KB of the bill (192 slots) and 6 KB of the pricing
+  sensor no longer go to the recorder-excluded state and every open browser on each
+  write.
+- **The planner knobs live in one object.** The switches and numbers write one
+  `ScheduleKnobs` instance on the coordinator, with defaults from one place; a
+  misspelt knob name now fails instead of silently doing nothing. Entity ids and
+  behaviour are unchanged, and restored states land as before.
+- **The expected-profit sensor and the monthly bill's `last_reset` follow the local
+  day and month.** They used the UTC date, so between local midnight and 02:00-03:00
+  the profit figure covered the previous day, and the bill's statistics reset up to
+  three hours after the local month turned. At the update the bill's reset moves once
+  from the UTC to the local month start, so Home Assistant's long-term statistics may
+  count the month-to-date bill once more at that moment; the sensor's own state is
+  right, and later months reset on the local month start.
+- **A deleted sunSale entry takes its store files with it** (all stored histories, the
+  learned capacity and the running averages); they used to stay in `.storage`.
+
+### Fixed
+- **The week-ahead price forecast used a solar profile shifted by the UTC offset.**
+  The sun's elevation for each local hour was computed as if the clock showed UTC, so
+  the solar curve sat 2 h (winter) or 3 h (summer) off in Lithuania. The learned price
+  shape was trained on that curve and retrains once from the stored price history on
+  the first start after the update.
+- **The panel tooltip no longer shows "24:15" after midnight.** In some browser
+  languages the hour after midnight read as hour 24.
+- **The manual-mapping forms for Huawei, SolaX, Sungrow, GoodWe and Deye show
+  readable labels** instead of the raw field keys.
+- **A failed start no longer leaves a second coordinator running.** The state-change
+  listeners and the cycle tick were armed before the stores loaded and nothing shut
+  them down when setup failed or the first refresh was retried, so each retry added a
+  live coordinator cycling against the same inverter and files. They are armed last,
+  and any failure after the coordinator starts shuts it down.
+- **A store file in a shape this release cannot decode no longer stops sunSale from
+  loading.** The entry used to stay in a setup error until the file was deleted by
+  hand. Such a store now starts empty with a warning in the log, and a copy of the
+  payload is kept beside it (`<name>_rejected`) so a downgrade can restore it; a bad
+  row inside a stored list is dropped (and counted in a warning) instead of taking the
+  whole list with it. A file the system cannot read at all (an I/O error) is not
+  treated as empty: setup is retried and the file is left alone.
+- **Deleting an entry within 30 seconds of a cycle no longer brings its store files
+  back,** and reloading the entry no longer loses the last 30 seconds of saved state.
+  Unloading now writes the saves still waiting.
+- **A manual refresh no longer overlaps a running cycle.** The refresh service and the
+  start-up refresh waited for nothing, so two cycles could run on the same stores and
+  inverter at once; they now wait for the running cycle. A slot boundary that falls
+  inside a running cycle is served by one more cycle right after it, instead of
+  waiting for the tick five minutes later.
+- **Unloading or reloading the entry waits for a cycle that is running** (up to 30 s)
+  and stops it before it dispatches or saves. A cycle that was mid-way at unload used
+  to carry on afterwards, restart the inverter's remote-control keep-alive against a
+  plan the reloaded entry no longer held, and re-arm store writes after the flush.
+- **Unload and failed setup retries no longer rewrite every store file.** Only a store
+  with a save still pending is written; each unload used to write all stores twice, and
+  a setup stuck on an unreadable store rewrote the files loaded before it on every
+  retry. The retry message now names the unreadable store and the cause.
+- **A failed setup no longer leaves the sidebar panel or the update and start-up
+  listeners behind.**
+- **An inverter whose sunSale entry switched platform is no longer counted as held
+  by that entry.** The duplicate-inverter check ignored which platform the other
+  entry uses, so the vendor key it kept from its old platform could refuse the same
+  inverter for a second entry.
+- **Saving the price-forecast page with no weather integration installed no longer
+  turns the weather correction off for good.** Only picking "None" while weather
+  entities exist does. A weather entity added later is picked up automatically. An
+  "off" that an old release stored from the empty picker is healed by confirming the
+  price-forecast page again while no weather entity exists (the empty picker); once a
+  weather entity exists, pick it on that page instead.
+- **The planner's base-load profile weights each hour by time.** It averaged the
+  recorder's change-only rows per hour, so a burst of changes outweighed a value that
+  stayed put (a test hour came out at 2.96 kWh against 0.75 kWh true). Hours are also
+  judged complete by the time they cover, not by how many rows fell in them.
+- **An empty price feed no longer doubles the slot length when a stored slot is
+  missing;** the most common spacing is used.
+- **The panel chart redraws at least every quarter hour,** also when nothing else on
+  the dashboard changed (a prices-only install kept a stale now-line and bill line).
+- **A setup failure after the panel registration no longer leaves the platforms set
+  up** (the retry was refused until Home Assistant restarted); the platforms are
+  forwarded last.
+- **The deep check of the forecast no longer compares against an empty "yesterday".**
+  The debug view's stored-yesterday input read attributes that no longer existed.
+- **The price forecast no longer loses its memory at every local midnight.** The first
+  cycle of each day rebuilt the stored price history and dropped the frozen
+  prediction, the banked forecast-vs-actual errors and the learned shape state. The
+  error chart lost its history, the forecast's confidence restarted from 1.0, the
+  shape was relearned from the whole stored history, and a feed outage at midnight
+  left no forecast to fill the day's unpriced slots.
+- **A fresh install that starts on a weekend no longer predicts a free Monday.** A
+  day type the forecast had not yet seen read as all zeros (0 EUR/kWh for 24 hours),
+  which the planner took as free energy; it now borrows the first day type it has
+  learned (workday, then Saturday, then Sunday).
+- **The running bill no longer dips and jumps every quarter-hour.** The slot in
+  progress was scaled down a second time (1.0 kWh imported in the first 10 minutes
+  of a quarter-hour was billed as 0.667 kWh); today's cost, yesterday-to-now and
+  the month total now count the energy observed so far in that slot.
+- **The forecast-error strip no longer draws a spurious bar on the current slot.**
+  The slot in progress was graded on its partial observation against its full
+  forecast; it is now shown as pending until it ends, and stays out of the
+  accuracy statistics until then.
+- **A day with no priced slot no longer reads as the cheapest day.** During a price
+  feed outage (or before the first fetch) the profitability score was 0.0, which
+  applied the largest end-of-horizon charge-holding bias; it is now "no score", the
+  neutral bias.
+- **"No weather" on the price-forecast page now stays off.** The week-ahead price
+  forecast still auto-detected a weather entity after "None" was picked; an install
+  that never visited the page still auto-detects.
+- **Observed generation, grid, consumption and losses per slot are time-weighted.**
+  A value held for most of a quarter-hour now counts for as long as it was held,
+  instead of once per recorded change (a burst of tiny changes used to outweigh a
+  long steady load). The averaging is also much faster on long sample histories
+  (≈ 5.6 s → 0.14 s for three days of about 100,000 samples). The running sell and
+  buy averages of the discharge gate and precharge are computed from the same
+  engine, so their daily fold now uses time-weighted prices too; the bar they set
+  shifts slightly from the next daily fold when those switches are on.
+- **The integration deep checks of observed generation and grid use the same
+  time-weighted rule.** They flagged every past slot of an irregular sample stream
+  each morning before the day's bake-in, and the generation check never compared
+  energy at all (its slots carried no `end`; the debug view now publishes it).
+- **A failing recorder no longer loses data for good.** After a recorder error the
+  next cycle reads from where the last successful read ended, however long the
+  outage; before, only about ten minutes were re-read.
+- **Daily energy counters and "yesterday" totals in Wh or MWh are converted to kWh**
+  (kWh sensors read as before).
+- **A missing first slot in a price or solar forecast feed no longer changes the
+  slot length of the whole series**; the most common spacing is used.
+
 ### Removed
+- **`sensor.sunsale_forecast` and `sensor.sunsale_calculation`**, and the lockout
+  windows, negative-sale kWh and notes only they published. Nothing in sunSale read
+  them; the planner uses only the expected solar per slot, which stays. Their entity
+  registry entries are removed at the next start.
+- **Three history stores nothing read** (the inverter's generation counter and the
+  grid import and export counters, about 80 KB written every cycle). Their files, and
+  the files of the pre-rename average stores, are deleted at the next start.
+- **The one-off grid-power backfill from the recorder at start-up.** The per-cycle
+  recorder resampling covers the same window and sensors, including installs with only
+  a signed grid sensor, on the first cycle after a restart.
+- **The unread `day_class` of the week-ahead price statistics** (the debug view and
+  the `price_today` … `price_d6` attributes no longer carry it).
+- **The negative-price exposure figures of the week-ahead price forecast**
+  (`negative_hours`, `negative_generation_kwh`, `absorbable_kwh`, `surplus_kwh` on
+  each day of `price_today` … `price_d6` and the debug view) and everything that
+  only fed them: the regression behind them, the forecast's battery-size and
+  baseload inputs, the per-day solar total and the deep-check parts. Nothing in
+  the planner or the panel read them. The daily peak and trough bands, confidence
+  and the hourly predicted curve are unchanged.
+- **Six per-day fields of the stored price history that nothing read back** (day
+  class, the 1 h and 4 h peak and trough, the daily mean), plus the stored negative
+  hours, negative generation and solar total. A stored history that still carries
+  those keys loads as before and is rewritten without them.
 - **The Forecast Quality section of the panel** (below Net Billing) and everything
   that only fed it: the running forecast-accuracy statistics by clear-sky level,
   sun height, sun bearing and days ahead; the fitted array size and orientation;
   and the array health verdict. Their data was never used by the planner. The
   matching dashboard-sensor attributes (`forecast_quality`, `array_calibration`,
   `solar_health`), the debug entries and the deep checks go with them. The
-  per-slot forecast-vs-observed error overlay on the main chart stays.
+  per-slot forecast-vs-observed error overlay on the main chart stays. The two stores
+  that held that data (`sun_sale_forecast_quality`, `sun_sale_array_calibration`) are
+  no longer read or written; their files are deleted on the first start after the
+  update.
 - **The unused forecast reserve and forecast-correction settings**
   (`forecast_reserve_enabled`, `apply_forecast_correction`): no setup page ever
   offered them and the plan with them off is unchanged.
-- The two stores that held that data (`sun_sale_forecast_quality`,
-  `sun_sale_array_calibration`) are no longer read or written; their files stay in
-  Home Assistant's `.storage` and can be deleted by hand.
+
 
 ## [0.11.0] — 2026-10-27
 
@@ -368,7 +544,6 @@ entities) is unaffected and stays.
   against a trailing day-class climatology. No hourly forecast is needed —
   supplying one is worth 0.06 c/kWh — because the per-hour weight profiles
   carry the timing and irradiance is modelled from the site's coordinates.
-  See [`docs/price_forecast_online_shape.md`](docs/price_forecast_online_shape.md).
 - **Settled price history is backfilled at setup**, so a new install publishes
   a full week ahead immediately instead of after its first settled day.
   `inbound/price_backfill.py` fetches up to two years of day-ahead prices
@@ -514,8 +689,7 @@ entities) is unaffected and stays.
   row lists the sensors found **on the inverter's own device**, pre-selecting
   what the platform already resolved, else what the user stored, else the best
   name match. `inbound/inverter_sources.py` locates the device from the
-  platform's resolved role map (the way the metered-device picker locates a
-  meter) and classifies the rest by device class, counter state class and a
+  platform's resolved role map and classifies the rest by device class, counter state class and a
   today/yesterday split. Every same-kind sensor is still offered — the hints
   only rank — so an unusually named sensor stays reachable, and **Other** opens
   a by-hand picker over the whole system for any row that needs it. With
@@ -532,7 +706,7 @@ entities) is unaffected and stays.
 - **A dedicated battery BMS is picked as a device.** New optional *Dedicated
   battery BMS* page: choose the battery device and sunSale resolves its state of
   charge and pack power (`detect_bms_sources` over `BMS_SPECS`), then asks you to
-  confirm them — the same two-step shape as adding a metered device, instead of
+  confirm them — a two-step pick instead of
   hunting two loose sensors on the old *Energy counters and BMS* page. A device
   publishing no state of charge is refused with a reason, because SoC is what
   puts the BMS in front of the inverter at all; confirming with no device removes
@@ -887,8 +1061,7 @@ Fixes for the 2026-09-09/10 over-discharge incident (analysis:
   regression cannot return silently.
 
 ### Notes
-- Analysis and the reproducible multi-region study behind these numbers:
-  [`docs/price_forecast_week_ahead.md`](docs/price_forecast_week_ahead.md) and
+- The reproducible multi-region study behind these numbers:
   `tools/research/price_forecast_study.py`.
 - Nothing in this release affects dispatch. The forecast is published and
   measured only; wiring it into the schedule's terminal value (in particular a
