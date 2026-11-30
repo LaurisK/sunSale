@@ -1,6 +1,7 @@
 """Tests for the InverterControlModule (observer / dispatcher behind one entry point)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,6 +48,10 @@ def _mock_inverter() -> MagicMock:
     inv.get_rc_setpoint_w = MagicMock(return_value=None)
     inv.get_rc_adjustment_value = MagicMock(return_value=None)
     inv.refresh_rc = AsyncMock()
+    # No power-off control by default; tests of StandBy's power-off wire it.
+    inv.has_power_control = MagicMock(return_value=False)
+    inv.get_power_state = MagicMock(return_value=None)
+    inv.restore_power = AsyncMock(return_value=True)
     # No advertised bounds by default, so ``effective_spec`` leaves the composed
     # spec untouched. A bare MagicMock here would coerce every reduced target to
     # a stray int and silently rewrite the spec under the tests.
@@ -1278,3 +1283,455 @@ async def test_genuine_drift_still_reconciles_after_seam_change(call_later):
     await _hold_tick(mod, StorageMode.Discharge, minutes=5 * _DRIFT_RECONCILE_CYCLES)
     assert mod.last_dispatch_outcome == "reconcile"
     assert inv.apply_mode.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Wake rules: start, no command, unload
+# ---------------------------------------------------------------------------
+
+
+def _recording_inverter(power_on_answers: list) -> tuple[MagicMock, list[str]]:
+    """An inverter whose power-on answers come from a script and whose writes are recorded.
+
+    Each ``restore_power`` pops the next answer (``True`` on, ``None`` unknown).
+    """
+    inv = _mock_inverter()
+    writes: list[str] = []
+
+    async def restore_power(adopt: bool = False, fresh: bool = False):
+        writes.append("power_on")
+        return power_on_answers.pop(0) if power_on_answers else True
+
+    async def apply_mode(mode, _spec, force=False):
+        writes.append(f"mode_{mode.value}")
+
+    inv.restore_power = restore_power
+    inv.apply_mode = apply_mode
+    return inv, writes
+
+
+async def _tick(
+    mod: InverterControlModule, schedule, automation_enabled=True, minutes=0,
+    override=None, standby_in_use=False,
+):
+    await mod.tick(
+        now=NOW + timedelta(minutes=minutes), schedule=schedule,
+        reading=_reading(StorageMode.StandBy, reg=1),
+        history=InverterModeHistory(samples=()),
+        automation_enabled=automation_enabled, mode_override=override,
+        standby_in_use=standby_in_use,
+    )
+
+
+async def test_first_tick_wakes_the_inverter_and_then_dispatches_standby():
+    inv, writes = _recording_inverter([True])
+    mod = _module(inv)
+
+    await _tick(mod, _schedule_with(StorageMode.StandBy))
+
+    assert writes == ["power_on", "mode_stand_by"], "start wake must come before the first command"
+
+
+async def test_start_wake_is_retried_each_tick_while_the_power_state_is_unknown_then_stops():
+    inv, writes = _recording_inverter([None, None, True])
+    mod = _module(inv)
+    schedule = _schedule_with(StorageMode.StandBy)
+
+    await _tick(mod, schedule, minutes=0)
+    await _tick(mod, schedule, minutes=5)
+    await _tick(mod, schedule, minutes=10)
+    wakes_while_unknown_and_first_success = writes.count("power_on")
+    await _tick(mod, schedule, minutes=15)
+    await _tick(mod, schedule, minutes=20)
+
+    assert wakes_while_unknown_and_first_success == 3
+    assert writes.count("power_on") == 3, "a successful start wake must not repeat on later ticks"
+
+
+async def test_late_start_wake_recommands_a_standby_hold_written_before_it():
+    inv, writes = _recording_inverter([None, True])
+    mod = _module(inv)
+    schedule = _schedule_with(StorageMode.StandBy)
+
+    await _tick(mod, schedule, minutes=0)
+    await _tick(mod, schedule, minutes=5)
+
+    assert writes == ["power_on", "mode_stand_by", "power_on", "mode_stand_by"]
+
+
+async def test_a_failing_start_wake_does_not_stop_the_dispatch():
+    inv = _mock_inverter()
+    inv.restore_power = AsyncMock(side_effect=RuntimeError("modbus down"))
+    mod = _module(inv)
+    inv.apply_mode = AsyncMock()
+
+    await _tick(mod, _schedule_with(StorageMode.SelfUse))
+
+    inv.apply_mode.assert_awaited_once()
+
+
+async def test_automation_off_without_override_wakes_and_writes_nothing_else():
+    inv, writes = _recording_inverter([])
+    mod = _module(inv)
+
+    await _tick(mod, _schedule_with(StorageMode.StandBy), automation_enabled=False)
+
+    assert writes == ["power_on"]
+    assert mod.last_dispatch_outcome == "automation_disabled"
+
+
+async def test_a_tick_with_no_schedule_slot_wakes_and_writes_nothing_else():
+    inv, writes = _recording_inverter([])
+    mod = _module(inv)
+
+    await _tick(mod, None)
+
+    assert writes == ["power_on"]
+    assert mod.last_dispatch_outcome == "no_target"
+
+
+async def test_automation_off_wakes_on_every_tick():
+    inv, writes = _recording_inverter([])
+    mod = _module(inv)
+    schedule = _schedule_with(StorageMode.StandBy)
+
+    await _tick(mod, schedule, automation_enabled=False, minutes=0)
+    await _tick(mod, schedule, automation_enabled=False, minutes=5)
+
+    assert writes == ["power_on", "power_on"]
+
+
+async def test_an_override_with_automation_off_dispatches_and_does_not_take_the_idle_wake():
+    inv, writes = _recording_inverter([])
+    mod = _module(inv)
+
+    await _tick(mod, None, automation_enabled=False, override=StorageMode.StandBy)
+
+    assert writes == ["power_on", "mode_stand_by"]
+
+
+async def test_release_for_unload_wakes_the_inverter():
+    inv, writes = _recording_inverter([])
+    mod = _module(inv)
+
+    await mod.release_for_unload()
+
+    assert writes == ["power_on"]
+
+
+async def test_release_for_unload_swallows_a_failing_wake():
+    inv = _mock_inverter()
+    inv.restore_power = AsyncMock(side_effect=RuntimeError("modbus down"))
+    mod = _module(inv)
+
+    await mod.release_for_unload()
+
+
+async def test_wake_never_runs_while_a_dispatch_write_is_in_flight():
+    """Driver double with no lock of its own, so only the module's lock can serialise."""
+    log: list[str] = []
+    write_started = asyncio.Event()
+    finish_write = asyncio.Event()
+
+    async def apply_mode(mode, _spec, force=False):
+        log.append("write_start")
+        write_started.set()
+        await finish_write.wait()
+        log.append("write_end")
+
+    async def wake(fresh: bool = False, adopt: bool = False) -> bool:
+        log.append("wake")
+        return True
+
+    driver = MagicMock()
+    driver.spec_for = MagicMock(return_value=object())
+    driver.control_surface = MagicMock(return_value=[])
+    driver.apply_mode = apply_mode
+    driver.wake = wake
+    mod = InverterControlModule(driver=driver, local_tz=UTC)
+    # Past the start wake, so the only wake left is the one released for unload.
+    await mod._wake_without_command("test setup")
+    log.clear()
+
+    dispatching = asyncio.create_task(_tick(mod, _schedule_with(StorageMode.SelfUse)))
+    await write_started.wait()
+    releasing = asyncio.create_task(mod.release_for_unload())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    finish_write.set()
+    await asyncio.gather(dispatching, releasing)
+
+    assert log == ["write_start", "write_end", "wake"]
+
+
+async def test_start_wake_writes_nothing_on_a_restored_power_state_and_stays_pending():
+    from tests.test_inverter_solis import POWER_ENTITY_IDS, POWER_SWITCH, _call_targets, _State
+    from tests.test_solis_driver import _stack
+
+    drv, hass = _stack("222")
+    power_entity = POWER_ENTITY_IDS["power_state"]
+    # 222 restored from before sunSale started, never reported since.
+    hass._states[power_entity] = _State("222", last_reported=datetime(2020, 1, 1, tzinfo=UTC))
+    mod = InverterControlModule(driver=drv, local_tz=UTC)
+    schedule = _schedule_with(StorageMode.StandBy)
+
+    await _tick(mod, schedule, minutes=0, standby_in_use=True)
+    await _tick(mod, schedule, minutes=5, standby_in_use=True)
+    assert ("turn_on", POWER_SWITCH) not in _call_targets(hass)
+
+    hass._states[power_entity] = _State("222", last_reported=datetime(2099, 1, 1, tzinfo=UTC))
+    await _tick(mod, schedule, minutes=10, standby_in_use=True)
+    assert ("turn_on", POWER_SWITCH) in _call_targets(hass)
+
+
+# --- Own power-off versus a power-off from outside --------------------------- #
+
+_FRESH = datetime(2099, 1, 1, tzinfo=UTC)
+
+
+def _real_stack(power: str, mode_in_registers: StorageMode):
+    """Return (module, hass) over a real controller, registers already at ``mode``."""
+    from tests.test_inverter_solis import SOLIS_ENTITY_IDS, _State
+    from tests.test_solis_driver import _stack
+
+    drv, hass = _stack(power)
+    reg = drv.effective_spec(mode_in_registers).reg_43110_value
+    hass._states[SOLIS_ENTITY_IDS["storage_control_readback"]] = _State(str(reg))
+    return InverterControlModule(driver=drv, local_tz=UTC), hass
+
+
+def _set_power_readback(hass, raw: str) -> None:
+    from tests.test_inverter_solis import POWER_ENTITY_IDS, _State
+
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State(raw, last_reported=_FRESH)
+
+
+def _power_writes(hass) -> list[str]:
+    from tests.test_inverter_solis import POWER_SWITCH, _call_targets
+
+    return [svc for svc, entity in _call_targets(hass) if entity == POWER_SWITCH]
+
+
+def _two_slots(first: StorageMode, second: StorageMode) -> Schedule:
+    """Slot 1 covers minutes -10..+20 of NOW, slot 2 minutes +20..+50."""
+    def slot(start_min: int, end_min: int, mode: StorageMode) -> ScheduleSlot:
+        return ScheduleSlot(
+            start=NOW + timedelta(minutes=start_min), end=NOW + timedelta(minutes=end_min),
+            mode=mode, power_kw=2.0, expected_soc_after=0.5, expected_profit_eur=0.1,
+            reason="test",
+        )
+    return Schedule(
+        slots=[slot(-10, 20, first), slot(20, 50, second)],
+        total_expected_profit_eur=0.1, degradation_cost_per_kwh=0.02, computed_at=NOW,
+    )
+
+
+async def test_an_outside_power_off_is_not_repaired_inside_the_slot():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+
+    for minutes in (0, 5, 10, 15):
+        await _tick(mod, schedule, minutes=minutes)
+
+    assert _power_writes(hass) == []
+
+
+async def test_an_outside_power_off_is_undone_once_at_the_next_slot_change():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+    for minutes in (0, 5, 10, 15):
+        await _tick(mod, schedule, minutes=minutes)
+
+    await _tick(mod, schedule, minutes=25)
+
+    assert _power_writes(hass) == ["turn_on"]
+
+
+async def test_an_outside_power_off_is_undone_at_a_slot_change_that_changes_the_mode():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.GridCharge)
+    for minutes in (0, 5, 10, 15):
+        await _tick(mod, schedule, minutes=minutes)
+
+    await _tick(mod, schedule, minutes=25)
+
+    assert "turn_on" in _power_writes(hass)
+
+
+async def test_a_mid_slot_override_press_does_not_power_on_an_outside_power_off():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+    await _tick(mod, schedule, minutes=0)
+
+    await mod.dispatch_override(
+        NOW + timedelta(minutes=5), schedule, StorageMode.GridCharge, automation_enabled=True,
+    )
+
+    assert _power_writes(hass) == []
+
+
+async def test_a_slot_change_under_an_override_does_not_power_on():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+    await _tick(mod, schedule, minutes=0, override=StorageMode.SelfUse)
+
+    await _tick(mod, schedule, minutes=25, override=StorageMode.SelfUse)
+
+    assert _power_writes(hass) == []
+
+
+async def test_a_slot_change_with_automation_off_does_not_power_on_an_outside_power_off():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+    await _tick(mod, schedule, minutes=0, automation_enabled=False)
+
+    await _tick(mod, schedule, minutes=25, automation_enabled=False)
+
+    assert _power_writes(hass) == []
+
+
+async def test_automation_off_undoes_only_its_own_power_off():
+    mod, hass = _real_stack("190", StorageMode.StandBy)
+    schedule = _two_slots(StorageMode.StandBy, StorageMode.StandBy)
+    await _tick(mod, schedule, minutes=0)  # sunSale's own StandBy: powers off
+    assert _power_writes(hass) == ["turn_off"]
+    _set_power_readback(hass, "222")
+
+    await _tick(mod, schedule, minutes=5, automation_enabled=False)
+
+    assert _power_writes(hass) == ["turn_off", "turn_on"]
+
+
+async def test_automation_off_leaves_an_outside_power_off_alone():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+
+    await _tick(mod, schedule, minutes=0, automation_enabled=False)
+    await _tick(mod, schedule, minutes=5, automation_enabled=False)
+
+    assert _power_writes(hass) == []
+
+
+async def test_unload_leaves_an_outside_power_off_alone():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+    await _tick(mod, _two_slots(StorageMode.SelfUse, StorageMode.SelfUse), minutes=0)
+
+    await mod.release_for_unload()
+
+    assert _power_writes(hass) == []
+
+
+async def test_unload_undoes_its_own_power_off():
+    mod, hass = _real_stack("190", StorageMode.StandBy)
+    await _tick(mod, _two_slots(StorageMode.StandBy, StorageMode.StandBy), minutes=0)
+    _set_power_readback(hass, "222")
+
+    await mod.release_for_unload()
+
+    assert _power_writes(hass) == ["turn_off", "turn_on"]
+
+
+async def test_start_with_use_standby_off_leaves_an_off_inverter_alone():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+
+    await _tick(mod, _two_slots(StorageMode.SelfUse, StorageMode.SelfUse), minutes=0)
+
+    assert _power_writes(hass) == []
+
+
+async def test_start_with_use_standby_on_powers_an_off_inverter_on():
+    mod, hass = _real_stack("222", StorageMode.SelfUse)
+
+    await _tick(
+        mod, _two_slots(StorageMode.SelfUse, StorageMode.SelfUse), minutes=0,
+        standby_in_use=True,
+    )
+
+    assert _power_writes(hass)[:1] == ["turn_on"]
+    assert "turn_off" not in _power_writes(hass)
+
+
+async def test_start_with_a_stand_by_override_powers_an_off_inverter_on_first():
+    mod, hass = _real_stack("222", StorageMode.StandBy)
+
+    await _tick(
+        mod, _two_slots(StorageMode.SelfUse, StorageMode.SelfUse), minutes=0,
+        override=StorageMode.StandBy,
+    )
+
+    assert _power_writes(hass)[:1] == ["turn_on"]
+
+
+async def test_an_outside_power_on_during_standby_is_left_inside_the_slot_and_undone_at_the_change():
+    mod, hass = _real_stack("190", StorageMode.StandBy)
+    schedule = _two_slots(StorageMode.StandBy, StorageMode.StandBy)
+    await _tick(mod, schedule, minutes=0)  # own power-off
+    _set_power_readback(hass, "222")
+    await mod._on_verify_tick(NOW + timedelta(seconds=40))  # window over: hold engaged
+    _set_power_readback(hass, "190")  # somebody powers it on again
+
+    for minutes in (5, 10, 15):
+        await _tick(mod, schedule, minutes=minutes)
+    assert _power_writes(hass) == ["turn_off"]
+
+    await _tick(mod, schedule, minutes=25)
+
+    assert _power_writes(hass) == ["turn_off", "turn_off"]
+
+
+async def test_the_start_wake_re_command_is_logged_as_the_start_wake(caplog):
+    mod, hass = _real_stack("unavailable", StorageMode.SelfUse)
+    schedule = _two_slots(StorageMode.SelfUse, StorageMode.SelfUse)
+    await _tick(mod, schedule, minutes=0)  # dispatches; the wake cannot read the power state
+    _set_power_readback(hass, "190")
+
+    with caplog.at_level("WARNING"):
+        await _tick(mod, schedule, minutes=5)
+
+    reconciling = [r.getMessage() for r in caplog.records if "reconciling" in r.getMessage()]
+    assert len(reconciling) == 1
+    assert "start wake" in reconciling[0]
+    assert "automation re-enabled" not in reconciling[0]
+
+
+# --- Unload: nothing may power the inverter off again after the wake ---------- #
+
+
+async def _standby_commanded_then_released(call_later):
+    """Own StandBy commanded with its verify pending, the readback not yet matching, then released."""
+    mod, hass = _real_stack("190", StorageMode.SelfUse)  # registers still at SelfUse: verify mismatches
+    mod = InverterControlModule(driver=mod.driver, local_tz=UTC, hass=MagicMock())
+    schedule = _two_slots(StorageMode.StandBy, StorageMode.StandBy)
+    await _tick(mod, schedule, minutes=0)
+    assert _power_writes(hass) == ["turn_off"]
+    _set_power_readback(hass, "222")
+    await mod.release_for_unload()
+    assert _power_writes(hass) == ["turn_off", "turn_on"]
+    _set_power_readback(hass, "190")  # the wake took
+    return mod, hass, schedule
+
+
+async def test_a_verify_retry_after_the_unload_wake_does_not_power_the_inverter_off_again(call_later):
+    mod, hass, _ = await _standby_commanded_then_released(call_later)
+    verify = call_later.last_callback
+
+    await verify(NOW + timedelta(seconds=40))  # window exhausted: would retry the StandBy write
+
+    assert _power_writes(hass) == ["turn_off", "turn_on"]
+
+
+async def test_the_unload_wake_cancels_the_pending_verify(call_later):
+    await _standby_commanded_then_released(call_later)
+    assert call_later.cancels >= 1
+
+
+async def test_a_tick_or_override_after_the_unload_wake_writes_nothing(call_later):
+    mod, hass, schedule = await _standby_commanded_then_released(call_later)
+    calls_after_wake = len(hass.services.async_call.call_args_list)
+
+    await _tick(mod, schedule, minutes=25)  # a slot change: would re-command StandBy
+    await mod.dispatch_override(
+        NOW + timedelta(minutes=26), schedule, StorageMode.GridCharge, automation_enabled=True,
+    )
+
+    assert len(hass.services.async_call.call_args_list) == calls_after_wake

@@ -24,6 +24,7 @@ except ImportError:    # pragma: no cover — Python < 3.9 fallback
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
@@ -268,6 +269,9 @@ _LOGGER = logging.getLogger(__name__)
 # write) before shutting down around it. Generous against a cycle's seconds, short
 # enough that HA's own unload timeout is not what ends the wait.
 _SHUTDOWN_CYCLE_WAIT_SECONDS = 30.0
+# Bound on the power-on write before unload; Home Assistant gives all of its stop
+# listeners about 20 s, and a hung Modbus call must not hold the unload.
+_SHUTDOWN_WAKE_SECONDS = 10.0
 
 
 class SunSaleCoordinator(DataUpdateCoordinator):
@@ -351,6 +355,10 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         # operator intent always reaches the inverter. ``None`` (default)
         # keeps sunSale's scheduled choice (the "sunsale" option in the UI).
         self.mode_override: StorageMode | None = None
+        # Set by the Use Standby switch once it has restored its state. Until then
+        # ``knobs.use_standby`` is only the default, so a restored ``stand_by``
+        # override cannot be judged against it (platform setup order is not fixed).
+        self.use_standby_restored: bool = False
         self.last_dispatched_action: str | None = None
         self.last_dispatched_at: datetime | None = None
         # Phase 0 visibility: per-tick dispatch outcome surfaced on the
@@ -404,6 +412,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self.grid_available: bool | None = None
         self._grid_status_picked_entity_id = ""
         self._unsub_grid_status: Callable[[], None] | None = None
+        self._unsub_stop: Callable[[], None] | None = None
         # Latest SoC from the cycle's BatteryState, recorded at an episode onset.
         self._last_soc: float | None = None
         # Unsubscribe for the wall-clock-aligned cycle tick (set in
@@ -468,6 +477,19 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         )
         self._mirror_control_module_state()
         self.async_update_listeners()
+
+    async def reset_standby_override(self) -> None:
+        """Release a manual ``stand_by`` override back to sunSale's schedule.
+
+        Called when Use Standby is switched off: the manual stand_by exists only
+        while Use Standby is on. Any other override is left alone. The scheduled
+        mode is dispatched once through the override path, which also refreshes
+        the listeners so the select shows ``sunsale``.
+        """
+        if self.mode_override is not StorageMode.StandBy:
+            return
+        self.mode_override = None
+        await self.dispatch_mode_override()
 
     def _mirror_control_module_state(self) -> None:
         """Copy the control module's dispatch + verify state onto the coordinator.
@@ -589,6 +611,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             "rc_setpoint",
             "rc_grid_adjustment_select",
             "backflow_power",
+            "power_state",
         )
         entity_ids = [ids[k] for k in watched_keys if ids.get(k)]
         if not entity_ids:
@@ -876,8 +899,12 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         verify-tick can fire after unload and issue ghost Modbus writes against
         the still-valid solis_modbus entities.
 
-        A cycle already running is waited for (bounded), so it cannot dispatch
-        or save after the control module is shut down and the stores flushed.
+        The inverter is powered on first, before the wait for a running cycle, so
+        a long cycle cannot push the wake past the time Home Assistant allows an
+        unload or a stop; it is bounded on its own and serialised with a dispatch
+        in flight by the control module's lock. A cycle already running is then
+        waited for (bounded), so it cannot dispatch or save after the control
+        module is shut down and the stores flushed.
         """
         self._closing = True
         if self._unsub_aligned_tick is not None:
@@ -892,6 +919,11 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         if self._unsub_grid_status is not None:
             self._unsub_grid_status()
             self._unsub_grid_status = None
+        if self._unsub_stop is not None:
+            self._unsub_stop()
+            self._unsub_stop = None
+        if self._control_module is not None:
+            await self._release_inverter_for_unload(self._control_module)
         holds_lock = False
         try:
             await asyncio.wait_for(
@@ -911,6 +943,39 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             if holds_lock:
                 self._cycle_lock.release()
         await super().async_shutdown()
+
+    async def _release_inverter_for_unload(self, module: InverterControlModule) -> None:
+        """Power the inverter on before the module goes away, bounded and best effort.
+
+        Args:
+            module: The control module whose driver is woken.
+        """
+        try:
+            await asyncio.wait_for(
+                module.release_for_unload(), timeout=_SHUTDOWN_WAKE_SECONDS,
+            )
+        except TimeoutError:
+            _LOGGER.warning(
+                "sunSale could not power the inverter on within %.0f s before "
+                "unload; continuing", _SHUTDOWN_WAKE_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 - best effort, must not block the unload
+            _LOGGER.warning(
+                "sunSale failed to power the inverter on before unload; continuing",
+                exc_info=True,
+            )
+
+    async def _on_homeassistant_stop(self, _event: Event) -> None:
+        """Run the unload path when Home Assistant stops or restarts.
+
+        Home Assistant does not unload config entries on stop, so without this the
+        wake before unload would never run on a restart.
+
+        Args:
+            _event: The stop event (unused).
+        """
+        self._unsub_stop = None
+        await self.async_shutdown()
 
     async def _flush_stores(self) -> None:
         """Write every store's cached value now, cancelling its delayed save.
@@ -1310,6 +1375,9 @@ class SunSaleCoordinator(DataUpdateCoordinator):
         self._subscribe_mode_register_changes()
         self._subscribe_export_guard()
         self._subscribe_grid_status()
+        self._unsub_stop = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._on_homeassistant_stop,
+        )
         self._start_aligned_tick()
 
     @property
@@ -1388,6 +1456,8 @@ class SunSaleCoordinator(DataUpdateCoordinator):
                 capability.max_battery_discharge_kw if capability else None,
                 capability.battery_discharge_limit_kw if capability else None,
             ),
+            # Whether the driver can power the inverter off (False: no StandBy).
+            power_off_available=capability.power_off_available if capability else False,
         )
 
     def _current_capability(self) -> InverterCapability | None:
@@ -1552,6 +1622,7 @@ class SunSaleCoordinator(DataUpdateCoordinator):
             history=history_before,
             automation_enabled=self.automation_enabled,
             mode_override=self.mode_override,
+            standby_in_use=self.knobs.use_standby,
         )
         if updated_history.samples != history_before.samples:
             await self._mode_history_store.save(updated_history)

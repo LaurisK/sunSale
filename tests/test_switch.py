@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -72,6 +72,7 @@ def _make_policy_switch(cls, **knob_values):
     """Build a policy switch wired to a coordinator holding real ScheduleKnobs."""
     coord = MagicMock()
     coord.knobs = ScheduleKnobs(**knob_values)
+    coord.reset_standby_override = AsyncMock()
     entry = MagicMock()
     entry.entry_id = "test_entry"
     return cls(coord, entry), coord
@@ -187,3 +188,108 @@ def test_feed_in_floor_switch_is_off_by_default():
 def test_precharge_switch_is_off_by_default():
     """Dispatch-affecting, so it stays off until the user turns it on."""
     assert ScheduleKnobs().precharge_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Use Standby defaults to off for a new entry; a saved state is kept
+# ---------------------------------------------------------------------------
+
+
+def test_use_standby_is_off_for_a_new_entry():
+    sw, coord = _make_policy_switch(UseStandbySwitch)
+    assert ScheduleKnobs().use_standby is False
+    assert sw.is_on is False
+
+
+@pytest.mark.parametrize("saved", ["on", "off"])
+async def test_use_standby_keeps_the_state_saved_before_the_default_changed(saved, monkeypatch):
+    sw, coord = _make_policy_switch(UseStandbySwitch)
+
+    async def _fake_last_state():
+        return SimpleNamespace(state=saved)
+
+    monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
+    await sw.async_added_to_hass()
+
+    assert coord.knobs.use_standby is (saved == "on")
+    assert sw.is_on is (saved == "on")
+
+
+async def test_use_standby_stays_off_when_the_saved_state_is_unknown(monkeypatch):
+    sw, coord = _make_policy_switch(UseStandbySwitch)
+
+    async def _fake_last_state():
+        return SimpleNamespace(state="unknown")
+
+    monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
+    await sw.async_added_to_hass()
+
+    assert coord.knobs.use_standby is False
+
+
+# ---------------------------------------------------------------------------
+# Use Standby is switched off once on upgrade (one-shot marker in the options)
+# ---------------------------------------------------------------------------
+
+
+def _use_standby_switch_with_options(options: dict, saved: str, monkeypatch):
+    sw, coord = _make_policy_switch(UseStandbySwitch)
+    sw._entry.options = options
+    sw.hass = MagicMock()
+    sw.async_write_ha_state = MagicMock()
+
+    async def _fake_last_state():
+        return SimpleNamespace(state=saved)
+
+    monkeypatch.setattr(sw, "async_get_last_state", _fake_last_state)
+    return sw, coord
+
+
+async def test_a_restored_on_with_the_upgrade_marker_is_switched_off_and_the_marker_removed(monkeypatch):
+    from custom_components.sun_sale.contract.const import CONF_USE_STANDBY_RESET_PENDING
+
+    sw, coord = _use_standby_switch_with_options(
+        {CONF_USE_STANDBY_RESET_PENDING: True, "keep": 1}, "on", monkeypatch,
+    )
+
+    await sw.async_added_to_hass()
+
+    assert coord.knobs.use_standby is False
+    assert sw.is_on is False
+    coord.reset_standby_override.assert_awaited_once()
+    sw.hass.config_entries.async_update_entry.assert_called_once_with(
+        sw._entry, options={"keep": 1},
+    )
+
+
+async def test_a_restored_on_without_the_marker_is_kept_on_a_later_setup(monkeypatch):
+    sw, coord = _use_standby_switch_with_options({"keep": 1}, "on", monkeypatch)
+
+    await sw.async_added_to_hass()
+
+    assert coord.knobs.use_standby is True
+    sw.hass.config_entries.async_update_entry.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Turning Use Standby off releases a manual stand_by override
+# ---------------------------------------------------------------------------
+
+
+async def test_turning_use_standby_off_resets_a_stand_by_override_through_the_coordinator():
+    sw, coord = _make_policy_switch(UseStandbySwitch, use_standby=True)
+    sw.async_write_ha_state = MagicMock()
+
+    await sw.async_turn_off()
+
+    assert coord.knobs.use_standby is False
+    coord.reset_standby_override.assert_awaited_once()
+
+
+async def test_turning_use_standby_on_does_not_touch_the_override():
+    sw, coord = _make_policy_switch(UseStandbySwitch, use_standby=False)
+    sw.async_write_ha_state = MagicMock()
+
+    await sw.async_turn_on()
+
+    coord.reset_standby_override.assert_not_awaited()

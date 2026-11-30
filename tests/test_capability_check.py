@@ -255,3 +255,34 @@ def test_fails_on_a_negative_bms_limit() -> None:
            "planned_max_battery_charge_kw": None},
     )))
     assert "negative_battery_charge_limit_kw" in result.mismatches
+
+
+def test_a_driver_that_can_power_off_passes() -> None:
+    result = check_capability(_Snap(_policy(power_off_available=True)))
+    assert result.overall_ok, result.mismatches
+    assert result.power_off_available is True
+
+
+def test_a_driver_with_no_power_off_passes_with_its_control_point_named_degraded() -> None:
+    result = check_capability(_Snap(_policy(
+        power_off_available=False, degraded=["power_state"],
+    )))
+    assert result.overall_ok
+
+
+def test_a_driver_with_no_power_control_at_all_passes() -> None:
+    """The entity-driven drivers report no power control and name nothing degraded."""
+    result = check_capability(_Snap(_policy(power_off_available=False, degraded=[])))
+    assert result.overall_ok
+
+
+def test_power_off_available_beside_a_degraded_power_state_is_flagged() -> None:
+    result = check_capability(_Snap(_policy(
+        power_off_available=True, degraded=["power_state"],
+    )))
+    assert "power_off_available_with_degraded_power_state" in result.mismatches
+    assert not result.overall_ok
+
+
+def test_a_snapshot_without_the_power_off_field_is_not_flagged() -> None:
+    assert check_capability(_Snap(_policy())).overall_ok

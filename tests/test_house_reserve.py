@@ -57,8 +57,9 @@ _FLOOR_SOC = 0.10
 _LUMP_KWH = 1.0          # one GridCharge hour at 1 kW
 
 # Hourly spots, 10 slots. Buy = 1.21 x spot + 0.0484: five dear hours at 0.4114,
-# four cheap ones at 0.0726 (h5-h8) and one middling at 0.1452 (h9). Median buy 0.2783.
-_SPOTS_CHEAP_AT_END = [0.30] * 5 + [0.02] * 4 + [0.08]
+# one middling at 0.1452 (h5) and four cheap ones at 0.0726 (h6-h9). Median buy 0.2783.
+# The cheap hours come last, so no later hour drains what they buy.
+_SPOTS_CHEAP_AT_END = [0.30] * 5 + [0.08] + [0.02] * 4
 
 
 def _profile(drain_kw: float | None, house_load_kw: float | None) -> BaseLoadProfile | None:
@@ -276,7 +277,7 @@ def test_a_grid_charge_priced_over_the_bar_is_a_trade_and_not_tagged_as_the_rese
 # ---------------------------------------------------------------------------
 
 
-_THREE_CHEAP_SLOTS = [0.30] * 4 + [0.02] * 3 + [0.08]
+_THREE_CHEAP_SLOTS = [0.30] * 4 + [0.08] + [0.02] * 3
 
 
 def test_stage_3_buys_the_rest_after_stage_2_when_the_reserve_is_larger_than_the_target():
@@ -390,7 +391,7 @@ def _node_context(*, load_reserve_enabled: bool) -> NodeContext:
             load_reserve_enabled=load_reserve_enabled, load_reserve_days=2,
         ),
     }
-    config = SimpleNamespace(local_tz=UTC, battery=battery)
+    config = SimpleNamespace(local_tz=UTC, battery=battery, latitude=None, longitude=None)
     return NodeContext(primary=primary, secondary={}, config=config, now=NOW)
 
 

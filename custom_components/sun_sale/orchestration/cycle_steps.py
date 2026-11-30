@@ -191,6 +191,7 @@ class ScheduleKnobs:
     export_limit_kw: float | None = None
     max_battery_charge_kw: float | None = None
     max_battery_discharge_kw: float | None = None
+    power_off_available: bool = False
 
 
 class CycleStep:
@@ -787,4 +788,5 @@ class SchedulePolicyStep(CycleStep):
             # the coordinator, so no further clamping here.
             max_battery_charge_kw=k.max_battery_charge_kw,
             max_battery_discharge_kw=k.max_battery_discharge_kw,
+            power_off_available=k.power_off_available,
         )

@@ -793,3 +793,113 @@ def test_a_grid_slot_without_a_built_stage_fails(stage) -> None:
 def test_a_solar_routing_slot_needs_no_stage() -> None:
     result = check_schedule(_snap({"export_limit_kw": 10.0}))
     assert result.overall_ok is True
+
+
+# ---------------------------------------------------------------------------
+# StandBy gate: only at night (sun below the horizon at both ends), only with Use
+# Standby on and a driver that can power off; a night slot at min SoC powers off
+# ---------------------------------------------------------------------------
+
+_LAT, _LON = 54.7, 25.3  # on 2024-01-15 the sun is up 06:10-14:20 UTC
+
+
+def _standby_snap(
+    *, hour: int, soc_before: float = 0.5, mode: str = "stand_by", use_standby: bool = True,
+    power_off_available: bool = True, latitude: float | None = _LAT, min_soc: float = 0.10,
+    stage: int | None = None, buy_order_boundary: str | None = None,
+) -> Snapshot:
+    """Snapshot with one hourly slot starting at ``hour`` UTC, 2024-01-15."""
+    effective = {
+        "power_off_available": power_off_available,
+        "latitude": latitude, "longitude": _LON, "min_soc": min_soc,
+    }
+    start = f"2024-01-15T{hour:02d}:00:00+00:00"
+    end = f"2024-01-15T{hour + 1:02d}:00:00+00:00"
+    return Snapshot(
+        entry_id="test",
+        debug={
+            "pipeline": {
+                "schedule_policy": {"use_standby": use_standby, "effective": effective},
+                "calculation": {"slots": [{"start": start, "expected_solar_kwh": 0.0}]},
+            },
+            "inputs": {"battery": {"soc": soc_before}},
+            "outputs": {"schedule": {
+                "slots": [{
+                    "start": start, "end": end, "mode": mode, "power_kw": 0.0,
+                    "expected_soc_after": soc_before, "expected_profit_eur": 0.0,
+                    "reason": "test",
+                    "stage": stage if stage is not None else 6 if mode == "grid_charge" else None,
+                }],
+                "total_expected_profit_eur": 0.0,
+                **({"buy_order": {"boundary": buy_order_boundary}} if buy_order_boundary else {}),
+            }},
+        },
+    )
+
+
+def test_a_night_standby_slot_at_any_soc_passes() -> None:
+    assert check_schedule(_standby_snap(hour=2, soc_before=0.6)).overall_ok is True
+
+
+def test_a_standby_slot_in_daylight_is_flagged() -> None:
+    result = check_schedule(_standby_snap(hour=10))
+    assert result.overall_ok is False
+    assert any(m.startswith("stand_by ") and "sun above" in m for m in result.mismatches)
+
+
+def test_a_standby_slot_that_ends_after_sunrise_is_flagged() -> None:
+    """06:00-07:00 UTC: the sun is below the horizon at 06:00 and above it at 07:00."""
+    assert check_schedule(_standby_snap(hour=6)).overall_ok is False
+
+
+def test_standby_with_use_standby_off_is_flagged() -> None:
+    assert check_schedule(_standby_snap(hour=2, use_standby=False)).overall_ok is False
+
+
+def test_standby_with_no_power_off_available_is_flagged() -> None:
+    assert check_schedule(_standby_snap(hour=2, power_off_available=False)).overall_ok is False
+
+
+def test_standby_with_no_home_location_is_flagged() -> None:
+    assert check_schedule(_standby_snap(hour=2, latitude=None)).overall_ok is False
+
+
+def test_a_night_slot_at_the_minimum_soc_that_does_not_idle_as_standby_is_flagged() -> None:
+    result = check_schedule(_standby_snap(hour=2, soc_before=0.10, mode="self_use"))
+    assert result.overall_ok is False
+    assert any("minimum SoC" in m for m in result.mismatches)
+
+
+def test_a_night_slot_at_the_minimum_soc_that_buys_passes() -> None:
+    assert check_schedule(_standby_snap(hour=2, soc_before=0.10, mode="grid_charge")).overall_ok is True
+
+
+def test_a_daylight_slot_at_the_minimum_soc_is_not_flagged_for_not_idling() -> None:
+    assert check_schedule(_standby_snap(hour=10, soc_before=0.10, mode="self_use")).overall_ok is True
+
+
+def _not_idling_flags(result) -> list[str]:
+    return [m for m in result.mismatches if "minimum SoC" in m]
+
+
+def test_a_night_slot_at_the_minimum_soc_inside_a_buy_order_window_is_not_held_to_idling() -> None:
+    """The order's waypoint bars StandBy in its window, so the plan could not choose it."""
+    result = check_schedule(_standby_snap(
+        hour=2, soc_before=0.10, mode="self_use",
+        buy_order_boundary="2024-01-15T05:00:00+00:00",
+    ))
+    assert _not_idling_flags(result) == []
+
+
+def test_a_night_slot_at_the_minimum_soc_after_a_buy_order_window_is_still_held_to_idling() -> None:
+    result = check_schedule(_standby_snap(
+        hour=2, soc_before=0.10, mode="self_use",
+        buy_order_boundary="2024-01-15T02:00:00+00:00",
+    ))
+    assert _not_idling_flags(result)
+
+
+def test_a_stage_tagged_night_slot_at_the_minimum_soc_is_not_held_to_idling() -> None:
+    """An earlier stage pinned the slot (Discharge reaching the floor): the plan did not choose it."""
+    result = check_schedule(_standby_snap(hour=2, soc_before=0.10, mode="discharge", stage=5))
+    assert _not_idling_flags(result) == []

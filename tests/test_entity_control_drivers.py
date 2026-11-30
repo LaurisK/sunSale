@@ -426,3 +426,33 @@ def test_a_driver_with_a_grid_status_reads_no_frequency_or_voltage(name: str) ->
     hass.set_state("sensor.x_grid_frequency", "0")
     hass.set_state("sensor.x_grid_voltage", "0")
     assert drv.grid_available() is None
+
+
+# --- StandBy: no entity platform powers the inverter down ------------------ #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(_FACTORIES))
+async def test_wake_is_true_and_calls_nothing(name: str) -> None:
+    drv, hass = _driver(name)
+    assert await drv.wake() is True
+    assert await drv.wake(fresh=True, adopt=True) is True
+    hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name", list(_FACTORIES))
+def test_no_power_off_so_the_planner_never_offers_standby(name: str) -> None:
+    drv, _ = _driver(name)
+    cap = drv.capability(datetime(2026, 11, 29, 12, 0, tzinfo=UTC))
+    assert cap.power_off_available is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(_FACTORIES))
+async def test_the_manual_standby_override_still_has_its_plan_and_writes_it(name: str) -> None:
+    drv, hass = _driver(name)
+    plan = drv.spec_for(StorageMode.StandBy)
+    assert plan is not None
+    await drv.apply_mode(StorageMode.StandBy, plan, force=True)
+    expected = len(plan.writes) + len(plan.services)
+    assert hass.services.async_call.await_count == expected

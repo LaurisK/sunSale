@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .contract.const import (
     CONF_PANEL_TITLE,
+    CONF_USE_STANDBY_RESET_PENDING,
     DOMAIN,
     RETIRED_NUMBER_KEYS,
     RETIRED_SENSOR_KEYS,
@@ -123,6 +124,31 @@ PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "select"]
 
 SERVICE_FORCE_RECALCULATE = "force_recalculate"
 SERVICE_FORCE_VERIFY_INVERTER_MODE = "force_verify_inverter_mode"
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate a config entry to minor version 2: Use Standby is switched off once.
+
+    Use Standby used to default on and its saved state would otherwise opt every
+    existing install into the inverter power-off. The migration only leaves the
+    marker; the Use Standby switch applies it on its next add and removes it.
+    HA migrates an entry only while its stored minor version is below the flow's,
+    and new entries are created at minor 2, so this runs once per existing entry.
+
+    Args:
+        hass: Home Assistant instance.
+        entry: Config entry being migrated.
+
+    Returns:
+        ``True`` always: nothing here can make the entry unusable.
+    """
+    if entry.minor_version < 2:
+        hass.config_entries.async_update_entry(
+            entry,
+            options={**entry.options, CONF_USE_STANDBY_RESET_PENDING: True},
+            minor_version=2,
+        )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

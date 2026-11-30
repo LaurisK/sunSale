@@ -1,6 +1,7 @@
 """Tests for the StorageMode state-machine controller in outbound/inverter.py."""
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -62,9 +63,16 @@ class _State:
     """Minimal HA state stub with .state and .attributes."""
 
     def __init__(
-        self, value: str, unit: str | None = None, **attributes: object
+        self,
+        value: str,
+        unit: str | None = None,
+        last_reported: datetime | None = None,
+        last_updated: datetime | None = None,
+        **attributes: object,
     ) -> None:
         self.state = value
+        self.last_reported = last_reported
+        self.last_updated = last_updated
         self.attributes: dict = dict(attributes)
         if unit is not None:
             self.attributes["unit_of_measurement"] = unit
@@ -92,13 +100,16 @@ def make_controller(
     battery_config: BatteryConfig | None = None,
     platform: InverterPlatform = InverterPlatform.SOLIS,
     entity_ids: dict[str, str] | None = None,
+    clock=None,
 ) -> tuple[InverterController, _Hass]:
     hass = _Hass(state_map)
+    extra = {} if clock is None else {"clock": clock}
     controller = InverterController(
         hass,
         platform,
         entity_ids or SOLIS_ENTITY_IDS,
         battery_config or make_battery_config(),
+        **extra,
     )
     return controller, hass
 
@@ -806,3 +817,261 @@ def test_bms_limits_are_none_for_a_manual_mapping_without_the_roles():
     controller, _ = make_controller()
     assert controller.get_battery_charge_limit_a() is None
     assert controller.get_battery_discharge_limit_a() is None
+
+
+# ---------------------------------------------------------------------------
+# Power-off control (register 43007) — StandBy powers the inverter down
+# ---------------------------------------------------------------------------
+
+POWER_ENTITY_IDS = {
+    **SOLIS_ENTITY_IDS,
+    "power_state_switch": "switch.solis_power_state",
+    "power_state":        "sensor.solis_power_state",
+}
+POWER_SWITCH = POWER_ENTITY_IDS["power_state_switch"]
+
+
+def _power_controller(power: str | None, **extra: _State) -> tuple[InverterController, _Hass]:
+    """Return a controller whose power readback reads ``power`` (None = no state)."""
+    states = {
+        POWER_ENTITY_IDS["storage_control_readback"]: _State("64"),
+        **extra,
+    }
+    if power is not None:
+        states[POWER_ENTITY_IDS["power_state"]] = _State(power)
+    return make_controller(state_map=states, entity_ids=POWER_ENTITY_IDS)
+
+
+def _call_targets(hass: _Hass) -> list[tuple[str, str]]:
+    """Return ``(service, entity_id)`` for every entity service call, in order."""
+    return [(svc, data["entity_id"]) for _, svc, data in _calls(hass)]
+
+
+@pytest.mark.asyncio
+async def test_standby_writes_the_hold_registers_then_powers_the_inverter_off():
+    controller, hass = _power_controller("190")
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+
+    targets = _call_targets(hass)
+    assert targets[-1] == ("turn_off", POWER_SWITCH)
+    assert targets.count(("turn_off", POWER_SWITCH)) == 1
+    # The layer under the power-off: discharge 0 A, export 0 W, then off.
+    writes = _numbers_written(hass)
+    assert writes[SOLIS_ENTITY_IDS["battery_max_discharge_current"]] == 0.0
+    assert writes[SOLIS_ENTITY_IDS["backflow_power"]] == 0.0
+    assert ("turn_on", SOLIS_ENTITY_IDS["self_use_switch"]) in targets[:-1]
+
+
+async def _controller_after_own_power_off() -> tuple[InverterController, _Hass]:
+    """Return a controller whose inverter sunSale powered off itself (readback 222)."""
+    controller, hass = _power_controller("190")
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("222")
+    hass.services.async_call.reset_mock()
+    return controller, hass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [StorageMode.SelfUse, StorageMode.FeedIn, StorageMode.NoExport])
+async def test_passive_mode_powers_the_inverter_on_before_any_register_write(mode):
+    controller, hass = await _controller_after_own_power_off()
+    await controller.apply_mode(mode, _specs()[mode])
+
+    targets = _call_targets(hass)
+    assert targets[0] == ("turn_on", POWER_SWITCH)
+    assert len(targets) > 1  # register writes followed the boot command
+
+
+@pytest.mark.asyncio
+async def test_forced_mode_powers_the_inverter_on_before_any_register_write():
+    controller, hass = await _controller_after_own_power_off()
+    await controller.apply_mode(
+        StorageMode.GridCharge, _specs()[StorageMode.GridCharge],
+    )
+    assert _call_targets(hass)[0] == ("turn_on", POWER_SWITCH)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["unknown", "unavailable", "7", None])
+@pytest.mark.parametrize("mode", [StorageMode.StandBy, StorageMode.SelfUse])
+@pytest.mark.parametrize("force", [False, True])
+async def test_unknown_power_state_is_never_written_in_either_direction(raw, mode, force):
+    controller, hass = _power_controller(raw)
+    await controller.apply_mode(mode, _specs()[mode], force=force)
+
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+@pytest.mark.asyncio
+async def test_standby_does_not_power_off_an_inverter_already_off():
+    controller, hass = _power_controller("222")
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+@pytest.mark.asyncio
+async def test_passive_mode_does_not_boot_an_inverter_already_on():
+    controller, hass = _power_controller("190")
+    await controller.apply_mode(StorageMode.SelfUse, _specs()[StorageMode.SelfUse])
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["power_state_switch", "power_state"])
+async def test_standby_without_a_power_control_keeps_the_hold(missing):
+    entity_ids = {k: v for k, v in POWER_ENTITY_IDS.items() if k != missing}
+    controller, hass = make_controller(
+        state_map={
+            POWER_ENTITY_IDS["storage_control_readback"]: _State("64"),
+            POWER_ENTITY_IDS["power_state"]: _State("190"),
+        },
+        entity_ids=entity_ids,
+    )
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+    assert _numbers_written(hass)[SOLIS_ENTITY_IDS["battery_max_discharge_current"]] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_set_power_reports_unknown_state_by_returning_none_and_writing_nothing():
+    controller, hass = _power_controller("unavailable")
+    assert await controller.set_power(True) is None
+    assert _calls(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_set_power_without_a_power_control_has_nothing_to_switch():
+    controller, hass = make_controller()
+    assert await controller.set_power(True) is True
+    assert _calls(hass) == []
+
+
+# ---------------------------------------------------------------------------
+# Power writes follow the last command; a start wake needs a fresh readback
+# ---------------------------------------------------------------------------
+
+BEFORE_CONTROLLER_BUILT = datetime(2020, 1, 1, tzinfo=UTC)
+AFTER_CONTROLLER_BUILT = datetime(2099, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_selfuse_after_standby_powers_on_although_the_readback_still_says_on():
+    controller, hass = _power_controller("190")
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+    assert _call_targets(hass)[-1] == ("turn_off", POWER_SWITCH)
+    hass.services.async_call.reset_mock()
+
+    # The readback lags: it still reads 190 although OFF was written.
+    await controller.apply_mode(StorageMode.SelfUse, _specs()[StorageMode.SelfUse])
+
+    assert ("turn_on", POWER_SWITCH) in _call_targets(hass)
+
+
+@pytest.mark.asyncio
+async def test_standby_after_a_wake_powers_off_although_the_readback_still_says_off():
+    controller, hass = _power_controller("222")
+    assert await controller.set_power(True) is True
+    assert _call_targets(hass) == [("turn_on", POWER_SWITCH)]
+    hass.services.async_call.reset_mock()
+
+    # The readback lags: it still reads 222 although ON was written.
+    await controller.apply_mode(StorageMode.StandBy, _specs()[StorageMode.StandBy])
+
+    assert ("turn_off", POWER_SWITCH) in _call_targets(hass)
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_power_command_is_not_written_twice_on_a_lagging_readback():
+    controller, hass = _power_controller("190")
+    await controller.set_power(False)
+    hass.services.async_call.reset_mock()
+
+    await controller.set_power(False)  # readback still 190, last command already OFF
+
+    assert [c for c in _call_targets(hass) if c[1] == POWER_SWITCH] == [
+        ("turn_off", POWER_SWITCH),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reported", "updated", "readable"),
+    [
+        (BEFORE_CONTROLLER_BUILT, BEFORE_CONTROLLER_BUILT, False),
+        (AFTER_CONTROLLER_BUILT, BEFORE_CONTROLLER_BUILT, True),
+        (None, AFTER_CONTROLLER_BUILT, True),
+        (None, BEFORE_CONTROLLER_BUILT, False),
+        (None, None, False),
+    ],
+)
+def test_a_fresh_power_readback_must_have_been_reported_since_the_controller_was_built(
+    reported, updated, readable,
+):
+    controller, hass = _power_controller("222")
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State(
+        "222", last_reported=reported, last_updated=updated,
+    )
+    assert controller.get_power_state(fresh=True) == (222 if readable else None)
+
+
+def test_an_ordinary_power_readback_does_not_need_to_be_fresh():
+    controller, _ = _power_controller("222")
+    assert controller.get_power_state() == 222
+
+
+# ---------------------------------------------------------------------------
+# Own power-off versus a power-off from outside
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [StorageMode.SelfUse, StorageMode.GridCharge])
+async def test_a_mode_write_leaves_an_inverter_somebody_else_powered_off_alone(mode):
+    controller, hass = _power_controller("222")
+    await controller.apply_mode(mode, _specs()[mode], force=True)
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+@pytest.mark.asyncio
+async def test_restore_power_leaves_an_outside_power_off_alone():
+    controller, hass = _power_controller("222")
+    assert await controller.restore_power() is True
+    assert _calls(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_restore_power_with_adopt_powers_an_outside_power_off_on():
+    controller, hass = _power_controller("222")
+    assert await controller.restore_power(adopt=True) is True
+    assert _call_targets(hass) == [("turn_on", POWER_SWITCH)]
+
+
+@pytest.mark.asyncio
+async def test_restore_power_undoes_its_own_power_off_even_while_the_readback_still_says_on():
+    controller, hass = _power_controller("190")
+    await controller.set_power(False)
+    hass.services.async_call.reset_mock()
+
+    assert await controller.restore_power() is True  # readback lags at 190
+
+    assert _call_targets(hass) == [("turn_on", POWER_SWITCH)]
+
+
+@pytest.mark.asyncio
+async def test_restore_power_stops_owing_once_the_inverter_reads_on_after_its_own_power_on():
+    controller, hass = await _controller_after_own_power_off()
+    await controller.restore_power()
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("190")
+    hass.services.async_call.reset_mock()
+    assert await controller.restore_power() is True
+    # Somebody powers it off again: not ours to undo.
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("222")
+    assert await controller.restore_power() is True
+    assert _calls(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_restore_power_on_an_unknown_state_writes_nothing_and_says_so():
+    controller, hass = _power_controller("unavailable")
+    assert await controller.restore_power(adopt=True) is None
+    assert _calls(hass) == []

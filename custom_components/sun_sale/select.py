@@ -63,7 +63,6 @@ class ModeOverrideSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
 
     _attr_name = "sunSale Mode Override"
     _attr_icon = "mdi:tune-variant"
-    _attr_options = _OVERRIDE_OPTIONS
 
     def __init__(self, coordinator: SunSaleCoordinator, entry: ConfigEntry) -> None:
         """Initialise the override select and pin its unique_id to the entry.
@@ -76,12 +75,22 @@ class ModeOverrideSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
         self._attr_unique_id = f"{entry.entry_id}_mode_override"
         self._entry = entry
 
+    @property
+    def options(self) -> list[str]:
+        """Return the offered options: ``stand_by`` only while Use Standby is on."""
+        if self.coordinator.knobs.use_standby:
+            return _OVERRIDE_OPTIONS
+        return [o for o in _OVERRIDE_OPTIONS if o != StorageMode.StandBy.value]
+
     async def async_added_to_hass(self) -> None:
         """Restore the last selected option and reflect it on the coordinator.
 
         HA may restore as ``unknown``/``unavailable`` during boot — those
         carry no decision, so we leave the coordinator at its init default
-        (no override).
+        (no override). The manual stand_by exists only while Use Standby is on: a
+        restored ``stand_by`` comes back as ``sunsale`` when the Use Standby switch
+        has already restored and is off; when it has not restored yet, the switch
+        releases the override itself once it is off (platform order is not fixed).
         """
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
@@ -90,7 +99,14 @@ class ModeOverrideSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
         state = last.state
         if state not in _OVERRIDE_OPTIONS:
             return
-        self.coordinator.mode_override = _option_to_mode(state)
+        mode = _option_to_mode(state)
+        if (
+            mode is StorageMode.StandBy
+            and self.coordinator.use_standby_restored
+            and not self.coordinator.knobs.use_standby
+        ):
+            mode = None
+        self.coordinator.mode_override = mode
 
     @property
     def device_info(self) -> dict:
@@ -111,9 +127,9 @@ class ModeOverrideSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
         """Update the coordinator's override and request an immediate dispatch.
 
         Args:
-            option: Selected option label; must be one of ``_attr_options``.
+            option: Selected option label; must be one of ``options``.
         """
-        if option not in _OVERRIDE_OPTIONS:
+        if option not in self.options:
             return
         self.coordinator.mode_override = _option_to_mode(option)
         self.async_write_ha_state()

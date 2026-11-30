@@ -193,6 +193,10 @@ class InverterCapability:
     commanded power never sees them. ``None`` = the platform does not expose the
     limit or it is unreadable. ``0.0`` is a real reading and is taken literally
     (the battery accepts nothing in that direction at the moment).
+
+    ``power_off_available`` is whether the driver can power the inverter off for
+    StandBy (Solis: its power switch and power-state readback are both mapped);
+    the planner offers StandBy at night only where it is ``True``.
     """
     max_battery_charge_kw: float | None
     max_battery_discharge_kw: float | None
@@ -202,6 +206,7 @@ class InverterCapability:
     degraded: tuple[str, ...] = ()
     battery_charge_limit_kw: float | None = None
     battery_discharge_limit_kw: float | None = None
+    power_off_available: bool = False
 
     @staticmethod
     def reduce(configured: float | None, capable: float | None) -> float | None:
@@ -486,8 +491,11 @@ class SchedulePolicy:
 
     Action-set toggles:
         ``use_standby`` — when False, StandBy is removed from the DP action set
-            so the planner falls back to SelfUse during no-generation windows
-            and the battery stays available to cover load.
+            so the planner falls back to SelfUse at night and the battery stays
+            available to cover load. When True, StandBy (the inverter's
+            power-off) is offered in slots with the sun below the horizon, at any
+            SoC, and taken only where it beats keeping the inverter on; without
+            ``power_off_available`` there is no StandBy.
         ``allow_grid_charging`` — when False, GridCharge is removed; the planner
             never force-charges the battery from the grid no matter how cheap
             import becomes.
@@ -553,6 +561,9 @@ class SchedulePolicy:
     export_limit_kw: float | None = None  # None → uncapped
     max_battery_charge_kw: float | None = None     # None → use BatteryConfig
     max_battery_discharge_kw: float | None = None  # None → use BatteryConfig
+    # Whether the driver can power the inverter off for StandBy, from
+    # InverterCapability; never written by an entity. False → no StandBy.
+    power_off_available: bool = False
     # Value the next days' uncovered house load at buy price at the horizon end
     # (see pipeline.schedule.load_reserve_kwh). Off → the flat terminal value.
     load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
@@ -1937,7 +1948,7 @@ class StorageMode(Enum):
     NoExport   = "no_export"    # 43110=1  (SelfUse) — export prohibited
     Discharge  = "discharge"    # 43110=64 (FeedIn) — force discharge, export at deployment cap
     GridCharge = "grid_charge"  # 43110=33 (SelfUse|GridCharge) — force grid charge
-    StandBy    = "stand_by"     # 43110=1  (SelfUse) — discharge barred, export off; charges from surplus
+    StandBy    = "stand_by"     # inverter power-off (Solis 43007) — planned only at night, at any SoC
     TRACK      = "track"        # real-time VPP setpoint follower (future hook)
     UNKNOWN    = "unknown"      # observed bitmask does not map to any named mode
 

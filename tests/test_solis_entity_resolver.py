@@ -286,3 +286,60 @@ def test_missing_bms_limit_roles_are_optional(registry_scan, caplog):
         if "battery_charge_limit_bms" in rec.getMessage()
         or "battery_discharge_limit_bms" in rec.getMessage()
     ]
+
+
+# --- StandBy roles: power-off switch and its raw sensor ---------------------- #
+
+
+def test_power_off_roles_resolve_by_their_unique_ids(registry_scan):
+    registry_scan.extend([
+        _Entry("solis_modbus_SN123_43007_190", "switch.namai_inv_power_state"),
+        _Entry(
+            "solis_modbus_SN123_solis_modbus_inverter_power_state",
+            "sensor.namai_inv_power_state",
+        ),
+    ])
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["power_state_switch"] == "switch.namai_inv_power_state"
+    assert result["power_state"] == "sensor.namai_inv_power_state"
+
+
+def test_power_off_switch_resolves_unprefixed(registry_scan):
+    registry_scan.append(_Entry("solis_modbus_SN123_43007_190", "switch.power_state"))
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["power_state_switch"] == "switch.power_state"
+
+
+def test_power_off_switch_resolves_on_its_entity_id_when_the_unique_id_drifts(registry_scan):
+    registry_scan.append(_Entry("something_else", "switch.garadge_namai_inv_power_state_2"))
+    result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert result["power_state_switch"] == "switch.garadge_namai_inv_power_state_2"
+
+
+def test_power_off_sensor_and_switch_do_not_take_each_others_role(registry_scan):
+    # Switch first in the registry, then the sensor, and the reverse: the shared
+    # ``..._power_state`` tail must not let either steal the other's role.
+    for order in (False, True):
+        registry_scan.clear()
+        pair = [
+            _Entry("solis_modbus_SN123_43007_190", "switch.inv_power_state"),
+            _Entry(
+                "solis_modbus_SN123_solis_modbus_inverter_power_state",
+                "sensor.inv_power_state",
+            ),
+        ]
+        registry_scan.extend(reversed(pair) if order else pair)
+        result = r.resolve_solis_entities(MagicMock(), "entry")
+        assert result["power_state_switch"] == "switch.inv_power_state"
+        assert result["power_state"] == "sensor.inv_power_state"
+
+
+def test_missing_power_off_roles_are_optional(registry_scan, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        result = r.resolve_solis_entities(MagicMock(), "entry")
+    assert not {"power_state_switch", "power_state"} & result.keys()
+    warned = " ".join(rec.getMessage() for rec in caplog.records)
+    for role in ("power_state_switch", "power_state"):
+        assert role not in warned

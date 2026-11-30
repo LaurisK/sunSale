@@ -16,7 +16,8 @@ the DAG run. The module does three things in this fixed order:
      ``mode_override`` is set (operator intent always reaches the inverter),
      call ``driver.apply_mode(target, spec)``. With the switch off AND no
      override set, the module is observer-only — history grows, plan is
-     exposed, but no writes are issued.
+     exposed, but no mode writes are issued; the one exception is powering the
+     inverter back on if sunSale powered it off itself (step 6).
 
   4. **Verify (commanded-change only).** When the resolved target differs
      from the last-commanded mode, the dispatch is a *force-write* (bypasses
@@ -46,6 +47,21 @@ the DAG run. The module does three things in this fixed order:
      is changed at the inverter screen) would show red on the panel and never
      self-correct.
 
+  6. **Wake.** A driver whose StandBy powers the inverter down is woken
+     (``driver.wake()``, always under the dispatch lock, never on an unreadable
+     power state) on the first dispatching ticks after start until it succeeds,
+     on every tick that issues no command (automation off with no override,
+     ``no_target``, ``no_spec``) and before unload (``release_for_unload``).
+     A wake undoes only sunSale's own power-off, except that the start wake
+     adopts an off inverter when Use Standby is on or a ``stand_by`` override is
+     active, and a slot change (automation on, no override) adopts an outside
+     power-off too: with a planned mode other than StandBy the inverter is
+     powered on, and with a planned StandBy that finds it on, StandBy is
+     re-commanded. Inside a slot the power row is counted by the verify loop
+     but never by the drift check, so an outside power change is not repaired
+     before the slot changes. A plan that leaves StandBy wakes the inverter
+     through ``apply_mode`` itself.
+
 Persistence is the coordinator's responsibility — this module takes the
 existing history in, returns the updated one, and the coordinator writes
 it back through a ``PersistentStore``.
@@ -69,7 +85,7 @@ from ..contract.models import (
     ScheduleSlot,
     StorageMode,
 )
-from .driver import ControlRow, InverterControlDriver
+from .driver import POWER_ROW_NAME, ControlRow, InverterControlDriver
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -171,6 +187,11 @@ class InverterControlModule:
         # (the inverter may have drifted while automation was paused).
         self._consecutive_drift_cycles: int = 0
         self._reassert_next: bool = False
+        # Why ``_reassert_next`` was armed; logged when the re-command is issued.
+        self._reassert_reason: str = "automation re-enabled"
+        # Start of the schedule slot the previous dispatch fell in (``None`` until
+        # one did); a different start at the next dispatch is a slot change.
+        self._last_slot_start: datetime | None = None
         # Serializes every path that issues register writes or mutates the
         # commanded/verify state: ``_apply_dispatch`` (tick + dispatch_override)
         # and the verify-tick retry. Each ``apply_mode`` spans multiple Modbus
@@ -181,6 +202,15 @@ class InverterControlModule:
         # across each path's full plan→act→verify-arm body makes the last write
         # win and keeps the commanded mode and its verify in lockstep.
         self._dispatch_lock = asyncio.Lock()
+        # Start-up wake: stays False until ``driver.wake()`` has succeeded once
+        # (the power state was readable), so a sunSale that starts on an inverter
+        # it powered down keeps retrying every dispatching tick until it can read
+        # the state. Only the dispatch path consults it; a no-command tick or the
+        # unload wake that succeeds also satisfies it.
+        self._start_wake_done: bool = False
+        # Set by ``release_for_unload``: from then on no verify tick, tick or
+        # override writes anything, so nothing can undo the unload wake.
+        self._closing: bool = False
 
     @callback
     def shutdown(self) -> None:
@@ -195,19 +225,23 @@ class InverterControlModule:
         would push into a coordinator that has already been removed from
         ``hass.data``. Idempotent: safe to call more than once.
         """
-        if self._verify_cancel is not None:
-            try:
-                self._verify_cancel()
-            except Exception:  # noqa: BLE001 — cancel must never raise
-                _LOGGER.debug(
-                    "inverter_control: shutdown verify-cancel raised — ignoring",
-                    exc_info=True,
-                )
-            self._verify_cancel = None
+        self._cancel_pending_verify()
         # The driver may hold its own liveness timer (a volatile-hold platform's
         # heartbeat). Only it knows whether there is one to stop.
         self._driver.shutdown()
         self._on_state_change = None
+
+    def _cancel_pending_verify(self) -> None:
+        """Cancel the scheduled verify-tick, if any; never raises."""
+        if self._verify_cancel is None:
+            return
+        try:
+            self._verify_cancel()
+        except Exception:  # noqa: BLE001 — cancel must never raise
+            _LOGGER.debug(
+                "inverter_control: verify-cancel raised — ignoring", exc_info=True,
+            )
+        self._verify_cancel = None
 
     async def tick(
         self,
@@ -217,6 +251,7 @@ class InverterControlModule:
         history: InverterModeHistory,
         automation_enabled: bool,
         mode_override: StorageMode | None = None,
+        standby_in_use: bool = False,
     ) -> InverterModeHistory:
         """Run one observe → plan → act cycle and return the updated history.
 
@@ -235,6 +270,8 @@ class InverterControlModule:
                 ``automation_enabled``** (operator intent is honored even
                 when scheduled automation is off). ``None`` keeps sunSale's
                 scheduled choice.
+            standby_in_use: Whether Use Standby is on; with it (or a ``stand_by``
+                override) the start wake powers on an inverter found off.
 
         Returns:
             Updated ``InverterModeHistory``. The coordinator persists this
@@ -249,9 +286,12 @@ class InverterControlModule:
         # start, not a re-enable).
         if automation_enabled and self._last_automation_enabled is False:
             self._reassert_next = True
+            self._reassert_reason = "automation re-enabled"
         self._last_automation_enabled = automation_enabled
 
-        await self._apply_dispatch(now, schedule, automation_enabled, mode_override)
+        await self._apply_dispatch(
+            now, schedule, automation_enabled, mode_override, standby_in_use,
+        )
         return updated_history
 
     async def dispatch_override(
@@ -296,6 +336,7 @@ class InverterControlModule:
         schedule: Schedule | None,
         automation_enabled: bool,
         mode_override: StorageMode | None,
+        standby_in_use: bool = False,
     ) -> None:
         """Resolve the target and run the act + verify path; update diagnostics.
 
@@ -314,12 +355,24 @@ class InverterControlModule:
             automation_enabled: Gates the scheduler path; ignored when
                 ``mode_override`` is set.
             mode_override: Operator override, or ``None`` for the scheduler.
+            standby_in_use: Whether Use Standby is on (start wake adoption).
         """
         async with self._dispatch_lock:
+            if self._closing:
+                return
+            slot = self._current_slot(now, schedule)
+            slot_changed = (
+                slot is not None
+                and self._last_slot_start is not None
+                and slot.start != self._last_slot_start
+            )
+            if slot is not None:
+                self._last_slot_start = slot.start
             self._last_dispatch_at = now
             self._automation_enabled_at_last_dispatch = automation_enabled
             if not automation_enabled and mode_override is None:
                 self._last_dispatch_outcome = "automation_disabled"
+                await self._wake_without_command("automation disabled")
                 # Surface the would-have-been-dispatched target (the current
                 # slot's mode) even though the write is gated off, so the panel
                 # can show "would have dispatched X" alongside the
@@ -332,11 +385,84 @@ class InverterControlModule:
                 return
 
             outcome, target = await self._dispatch_current_slot(
-                now, schedule, mode_override
+                now, schedule, mode_override,
+                standby_in_use=standby_in_use, slot_changed=slot_changed,
             )
             self._last_dispatch_outcome = outcome
             self._last_dispatch_target = target
             self._register_status = self._build_register_status()
+
+    async def release_for_unload(self) -> None:
+        """Power the inverter on before this module goes away (best effort).
+
+        Called by the coordinator before ``shutdown`` on an entry unload and on
+        a Home Assistant stop or restart, so the inverter is not left powered
+        down by a StandBy plan nobody will be running to leave. Takes the
+        dispatch lock, so it never overlaps a write; the caller bounds the wait.
+        A failed wake is logged and swallowed - it must not block the unload.
+
+        Under the same lock, before the wake, the pending verify is cancelled and
+        the module is marked closing: a verify retry or a late dispatch would
+        otherwise re-send StandBy and power the inverter off again after the
+        wake, with nothing left to undo it.
+        """
+        async with self._dispatch_lock:
+            self._closing = True
+            self._cancel_pending_verify()
+            await self._wake("unload")
+
+    async def _wake(self, reason: str, fresh: bool = False, adopt: bool = False) -> bool:
+        """Call ``driver.wake()`` (lock held by the caller); never raise.
+
+        Args:
+            reason: Why the inverter is being woken; logging only.
+            fresh: Ask the driver to ignore a power readback reported before
+                sunSale started (the start wake).
+            adopt: Ask the driver to power on an inverter found off even if
+                sunSale did not power it off.
+
+        Returns:
+            ``True`` when the inverter is on or was just commanded on;
+            ``False`` when its power state is unreadable or the call failed.
+        """
+        try:
+            woke = await self._driver.wake(fresh=fresh, adopt=adopt)
+        except Exception:  # noqa: BLE001 - a wake failure must not break dispatch or unload
+            _LOGGER.warning(
+                "inverter_control: wake failed (%s) - will retry", reason,
+                exc_info=True,
+            )
+            return False
+        if not woke:
+            _LOGGER.warning(
+                "inverter_control: inverter power state unreadable, not woken "
+                "(%s) - will retry", reason,
+            )
+        return woke
+
+    async def _wake_at_start(self, adopt: bool) -> None:
+        """Wake the inverter before the first command, until a wake has succeeded.
+
+        An earlier tick that dispatched without a successful wake may have left
+        a StandBy hold standing on an inverter that has now been woken, so the
+        next hold is re-commanded once.
+
+        Args:
+            adopt: Power on an inverter found off although sunSale did not power
+                it off (Use Standby on, or a ``stand_by`` override).
+        """
+        if self._start_wake_done:
+            return
+        if await self._wake("start", fresh=True, adopt=adopt):
+            self._start_wake_done = True
+            if self._last_commanded_mode is not None:
+                self._reassert_next = True
+                self._reassert_reason = "start wake"
+
+    async def _wake_without_command(self, reason: str) -> None:
+        """Wake the inverter on a tick that issues no command (automation off, no plan)."""
+        if await self._wake(reason):
+            self._start_wake_done = True
 
     @property
     def driver(self) -> InverterControlDriver:
@@ -359,7 +485,8 @@ class InverterControlModule:
         and engaged — no write, observer + verify only), ``no_target`` (no
         override + no schedule slot covering now), ``no_spec`` (target mode
         lacks a register spec), ``automation_disabled`` (no override and
-        automation off — observer-only), or ``None`` before the first tick.
+        automation off — observer-only, apart from powering the inverter back on
+        if sunSale powered it off itself), or ``None`` before the first tick.
         """
         return self._last_dispatch_outcome
 
@@ -550,6 +677,8 @@ class InverterControlModule:
         now: datetime,
         schedule: Schedule | None,
         mode_override: StorageMode | None = None,
+        standby_in_use: bool = False,
+        slot_changed: bool = False,
     ) -> tuple[str, StorageMode | None]:
         """Apply the current-slot target mode (or the override) to the inverter.
 
@@ -558,6 +687,9 @@ class InverterControlModule:
             schedule: Latest Schedule, or ``None``.
             mode_override: When set, dispatched directly and the schedule slot
                 is ignored. ``None`` falls back to the slot covering ``now``.
+            standby_in_use: Whether Use Standby is on (start wake adoption).
+            slot_changed: The slot covering ``now`` differs from the previous
+                dispatch's; with no override this repairs an outside power change.
 
         Returns:
             ``(outcome, target)`` — outcome is one of ``ok`` (a write was
@@ -577,6 +709,7 @@ class InverterControlModule:
             _LOGGER.debug(
                 "inverter_control: no target this cycle (source=%s)", source,
             )
+            await self._wake_without_command("no target")
             return ("no_target", None)
         spec = self._driver.spec_for(target)
         if spec is None:
@@ -585,7 +718,14 @@ class InverterControlModule:
                 "skipping dispatch",
                 target.value, source,
             )
+            await self._wake_without_command("no spec")
             return ("no_spec", target)
+        await self._wake_at_start(
+            adopt=standby_in_use or mode_override is StorageMode.StandBy,
+        )
+        power_repair_due = slot_changed and mode_override is None
+        if power_repair_due and target is not StorageMode.StandBy:
+            await self._wake("slot change: power state differs", adopt=True)
         # The mode is written exactly once, on the cycle the resolved target
         # changes (a button press, or a schedule slot boundary). Holding the
         # same target re-asserts nothing on the common path — the inverter was
@@ -597,7 +737,7 @@ class InverterControlModule:
         # re-enable. ``_reconcile_reason`` decides; everything else holds.
         if target == self._last_commanded_mode:
             rows = self._build_register_status()
-            drifted = any(r.status == "mismatch" for r in rows)
+            drifted = self._drifted(rows)
             confirmed = bool(rows) and all(r.status == "match" for r in rows)
             # Self-heal a stale terminal ``mismatch`` / ``unknown``: neither
             # verdict ever re-checks itself, but if the inverter has since
@@ -617,6 +757,13 @@ class InverterControlModule:
                 await self._driver.hold(target, spec)
                 return ("holding", target)
             reason = self._reconcile_reason(drifted)
+            if (
+                reason is None
+                and power_repair_due
+                and target is StorageMode.StandBy
+                and any(r.name == POWER_ROW_NAME and r.status == "mismatch" for r in rows)
+            ):
+                reason = "slot change: power state differs"
             if reason is None:
                 _LOGGER.debug(
                     "inverter_control: holding %s (source=%s, no commanded "
@@ -647,9 +794,10 @@ class InverterControlModule:
 
         Two conditions break the hold:
 
-          * **Automation re-enabled** — ``_reassert_next`` was armed by a
-            False→True ``automation_enabled`` transition. Always wins; the
-            flag is consumed by the subsequent ``_force_write_and_verify``.
+          * **Re-assert armed** — ``_reassert_next`` was armed by a
+            False→True ``automation_enabled`` transition or by the start wake
+            (``_reassert_reason`` names which). Always wins; the flag is
+            consumed by the subsequent ``_force_write_and_verify``.
           * **Sustained drift** — from ``ok`` (the steady engaged state) *or*
             ``unknown``, a drifted readback increments the consecutive-cycle
             counter; at ``_DRIFT_RECONCILE_CYCLES`` it trips. ``unknown``
@@ -672,7 +820,7 @@ class InverterControlModule:
             non-drift reason.
         """
         if self._reassert_next:
-            return "automation re-enabled"
+            return self._reassert_reason
         if self._verify_state in ("ok", "unknown") and drifted:
             self._consecutive_drift_cycles += 1
             if self._consecutive_drift_cycles >= _DRIFT_RECONCILE_CYCLES:
@@ -701,7 +849,17 @@ class InverterControlModule:
         Returns:
             ``True`` when any participating register reads back a wrong value.
         """
-        return any(r.status == "mismatch" for r in self._build_register_status())
+        return self._drifted(self._build_register_status())
+
+    @staticmethod
+    def _drifted(rows: list[ControlRow]) -> bool:
+        """Return whether any row but the power row was read back and disagrees.
+
+        The power row is left out: a power state changed from outside is repaired
+        at a slot change only (``_dispatch_current_slot``), never by a drift
+        reconcile inside a slot.
+        """
+        return any(r.status == "mismatch" and r.name != POWER_ROW_NAME for r in rows)
 
     async def _force_write_and_verify(
         self,
@@ -905,6 +1063,8 @@ class InverterControlModule:
         # left in place — never a stale one captured before the await.
         async with self._dispatch_lock:
             self._verify_cancel = None
+            if self._closing:
+                return  # released for unload: nothing may write after the wake
             commanded = self._last_commanded_mode
             if commanded is None:
                 return  # commanded was cleared since the verify was scheduled

@@ -1117,3 +1117,45 @@ def test_energy_alert_status_excess_reads_the_cycles_plan_and_prices():
         total_expected_profit_eur=0.0, degradation_cost_per_kwh=0.0, computed_at=start,
     )
     assert coord.energy_alert_status(_ALERT_NOW).alert is EnergyAlert.EXCESS
+
+
+# ---------------------------------------------------------------------------
+# reset_standby_override — Use Standby switched off releases a manual stand_by
+# ---------------------------------------------------------------------------
+
+async def test_reset_standby_override_releases_stand_by_and_dispatches_the_schedule_once():
+    from unittest.mock import AsyncMock
+
+    from custom_components.sun_sale.contract.models import StorageMode
+
+    coord, _ = _make_coordinator()
+    module = MagicMock()
+    module.dispatch_override = AsyncMock()
+    coord._control_module = module
+    coord.mode_override = StorageMode.StandBy
+    coord.data = {"schedule": _make_pipeline_data()["schedule"]}
+    coord.async_update_listeners = MagicMock()
+
+    await coord.reset_standby_override()
+
+    assert coord.mode_override is None
+    module.dispatch_override.assert_awaited_once()
+    assert module.dispatch_override.await_args.kwargs["mode_override"] is None
+
+
+async def test_reset_standby_override_leaves_every_other_override_alone():
+    from unittest.mock import AsyncMock
+
+    from custom_components.sun_sale.contract.models import StorageMode
+
+    coord, _ = _make_coordinator()
+    module = MagicMock()
+    module.dispatch_override = AsyncMock()
+    coord._control_module = module
+    coord.mode_override = StorageMode.Discharge
+    coord.async_update_listeners = MagicMock()
+
+    await coord.reset_standby_override()
+
+    assert coord.mode_override is StorageMode.Discharge
+    module.dispatch_override.assert_not_awaited()

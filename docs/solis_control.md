@@ -47,8 +47,23 @@ state is a *composition* of writes across these — never one register alone.
 | **C. Battery current limits** | 43117/43118 (slot), max-current regs | `number.namai_inv_battery_max_charge_current_2` (290 A)<br>`number.namai_inv_battery_max_discharge_current_2` (290 A)<br>`number.namai_inv_max_charge_current_2` / `_discharge_current_2` (999 A) | Bounds the energy rate |
 | **D. Remote-Control AC active power setpoint** | **43128** (S16 signed, ×10 W) + 43132 function selector + 43282 timeout | `number.namai_inv_rc_inverter_ac_grid_active_power_2`<br>`select.rc_grid_adjustment`<br>`number.namai_inv_rc_timeout_2` | Real-time setpoint; RAM-only, no flash wear. *(43141 is Time-Charging Charge Current — an earlier revision of this doc mislabelled it as the RC setpoint.)* |
 | **E. Force charge/discharge** (alternative to D) | 43135 mode + 43136 rate | not currently exposed in this build | Discrete force mode |
-| **F. Inverter on/off (standby)** | 43006 / 43007 | not exposed; closest is self-use + RC=0 + currents=0 | Hard standby |
+| **F. Inverter on/off (standby)** | 43006 / 43007 | 43007 via `switch.<device>_power_state` (write) and `sensor.<device>_power_state` (raw readback: 190 = on, 222 = off) | StandBy: the inverter's power-off (see below) |
 | **G. Remote Dispatch** (preferred over D where supported) | **44100–44112** block; capability gate at input **34502** = `0xAA55` | `sensor.*_dispatch_active` / `_control_mode` / `_power_target` / `_failsafe_interval` (read-only)<br>written via `solis_modbus.solis_dispatch` | Goal-seeking power target with an **inverter-side failsafe** |
+
+### F. Inverter power (43007) — StandBy
+
+`StorageMode.StandBy` is the inverter's power-off. `SolisDriver` writes the mode's
+hold registers (43110 = 1, discharge 0 A, export 0 — after a dispatch release on
+the dispatch path), then turns the power switch off (43007 = 222). Every other
+mode first turns it on (43007 = 190), a forced mode before its dispatch block.
+The power switch is only written when the raw readback is known to be the
+opposite state; unknown or unavailable is never written. The inverter does not
+wake by itself (stakeholder's experience), so the driver's `wake()` is the only
+way back up. The planner offers StandBy at night (sun below the horizon at the
+home location), at any SoC, where it beats keeping the inverter on; the
+`power_state` control row (222 for StandBy, 190 otherwise) verifies it. A manually mapped Solis has neither entity
+and keeps the 0 A hold. Source for the values: solis_modbus
+`sensor_data/switch_sensors.py` (on 190 = 0xBE, off 222 = 0xDE).
 
 ### G. Remote Dispatch (44100–44112)
 

@@ -7,6 +7,8 @@ Roles required for the StorageMode state machine (see ``docs/solis_control.md``)
   - Number entities for battery currents, export limits, RC active-power setpoint.
   - Bit-switches for register 43110 bits 0/1/5/6 + the master export gate
     and the grid feed-in limit switch (regs outside 43110).
+  - The inverter power-off control (register 43007) as a switch plus its raw
+    sensor: the StandBy roles.
 
 TOU slot-time entities (regs 43143/43145/43147/43149) are no longer
 discovered — the new state machine does not write per-cycle TOU slots.
@@ -242,6 +244,16 @@ _SWITCH_SUFFIXES: dict[str, tuple[str, str]] = {
 }
 
 
+# Inverter power-off control (register 43007: 190 on / 222 off). Resolved apart
+# from the tables above because the switch and its raw sensor share
+# ``..._power_state`` (a domain guard separates them).
+# ``(role, accepted domains, unique_id suffix, entity_id tail)``.
+_POWER_SWITCH_ROLE = "power_state_switch"
+_STANDBY_ROLES: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+    (_POWER_SWITCH_ROLE, ("switch",), "_43007_190", "power_state"),
+    ("power_state", ("sensor",), "solis_modbus_inverter_power_state", "power_state"),
+)
+
 # Roles whose entity IDs must be ``number.*`` entities so that
 # ``InverterController._set_number`` can call ``number.set_value``.
 # The main resolution loop may pick a ``sensor.*`` readback entity first
@@ -311,6 +323,10 @@ _OPTIONAL_ROLES: frozenset[str] = frozenset({
     # Grid presence only feeds the price level's emergency state; without it the
     # driver answers "unknown" and the state never shows.
     "grid_fault_status_bits",
+    # StandBy (power-off) roles: without them the driver keeps the 0 A hold and
+    # reports no power-off, so the planner never offers StandBy.
+    _POWER_SWITCH_ROLE,
+    "power_state",
 })
 
 
@@ -372,6 +388,69 @@ def _matches(uid: str, entity_id: str, suffix: str, entity_id_tail: str) -> bool
     return False
 
 
+def _standby_role_match(
+    entry: object, domains: tuple[str, ...], uid_suffix: str, tail: str,
+    by_uid: bool,
+) -> bool:
+    """Return whether a registry entry fills one StandBy role.
+
+    Args:
+        entry: Entity registry entry.
+        domains: Entity domains the role accepts.
+        uid_suffix: Suffix of the unique_id (``solis_modbus_inverter_<slug>``
+            token, or ``_<register>_<on value>`` for a switch).
+        tail: Default object_id tail, matched on the second tier only. An
+            unprefixed ``<domain>.<tail>`` matches too.
+        by_uid: ``True`` for the unique_id tier, ``False`` for the entity_id
+            tier.
+
+    Returns:
+        ``True`` when the entry fills the role at that tier.
+    """
+    uid = getattr(entry, "unique_id", "") or ""
+    entity_id = getattr(entry, "entity_id", "") or ""
+    if entity_id.partition(".")[0] not in domains:
+        return False
+    if by_uid:
+        return (
+            uid.endswith(uid_suffix)
+            or uid.endswith(f"{uid_suffix}_2")
+            or f"'unique': '{uid_suffix}'" in uid
+        )
+    return (
+        entity_id.endswith(f"_{tail}")
+        or entity_id.endswith(f"_{tail}_2")
+        or entity_id.partition(".")[2] == tail
+    )
+
+
+def _resolve_standby_roles(entries: list) -> dict[str, str]:
+    """Resolve the power-off switch and its raw sensor.
+
+    Two tiers per role, so a unique_id match always beats an entity_id guess.
+
+    Args:
+        entries: Enabled registry entries of one solis_modbus config entry.
+
+    Returns:
+        Role → entity id for the roles found.
+    """
+    found: dict[str, str] = {}
+    for role, domains, uid_suffix, tail in _STANDBY_ROLES:
+        for by_uid in (True, False):
+            match = next(
+                (
+                    e for e in entries
+                    if _standby_role_match(e, domains, uid_suffix, tail, by_uid)
+                ),
+                None,
+            )
+            if match is not None:
+                found[role] = match.entity_id
+                break
+    return found
+
+
 def resolve_solis_entities(hass: HomeAssistant, config_entry_id: str) -> dict[str, str]:
     """Resolve entity IDs for a solis_modbus config entry via the entity registry.
 
@@ -428,6 +507,8 @@ def resolve_solis_entities(hass: HomeAssistant, config_entry_id: str) -> dict[st
         ):
             result[_RC_ADJUSTMENT_SELECT_ROLE] = entity_id
 
+    result.update(_resolve_standby_roles(entries))
+
     # Fallback pass: roles whose canonical entity is disabled-by-default
     # upstream. Scanned separately (rather than as extra patterns in the first
     # pass) so the primary always wins regardless of registry iteration order.
@@ -464,7 +545,7 @@ def resolve_solis_entities(hass: HomeAssistant, config_entry_id: str) -> dict[st
 
     all_roles = (
         set(_SENSOR_SUFFIXES) | set(_SWITCH_SUFFIXES) | set(_BIT_SWITCHES)
-        | {_RC_ADJUSTMENT_SELECT_ROLE}
+        | {_RC_ADJUSTMENT_SELECT_ROLE} | {role for role, *_ in _STANDBY_ROLES}
     )
     missing = sorted(all_roles - result.keys())
     missing_required = [r for r in missing if r not in _OPTIONAL_ROLES]

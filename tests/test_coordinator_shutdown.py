@@ -186,3 +186,92 @@ async def test_a_tick_skipped_during_unload_does_not_rerun_after_it(monkeypatch)
     await asyncio.gather(running, closing)
 
     assert cycle.engine_runs == 1
+
+
+async def test_unload_wakes_the_inverter_before_the_control_module_shuts_down(monkeypatch):
+    """The power-on write needs the module's driver alive, so it runs first."""
+    cycle = _Cycle(monkeypatch)
+
+    async def release() -> None:
+        cycle.events.append("release")
+
+    cycle.coord._control_module.release_for_unload = release
+    await cycle.coord.async_shutdown()
+
+    assert cycle.events == ["release", "module shutdown"]
+
+
+async def test_unload_gives_up_on_a_hung_wake_and_still_shuts_down(monkeypatch, caplog):
+    """A power-on write that never returns must not hold the unload; it is logged."""
+    monkeypatch.setattr(coordinator_module, "_SHUTDOWN_WAKE_SECONDS", 0.01)
+    cycle = _Cycle(monkeypatch)
+
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
+    cycle.coord._control_module.release_for_unload = hang
+    with caplog.at_level(logging.WARNING):
+        await cycle.coord.async_shutdown()
+
+    assert cycle.events == ["module shutdown"]
+    assert any("power the inverter on" in r.getMessage() for r in caplog.records)
+
+
+async def test_unload_still_shuts_down_when_the_wake_fails(monkeypatch, caplog):
+    cycle = _Cycle(monkeypatch)
+    cycle.coord._control_module.release_for_unload = AsyncMock(side_effect=RuntimeError("boom"))
+
+    with caplog.at_level(logging.WARNING):
+        await cycle.coord.async_shutdown()
+
+    assert cycle.events == ["module shutdown"]
+    assert any("power the inverter on" in r.getMessage() for r in caplog.records)
+
+
+async def test_homeassistant_stop_wakes_the_inverter_before_the_control_module_shuts_down(monkeypatch):
+    """HA does not unload entries on stop, so the stop event itself runs the unload path."""
+    from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+
+    from tests.test_coordinator import _setup_ready_coordinator
+
+    coord = _setup_ready_coordinator()
+    monkeypatch.setattr(coordinator_module, "remove_stores", AsyncMock())
+    monkeypatch.setattr(coordinator_module.PersistentStore, "load", AsyncMock(return_value=None))
+    monkeypatch.setattr(coordinator_module, "async_track_utc_time_change", MagicMock())
+    monkeypatch.setattr(coordinator_module, "async_track_state_change_event", MagicMock())
+    await coord.async_setup()
+
+    event_name, on_stop = coord.hass.bus.async_listen_once.call_args.args
+    assert event_name == EVENT_HOMEASSISTANT_STOP
+
+    events: list[str] = []
+
+    async def release() -> None:
+        events.append("release")
+
+    coord._control_module = MagicMock(
+        release_for_unload=release, shutdown=lambda: events.append("module shutdown"),
+    )
+    await on_stop(MagicMock())
+
+    assert events == ["release", "module shutdown"]
+
+
+async def test_unload_wakes_the_inverter_while_a_cycle_still_holds_the_cycle_lock(monkeypatch):
+    """The wake does not queue behind a long cycle: it is bounded on its own."""
+    cycle = _Cycle(monkeypatch)
+
+    async def release() -> None:
+        cycle.events.append("release")
+
+    cycle.coord._control_module.release_for_unload = release
+    running = asyncio.create_task(cycle.coord._async_update_data())
+    await _let_tasks_run()
+
+    closing = asyncio.create_task(cycle.coord.async_shutdown())
+    await _let_tasks_run()
+
+    assert cycle.events == ["release"], "the wake waited for the running cycle"
+    cycle.release.set()
+    await asyncio.gather(running, closing)
+    assert cycle.events == ["release", "module shutdown"]

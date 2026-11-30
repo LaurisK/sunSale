@@ -89,37 +89,17 @@ def _assert_mass_balance(
 # ---------------------------------------------------------------------------
 
 
-def test_standby_idle_battery_solar_covers_load():
-    """StandBy: solar covers load entirely; battery untouched, no grid flow."""
-    cfg = default_battery_config()
-    out = _sim(mode=StorageMode.StandBy, solar_kwh=1.0, baseload_kwh=1.0)
+def test_standby_powers_the_inverter_off_so_the_house_runs_on_the_grid_and_solar_is_curtailed():
+    """StandBy: no PV is used, battery 0, the house load from the grid, no export."""
+    out = _sim(mode=StorageMode.StandBy, solar_kwh=1.0, baseload_kwh=0.5, sell_eur_kwh=0.15)
+    assert out.grid_in_kwh == pytest.approx(0.5)
     assert out.batt_charge_kwh == 0.0
     assert out.batt_discharge_kwh == 0.0
-    assert out.grid_in_kwh == 0.0
+    assert out.storage_drained_kwh == 0.0
+    assert out.curtailed_kwh == pytest.approx(1.0)
     assert out.grid_out_kwh == 0.0
-    assert out.curtailed_kwh == 0.0
     assert out.soc_out == pytest.approx(0.50)
-    _assert_mass_balance(out, solar_kwh=1.0, baseload_kwh=1.0, eff=cfg.round_trip_efficiency)
-
-
-def test_standby_charges_surplus_but_never_discharges():
-    """StandBy holds (no drain) but still soaks surplus solar; export stays off."""
-    cfg = default_battery_config()
-    out = _sim(mode=StorageMode.StandBy, solar_kwh=3.0, baseload_kwh=1.0, sell_eur_kwh=0.15)
-    # surplus = 2.0 kWh → charges (headroom 4.5, max 5.0 both allow); export off.
-    assert out.batt_charge_kwh == pytest.approx(2.0)
-    assert out.batt_discharge_kwh == 0.0
-    assert out.grid_out_kwh == 0.0
-    assert out.curtailed_kwh == 0.0
-    assert out.soc_out == pytest.approx(0.70)
-    _assert_mass_balance(out, solar_kwh=3.0, baseload_kwh=1.0, eff=cfg.round_trip_efficiency)
-
-
-def test_standby_load_only_imports_from_grid():
-    """StandBy: no solar, only load → battery untouched, grid imports load."""
-    out = _sim(mode=StorageMode.StandBy, solar_kwh=0.0, baseload_kwh=0.5)
-    assert out.grid_in_kwh == pytest.approx(0.5)
-    assert out.batt_discharge_kwh == 0.0
+    assert out.reward_eur == pytest.approx(-0.5 * 0.20)
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .contract.const import DOMAIN
+from .contract.const import CONF_USE_STANDBY_RESET_PENDING, DOMAIN
 from .orchestration.coordinator import SunSaleCoordinator
 
 
@@ -104,7 +104,9 @@ class _SunSaleSwitchBase(CoordinatorEntity, RestoreEntity, SwitchEntity):
 
 
 class AutomationSwitch(_SunSaleSwitchBase):
-    """When off the coordinator still computes schedules but does not send commands.
+    """When off the coordinator still computes schedules but sends no commands.
+
+    The one exception: it powers the inverter back on if sunSale powered it off.
 
     State is persisted via RestoreEntity so it survives HA restarts.
     Defaults to OFF on first install.
@@ -122,17 +124,49 @@ class AutomationSwitch(_SunSaleSwitchBase):
 
 
 class UseStandbySwitch(_SunSaleSwitchBase):
-    """When on the scheduler may pick StandBy (battery idle) during no-generation windows.
+    """When on the scheduler may plan StandBy, the inverter's power-off, at night.
 
-    When off StandBy is removed from the DP action set, so the planner falls back
-    to SelfUse during nighttime — the battery stays available to cover load
-    instead of sitting idle. Defaults to ON so existing installs see no change.
+    StandBy is planned only in slots with the sun below the horizon (at the home
+    location), at any battery charge, and only where it beats keeping the inverter
+    on. When off StandBy is removed from the DP action set, so the planner falls
+    back to SelfUse. Defaults to OFF for a new entry; the upgrade to config entry
+    minor version 2 switches it off once for an existing one.
     """
 
     _attr_name = "sunSale Use Standby"
     _attr_icon = "mdi:battery-clock"
     _unique_suffix = "use_standby"
     _flag = "use_standby"
+
+    async def async_turn_off(self, **kwargs) -> None:
+        """Switch off and release a manual ``stand_by`` override, which needs this on."""
+        await super().async_turn_off(**kwargs)
+        await self.coordinator.reset_standby_override()
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the saved state, apply the one-time upgrade reset, release a stand_by override.
+
+        The config-entry migration to minor version 2 leaves a marker in the
+        options; while it is there the restored state is overridden with off and
+        the marker is removed, so a later setup keeps whatever the user chose.
+        Once the state is settled, a manual ``stand_by`` override restored by the
+        select (whichever platform was set up first) is released if Use Standby
+        is off.
+        """
+        await super().async_added_to_hass()
+        if CONF_USE_STANDBY_RESET_PENDING in self._entry.options:
+            self.coordinator.knobs.use_standby = False
+            self.async_write_ha_state()
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                options={
+                    k: v for k, v in self._entry.options.items()
+                    if k != CONF_USE_STANDBY_RESET_PENDING
+                },
+            )
+        self.coordinator.use_standby_restored = True
+        if not self.coordinator.knobs.use_standby:
+            await self.coordinator.reset_standby_override()
 
 
 class AllowGridChargingSwitch(_SunSaleSwitchBase):

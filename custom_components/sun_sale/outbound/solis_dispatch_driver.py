@@ -248,7 +248,12 @@ class SolisDispatchDriver:
         return self._base.capability(now)
 
     def decode_observed(self) -> StorageMode:
-        """Decode the live StorageMode, reporting a running dispatch as its forced mode."""
+        """Decode the live StorageMode, reporting a running dispatch as its forced mode.
+
+        A powered-down inverter is StandBy whatever a cached dispatch readback says.
+        """
+        if self._base.is_powered_off():
+            return StorageMode.StandBy
         return self._dispatch_mode() or self._base.decode_observed()
 
     def observe(self, now: datetime) -> InverterModeReading:
@@ -268,7 +273,7 @@ class SolisDispatchDriver:
         """
         reading = self._base.observe(now)
         mode = self._dispatch_mode()
-        if mode is None or reading.raw_state is None:
+        if mode is None or reading.raw_state is None or self._base.is_powered_off():
             return reading
         return replace(reading, mode=mode)
 
@@ -303,15 +308,21 @@ class SolisDispatchDriver:
 
     # --- Write side ------------------------------------------------------ #
 
+    async def wake(self, fresh: bool = False, adopt: bool = False) -> bool:
+        """Boot the inverter if sunSale powered it down, or if ``adopt`` (delegated)."""
+        return await self._base.wake(fresh=fresh, adopt=adopt)
+
     async def apply_mode(
         self, mode: StorageMode, spec: StorageModeSpec, force: bool = False
     ) -> None:
         """Drive ``mode``, using Remote Dispatch for the forced modes.
 
-        A forced mode is one atomic dispatch call. Every other mode releases
-        dispatch **first** — leaving it engaged would have the inverter chase a
-        stale power target underneath the register-level mode — and then applies
-        through the register path unchanged.
+        A forced mode is one atomic dispatch call, written after the inverter
+        is powered on (a dispatch written to a powered-down inverter is lost).
+        Every other mode releases dispatch **first** — leaving it engaged would
+        have the inverter chase a stale power target underneath the
+        register-level mode — and then applies through the register path, which
+        powers the inverter on, or off for StandBy, around its register writes.
 
         Args:
             mode: Target storage mode.
@@ -328,6 +339,7 @@ class SolisDispatchDriver:
             await self._release()
             await self._base.apply_mode(mode, spec, force=force)
             return
+        await self._base.wake()
         watts = self._dispatch_watts(mode)
         payload: dict[str, Any] = {
             "mode": dispatch_mode,
@@ -398,7 +410,8 @@ class SolisDispatchDriver:
             commanded: The mode whose targets to compare against, or ``None``.
 
         Returns:
-            Canonical rows in write order, dispatch rows last.
+            Canonical rows in write order (the power row among the register
+            rows), dispatch rows last.
         """
         if commanded is not None and not self._supported():
             # Fallback path: the surface is purely the register driver's.
@@ -411,6 +424,7 @@ class SolisDispatchDriver:
             rows = list(self._base.control_surface_for_spec(
                 self._without_rc(base_spec) if base_spec is not None else None,
             ))
+            rows.extend(self._base.power_rows(commanded))
         else:
             rows = list(self._base.control_surface(commanded))
         if commanded is None:

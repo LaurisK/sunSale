@@ -205,6 +205,10 @@ CONF_BMS_BATTERY_POWER = "bms_battery_power"
 # Optional custom sidebar-panel title. Blank → the default "sunSale" for every
 # entry; set per entry to name each instance when more than one exists.
 CONF_PANEL_TITLE = "panel_title"
+# One-shot marker in a config entry's options, set by the migration to minor
+# version 2 and consumed (removed) by the Use Standby switch, which applies the
+# reset to off it asks for. Never written by a flow, never present on a new entry.
+CONF_USE_STANDBY_RESET_PENDING = "use_standby_reset_pending"
 CONF_INVERTER_ENTITY_GRID_IMPORT_ENERGY = "inverter_entity_grid_import_energy"
 CONF_INVERTER_ENTITY_GRID_EXPORT_ENERGY = "inverter_entity_grid_export_energy"
 # Daily-resetting battery charge/discharge energy counters (kWh). Feed the
@@ -487,7 +491,7 @@ MODE_HISTORY_RETENTION_DAYS = 2
 # Schedule policy switches — user-toggleable flags that constrain the DP
 # scheduler's action set. Defaults preserve the historical "all modes
 # available" behaviour so existing installs see no change after upgrade.
-DEFAULT_SCHEDULE_USE_STANDBY = True
+DEFAULT_SCHEDULE_USE_STANDBY = False
 DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING = True
 DEFAULT_SCHEDULE_ALLOW_FEED_IN = True
 DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID = True

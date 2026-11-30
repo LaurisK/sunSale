@@ -7,6 +7,15 @@ the action set {SelfUse, NoExport, StandBy, GridCharge, Discharge, FeedIn}. Per-
 physics is delegated to ``pipeline.slot_physics.simulate_slot`` so the planner
 and any diagnostics see identical energy flows for the same (mode, slot) pair.
 
+StandBy is the inverter's own power-off, so it is offered only at night: in slots
+whose start and end have the sun below the horizon at the home location
+(``_night_slots``), at any SoC, and never by the solar forecast. It has the lowest
+priority: it is taken only where it beats every other choice by more than
+``_STANDBY_WIN_EUR``, so a tie keeps the inverter on. At the minimum SoC the
+battery gives the house nothing either way, so a night slot there ties and the
+tie goes to StandBy. With Use Standby off, a driver that cannot power
+off, or no home location, StandBy is not offered at all.
+
 Scope:
   - per-slot house load and its cover efficiency (H / D, capped at the round-trip
     efficiency) from BaseLoadProfile (local-hour buckets).
@@ -117,6 +126,7 @@ from ..contract.models import (
 )
 from .discharge_gate import PRICE_EPS
 from .slot_physics import SlotOutcome, simulate_slot, spillover_kwh
+from .solar_geometry import solar_elevation_deg
 
 # Action set the DP may pick — the canonical dispatchable-mode tuple shared
 # with the operator override (see contract.models.DISPATCHABLE_MODES). The
@@ -161,6 +171,12 @@ _BUY_ORDER_PRICE_MARGIN_EUR_KWH = 0.01
 _GRID_MODES: frozenset[StorageMode] = frozenset({
     StorageMode.GridCharge, StorageMode.Discharge,
 })
+
+# StandBy switches the inverter off, which the model prices only as "no PV, the
+# battery untouched, the house on the grid": it is taken in a night slot only
+# when its total beats every other choice by more than this (EUR), so a tie
+# leaves the inverter on.
+_STANDBY_WIN_EUR = 1e-9
 
 # A plan whose peak SoC is within this of max_soc counts as filling the battery.
 # The DP's SoC buckets are ~2 % apart, so the forward roll can stop just short of
@@ -378,6 +394,9 @@ def optimize_schedule(
     current_mode: StorageMode | None = None,
     mode_change_penalty: float = DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     use_standby: bool = True,
+    power_off_available: bool = False,
+    latitude: float | None = None,
+    longitude: float | None = None,
     allow_grid_charging: bool = True,
     allow_feed_in: bool = True,
     allow_discharge_to_grid: bool = True,
@@ -415,8 +434,18 @@ def optimize_schedule(
         mode_change_penalty: EUR per storage-side kWh moved by the battery
             when the chosen mode differs from the previous slot's mode.
         use_standby: When False, StandBy is removed from the DP action set so the
-            planner picks SelfUse during no-generation windows (battery stays
-            available to cover load instead of sitting idle).
+            planner picks SelfUse at night (battery stays available to cover load
+            instead of sitting idle). When True, StandBy (the inverter's
+            power-off) is offered in night slots (sun below the horizon at both
+            ends, at ``latitude`` / ``longitude``) at any SoC, and taken only
+            where it beats every other choice by more than ``_STANDBY_WIN_EUR``;
+            in a night slot at the minimum SoC a tie goes to StandBy (every other
+            choice stays open). It is closed in daylight.
+        power_off_available: Whether the driver can power the inverter off (see
+            ``InverterCapability.power_off_available``); ``False`` offers no
+            StandBy.
+        latitude: Home latitude in degrees (``None`` offers no StandBy).
+        longitude: Home longitude in degrees (``None`` offers no StandBy).
         allow_grid_charging: When False, GridCharge is removed from the DP action
             set so the planner never force-charges the battery from grid.
         allow_feed_in: When False, FeedIn is removed; export to the grid still
@@ -518,17 +547,27 @@ def optimize_schedule(
 
     actions = _filter_actions(
         _ACTIONS,
-        use_standby=use_standby,
+        use_standby=(
+            use_standby and power_off_available
+            and latitude is not None and longitude is not None
+        ),
         allow_grid_charging=allow_grid_charging,
         allow_feed_in=allow_feed_in,
         allow_discharge_to_grid=allow_discharge_to_grid,
     )
+    night_slots = (
+        _night_slots(future_slots, latitude, longitude)
+        if StorageMode.StandBy in actions and latitude is not None and longitude is not None
+        else None
+    )
 
-    # Degenerate envelope (min_soc == max_soc) — no usable battery; emit StandBy.
+    # Degenerate envelope (min_soc == max_soc) — no usable battery; StandBy at
+    # night (the envelope is one SoC), SelfUse elsewhere.
     if not bucketer.has_envelope:
         return replace(_standby_only_schedule(
             future_slots, baseload_kwh, cover_eff, solar_kwh, slot_hours,
             battery_config, cap_kwh, degradation_cost, export_limit_kw, now,
+            night_slots if night_slots is not None else [False] * len(future_slots),
         ), gate=idle_gate, precharge=idle_precharge)
 
     flat_per_kwh = _terminal_value_per_storage_kwh(
@@ -640,7 +679,7 @@ def optimize_schedule(
             battery_config, cap_kwh, degradation_cost, export_limit_kw,
             bucketer, valuation, mode_change_penalty, actions,
             max_discharge_to_grid_kw, discharge_mask,
-            feed_in_mask, pins, closed, outcomes, waypoint,
+            feed_in_mask, pins, closed, outcomes, waypoint, night_slots,
         )
         return _Plan(choice, roll(choice, solar_kwh))
 
@@ -977,6 +1016,27 @@ def _plan_value(
     return schedule.total_expected_profit_eur + _terminal_value(
         schedule.slots[-1].expected_soc_after, floor_soc, cap_kwh, terminal,
     )
+
+
+def _night_slots(
+    future_slots: list[PriceSlot], latitude: float, longitude: float,
+) -> list[bool]:
+    """Return which slots are night: the sun is below the horizon at the start and the end.
+
+    Args:
+        future_slots: Slots to schedule (chronological, timezone-aware).
+        latitude: Home latitude in degrees, positive north.
+        longitude: Home longitude in degrees, positive east.
+
+    Returns:
+        One flag per slot, ``True`` where ``solar_elevation_deg`` is below zero at
+        both ends of the slot.
+    """
+    return [
+        solar_elevation_deg(p.start, latitude, longitude) < 0.0
+        and solar_elevation_deg(p.end, latitude, longitude) < 0.0
+        for p in future_slots
+    ]
 
 
 def _filter_actions(
@@ -1474,7 +1534,7 @@ class _Bucketer:
 
     Buckets are evenly spaced from min_soc to max_soc, inclusive. Bucket 0
     is min_soc; bucket N-1 is max_soc. ``has_envelope`` is False when the
-    SoC envelope collapses to a point — the DP must fall back to StandBy.
+    SoC envelope collapses to a point — the DP must fall back to a fixed plan.
     """
 
     def __init__(self, min_soc: float, max_soc: float, n_buckets: int) -> None:
@@ -1598,6 +1658,7 @@ def _run_dp(
     closed: frozenset[StorageMode] = frozenset(),
     outcomes: _OutcomeTable | None = None,
     waypoint: _Waypoint | None = None,
+    night_slots: list[bool] | None = None,
 ) -> list[list[list[StorageMode]]]:
     """Backward DP — compute the optimal mode for every (slot, soc_bucket, prev_mode) cell.
 
@@ -1644,6 +1705,13 @@ def _run_dp(
             :class:`_Waypoint`), added to the value layer of that boundary. It
             also closes StandBy in the slots before the boundary and GridCharge
             from it on. ``None`` adds nothing.
+        night_slots: Per-slot flags from :func:`_night_slots`. StandBy is closed
+            in a slot flagged ``False``; in a night slot it competes with the other
+            choices and wins only by more than ``_STANDBY_WIN_EUR``, except in the
+            bottom SoC bucket (``min_soc``), where a tie goes to StandBy (every
+            other choice stays open, so forecast PV keeps its value). A pinned
+            slot keeps its pin and StandBy is never pinned. ``None`` applies no
+            gate.
 
     Returns:
         ``choice[t][b][m]`` — the optimal StorageMode for slot ``t`` when the
@@ -1708,11 +1776,27 @@ def _run_dp(
                 {StorageMode.StandBy} if t < waypoint.boundary_index else {StorageMode.GridCharge}
             )
         pin = None if pinned is None or pinned[t] not in actions else pinned[t]
-        allowed = [
+        allowed_outside = [
             action == pin if pin is not None else action not in barred
             for action in actions
         ]
+        # StandBy is never pinned and never offered by day: a night slot lets it
+        # compete (``standby_open``), and a tie at its bottom bucket goes to StandBy.
+        standby_open = (
+            pin is None and StorageMode.StandBy in actions
+            and StorageMode.StandBy not in barred
+            and (night_slots is None or night_slots[t])
+        )
+        if night_slots is not None and not standby_open:
+            allowed_outside = [
+                ok and action != StorageMode.StandBy
+                for ok, action in zip(allowed_outside, actions, strict=True)
+            ]
         for b in range(n_buckets):
+            # Rule F is a tie-break, not a closure: every allowed action stays open
+            # at the floor, so a night slot with forecast PV still values it.
+            at_floor = standby_open and night_slots is not None and b == 0
+            allowed = allowed_outside
             soc_in = bucketer.to_soc(b)
             # Per-action outcome is independent of prev_mode (only the penalty
             # depends on it), so compute outcomes once per (b, action) and
@@ -1763,6 +1847,7 @@ def _run_dp(
             for prev_m in range(n_prev):
                 best_total = float("-inf")
                 best_mode = fallback_mode
+                standby_total = float("-inf")
                 for action_idx, action in enumerate(actions):
                     entry = per_action[action_idx]
                     if entry is None:
@@ -1779,9 +1864,22 @@ def _run_dp(
                         + frac * (next_layer[hi][action_idx] - next_layer[lo][action_idx])
                     )
                     total = reward - penalty + v_next
+                    if action == StorageMode.StandBy:
+                        standby_total = total
+                        continue
                     if total > best_total:
                         best_total = total
                         best_mode = action
+                # Lowest priority: StandBy wins only by more than the margin, so a
+                # tie keeps the powered mode. At the bottom bucket of a night slot
+                # the battery gives the house nothing either way, so a tie goes to
+                # StandBy: they look equally good, power off.
+                if standby_total > float("-inf") and (
+                    standby_total >= best_total if at_floor
+                    else standby_total > best_total + _STANDBY_WIN_EUR
+                ):
+                    best_total = standby_total
+                    best_mode = StorageMode.StandBy
                 value[t][b][prev_m] = best_total
                 choice[t][b][prev_m] = best_mode
         if waypoint is not None and waypoint.boundary_index == t:
@@ -2014,7 +2112,7 @@ def _reason_for(
     if mode == StorageMode.NoExport:
         return f"Self-use, no export; solar→batt {outcome.batt_charge_kwh:.2f} kWh"
     if mode == StorageMode.StandBy:
-        return "Idle"
+        return "Inverter powered down"
     return str(mode.value)
 
 
@@ -2044,8 +2142,9 @@ def _standby_only_schedule(
     deg_cost: float,
     export_limit_kw: float | None,
     now: datetime,
+    standby_slots: list[bool],
 ) -> Schedule:
-    """Emit StandBy for every slot — used when the SoC envelope is degenerate.
+    """Emit StandBy in the night slots and SelfUse elsewhere — used when the SoC envelope is degenerate.
 
     Args:
         future_slots: Slots to schedule.
@@ -2058,17 +2157,21 @@ def _standby_only_schedule(
         deg_cost: Degradation cost EUR/kWh.
         export_limit_kw: Deployment export cap.
         now: Cycle timestamp.
+        standby_slots: Per slot, whether the StandBy gate allows it (Use Standby
+            on, a driver that can power off, a night slot); all False when it never
+            does.
 
     Returns:
-        Schedule whose every slot is StandBy.
+        Schedule with StandBy in the allowed slots and SelfUse in the rest.
     """
     soc = battery_config.min_soc
     schedule_slots: list[ScheduleSlot] = []
     total = 0.0
     for t, price in enumerate(future_slots):
+        mode = StorageMode.StandBy if standby_slots[t] else StorageMode.SelfUse
         outcome = simulate_slot(
             soc_in=soc,
-            mode=StorageMode.StandBy,
+            mode=mode,
             solar_kwh=solar_kwh[t],
             baseload_kwh=baseload_kwh[t],
             buy_eur_kwh=price.buy_eur_kwh,
@@ -2080,7 +2183,7 @@ def _standby_only_schedule(
             export_limit_kw=export_limit_kw,
             load_cover_eff=cover_eff[t],
         )
-        schedule_slots.append(_make_schedule_slot(price, StorageMode.StandBy, outcome, slot_hours))
+        schedule_slots.append(_make_schedule_slot(price, mode, outcome, slot_hours))
         total += outcome.reward_eur
         soc = outcome.soc_out
     return Schedule(

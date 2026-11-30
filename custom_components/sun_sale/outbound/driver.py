@@ -53,6 +53,11 @@ from ..contract.models import InverterCapability, InverterModeReading, StorageMo
 
 ControlStatus = Literal["match", "mismatch", "unknown", "no_target"]
 
+# Reserved ``ControlRow.name`` of the inverter-power row. The verify loop counts
+# it (it covers sunSale's own command); the in-slot drift check leaves it out,
+# because a power state changed from outside is repaired only at a slot change.
+POWER_ROW_NAME = "power_state"
+
 
 @dataclass(frozen=True)
 class ControlRow:
@@ -174,6 +179,28 @@ class InverterDriver(Protocol):
         Args:
             mode: The mode still being held.
             spec: Opaque per-platform spec for ``mode``.
+        """
+        ...
+
+    async def wake(self, fresh: bool = False, adopt: bool = False) -> bool:
+        """Power the inverter on if the driver's StandBy powered it down.
+
+        Called by the control module only, under its dispatch lock. Idempotent:
+        an inverter that is already on is left alone, and so is one that somebody
+        other than sunSale powered off, unless ``adopt`` is set.
+
+        Args:
+            fresh: Treat a power readback not reported since sunSale started as
+                unknown (the start wake). Drivers with no power control ignore it.
+            adopt: Power on an inverter found off even though sunSale did not
+                power it off (a slot change; a start with Use Standby on).
+                Drivers with no power control ignore it.
+
+        Returns:
+            ``True`` when the inverter is on or was just commanded on, and for a
+            driver whose StandBy never powers anything down (nothing to wake).
+            ``False`` when its power state is unknown and nothing was written -
+            the caller retries later.
         """
         ...
 

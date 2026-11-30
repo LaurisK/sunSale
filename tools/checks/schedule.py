@@ -1,8 +1,10 @@
 """Schedule deep check, SoC sparkline, and schedule TUI widgets."""
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
 
@@ -22,6 +24,30 @@ _GRID_MODE_VALUES = frozenset({"grid_charge", "discharge"})
 _STAGES = frozenset({1, 2, 3, 4, 5, 6})
 _HOUSE_RESERVE_STAGE = 3
 _BUY_ORDER_STAGE = 4
+
+# StandBy (the inverter's power-off) is planned only in slots with the sun below
+# the horizon at both ends. A night slot that starts at the minimum SoC must idle
+# as StandBy (or buy), within this SoC tolerance of the floor.
+_FLOOR_SOC_TOL = 0.001
+
+
+def _load_solar_elevation_deg():
+    """Return ``pipeline.solar_geometry.solar_elevation_deg``, loaded from its file.
+
+    The module is pure standard library; loading it by path keeps this tool from
+    importing the integration package, whose ``__init__`` needs Home Assistant.
+    """
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components" / "sun_sale" / "pipeline" / "solar_geometry.py"
+    )
+    spec = importlib.util.spec_from_file_location("_sunsale_solar_geometry", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.solar_elevation_deg
+
+
+_solar_elevation_deg = _load_solar_elevation_deg()
 
 # Mirrors ``inbound.observer.battery_trade.BOUGHT_CARRY_LIMIT``: the longest a
 # derived-power sample is held across a gap into a counting window.
@@ -200,6 +226,10 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
     now = datetime.now(UTC)
     last_dt: datetime | None = None
     computed_profit = 0.0
+    battery = snap.inputs.get("battery") or {}
+    soc_before: float | None = battery.get("soc")
+    effective = policy.get("effective") or {}
+    buy_order_boundary = _utc(((schedule.get("buy_order") or {}).get("boundary")) or "")
 
     for s in slots:
         start_str = s.get("start", "")
@@ -239,6 +269,14 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
             result.mismatches.append(f"stage {start_str}")
             result.overall_ok = False
 
+        problem = _standby_problem(
+            s, soc_before, effective, policy.get("use_standby"), buy_order_boundary,
+        )
+        if problem is not None:
+            ok = False
+            result.mismatches.append(f"{s.get('mode')} {start_str}: {problem}")
+            result.overall_ok = False
+
         raw_soc = s.get("expected_soc_after")
         soc_pct = round(raw_soc * 100.0, 1) if raw_soc is not None else None
         result.slot_rows.append({
@@ -255,6 +293,7 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
 
         if start_dt is not None:
             last_dt = start_dt
+        soc_before = raw_soc
 
     result.computed_profit_sum = computed_profit
     if result.slot_count > 0 and abs(computed_profit - result.total_expected_profit_eur) > 1e-3:
@@ -312,6 +351,66 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
             result.overall_ok = False
 
     return result
+
+
+def _standby_problem(
+    row: dict, soc_before: float | None, effective: dict, use_standby: bool | None,
+    buy_order_boundary: datetime | None = None,
+) -> str | None:
+    """Return why a slot breaks the StandBy night gate, or ``None`` when it holds.
+
+    The gate: a ``stand_by`` slot needs Use Standby on, a driver that can power
+    off, a known home location, and the sun below the horizon at the slot's start
+    and end. Rule F: with all of that available, a night slot that starts at the
+    minimum SoC powers off or buys (``grid_charge``), never keeps a powered mode,
+    unless the plan could not choose StandBy there: a slot ending inside a stage-4
+    buy-order window (the waypoint bars StandBy) or one an earlier stage pinned
+    (it carries a stage tag) is not held to rule F.
+
+    Args:
+        row: The schedule slot.
+        soc_before: SoC at the start of the slot (the previous slot's end, or the
+            battery's reading for the first), or ``None`` when unknown.
+        effective: ``schedule_policy.effective`` (``power_off_available``,
+            ``latitude``, ``longitude``, ``min_soc``).
+        use_standby: The policy's Use Standby flag, or ``None`` when absent.
+        buy_order_boundary: ``outputs.schedule.buy_order.boundary``, the end of the
+            order's window, or ``None``.
+
+    Returns:
+        A short description of the broken condition, or ``None``.
+    """
+    mode = row.get("mode")
+    gate_open = use_standby is not False and bool(effective.get("power_off_available"))
+    latitude, longitude = effective.get("latitude"), effective.get("longitude")
+    start, end = _utc(row.get("start", "")), _utc(row.get("end", ""))
+    night = (
+        latitude is not None and longitude is not None
+        and start is not None and end is not None
+        and _solar_elevation_deg(start, latitude, longitude) < 0.0
+        and _solar_elevation_deg(end, latitude, longitude) < 0.0
+    )
+    if mode == "stand_by":
+        if use_standby is False:
+            return "planned with Use Standby off"
+        if not effective.get("power_off_available"):
+            return "planned with no power-off available"
+        if latitude is None or longitude is None:
+            return "planned with no home location"
+        if start is not None and end is not None and not night:
+            return "planned with the sun above the horizon"
+        return None
+    min_soc = effective.get("min_soc")
+    in_buy_window = (
+        buy_order_boundary is not None and end is not None and end <= buy_order_boundary
+    )
+    if (
+        gate_open and night and min_soc is not None and soc_before is not None
+        and soc_before <= min_soc + _FLOOR_SOC_TOL and mode != "grid_charge"
+        and row.get("stage") is None and not in_buy_window
+    ):
+        return f"night slot at the minimum SoC {soc_before:.3f} not idling as stand_by"
+    return None
 
 
 def _check_feed_in_floor(

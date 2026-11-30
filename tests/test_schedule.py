@@ -625,6 +625,12 @@ def _run_with_policy(
     allow_grid_charging: bool = True,
     soc: float = 0.50,
     solar=None,
+    power_off_available: bool = False,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    mode_change_penalty: float | None = None,
+    prev_mode: StorageMode | None = None,
+    baseload_kw: float | None = None,
 ):
     """Run the optimiser with explicit policy flags; returns the Schedule."""
     bc = default_battery_config()
@@ -635,10 +641,19 @@ def _run_with_policy(
     ps = build_price_series(prices, tc, now=NOW)
     gen = _make_gen_series(solar or [])
     calc = calculate(ps, gen, NOW)
+    extra = {} if mode_change_penalty is None else {"mode_change_penalty": mode_change_penalty}
+    if baseload_kw is not None:
+        extra["base_load_profile"] = _flat_baseload(baseload_kw)
+        extra["local_tz"] = UTC
     return optimize_schedule(
         ps, calc, bc, state, deg, NOW,
         use_standby=use_standby,
+        power_off_available=power_off_available,
+        latitude=latitude,
+        longitude=longitude,
         allow_grid_charging=allow_grid_charging,
+        current_mode=prev_mode,
+        **extra,
     )
 
 
@@ -655,6 +670,155 @@ def test_use_standby_off_excludes_standby_mode():
         soc=bc.min_soc,
     )
     assert all(s.mode != StorageMode.StandBy for s in result.slots)
+
+
+# ---------------------------------------------------------------------------
+# StandBy is the inverter's power-off: offered only at night, at any SoC
+# ---------------------------------------------------------------------------
+
+_LAT, _LON = 54.7, 25.3            # Vilnius; on 2024-01-15 the sun is up 06:10-14:20 UTC
+_NIGHT_HOURS = (0, 1, 2, 3, 4, 5, 15, 16, 17, 18, 19, 20, 21, 22, 23)  # UTC, both ends below
+_MIN_SOC = 0.10                    # the default battery's min_soc, DP bucket 0
+_NIGHT = {"power_off_available": True, "latitude": _LAT, "longitude": _LON}
+
+
+def _standby_hours(result) -> list[int]:
+    return [s.start.hour for s in result.slots if s.mode == StorageMode.StandBy]
+
+
+def _modes(result) -> list[tuple[StorageMode, float]]:
+    return [(s.mode, s.expected_soc_after) for s in result.slots]
+
+
+def _cheap_night_dear_morning() -> list:
+    """Cheap grid power 00:00-05:00, dear 15:00-20:00: holding the charge through the night pays."""
+    return [
+        make_price(h, 0.03 if h <= 5 else 0.40 if 15 <= h <= 20 else 0.12)
+        for h in range(24)
+    ]
+
+
+def test_the_night_hours_of_the_test_location_are_the_ones_with_the_sun_below_the_horizon():
+    """Pins the geometry the tests below rely on, from the public elevation function."""
+    from custom_components.sun_sale.pipeline.solar_geometry import solar_elevation_deg
+
+    dark = [
+        h for h in range(24)
+        if solar_elevation_deg(NOW + timedelta(hours=h), _LAT, _LON) < 0
+        and solar_elevation_deg(NOW + timedelta(hours=h + 1), _LAT, _LON) < 0
+    ]
+    assert dark == list(_NIGHT_HOURS)
+
+
+def test_standby_is_planned_at_night_at_a_charge_well_above_the_minimum_when_holding_pays():
+    """Night, SoC 0.6, cheap grid now and dear grid later: the battery is kept, the house on the grid."""
+    result = _run_with_policy(
+        _cheap_night_dear_morning(), soc=0.6, baseload_kw=0.5, allow_grid_charging=False, **_NIGHT,
+    )
+
+    standby = _standby_hours(result)
+    assert standby, "holding the charge for the dear hours pays, so StandBy is chosen"
+    assert set(standby) <= set(_NIGHT_HOURS)
+    assert result.slots[standby[0]].expected_soc_after > _MIN_SOC + 0.2
+
+
+def test_standby_is_never_planned_in_a_slot_with_the_sun_above_the_horizon():
+    """Whatever the prices and SoC, no StandBy slot starts or ends in daylight."""
+    for soc in (_MIN_SOC, 0.6):
+        result = _run_with_policy(
+            _cheap_night_dear_morning(), soc=soc, baseload_kw=0.5, allow_grid_charging=False, **_NIGHT,
+        )
+        assert set(_standby_hours(result)) <= set(_NIGHT_HOURS)
+
+
+def test_standby_is_not_planned_above_the_minimum_soc_on_flat_prices_a_tie_keeps_the_inverter_on():
+    """Flat prices: powering off gains nothing, so a slot starting above min_soc stays powered."""
+    prices = [make_price(h, 0.10) for h in range(24)]
+    result = _run_with_policy(prices, soc=0.6, baseload_kw=0.5, allow_grid_charging=False, **_NIGHT)
+
+    soc_before = [0.6, *(s.expected_soc_after for s in result.slots[:-1])]
+    for slot, before in zip(result.slots, soc_before, strict=True):
+        if slot.mode == StorageMode.StandBy:
+            assert before <= _MIN_SOC + 1e-9, f"StandBy at {slot.start.hour}h above the minimum SoC"
+    assert result.slots[0].mode != StorageMode.StandBy
+
+
+def test_standby_still_wins_at_the_largest_mode_change_penalty():
+    """Leaving StandBy costs penalty x one slot's throughput; at 0.10 EUR/kWh it does not block it."""
+    result = _run_with_policy(
+        _cheap_night_dear_morning(), soc=0.6, mode_change_penalty=0.10, baseload_kw=0.5,
+        allow_grid_charging=False, **_NIGHT,
+    )
+
+    assert _standby_hours(result)
+
+
+def test_a_night_slot_at_the_minimum_soc_idles_as_standby():
+    """At min_soc the battery gives the house nothing either way: the night idles powered off."""
+    prices = [make_price(h, 0.10) for h in range(24)]
+    result = _run_with_policy(prices, soc=_MIN_SOC, **_NIGHT)
+
+    modes = {s.start.hour: s.mode for s in result.slots}
+    assert all(modes[h] == StorageMode.StandBy for h in range(0, 6))
+    assert all(modes[h] != StorageMode.StandBy for h in range(6, 15))
+
+
+def test_a_daylight_slot_at_the_minimum_soc_is_never_standby():
+    prices = [make_price(h, 0.10) for h in range(24)]
+    result = _run_with_policy(prices, soc=_MIN_SOC, solar=[make_solar(10, 1.0)], **_NIGHT)
+
+    assert not set(_standby_hours(result)) & set(range(6, 15))
+
+
+def test_a_night_floor_slot_with_forecast_pv_keeps_its_pv_value():
+    """Rule F is a tie-break: at min SoC a slot the sun model calls night but the forecast
+    says has PV (a wrong location, twilight) is not powered off and curtailed."""
+    prices = [make_price(h, 0.20) for h in range(24)]
+    solar = [make_solar(h, 1.5) for h in _NIGHT_HOURS]
+    with_standby = _run_with_policy(prices, soc=_MIN_SOC, solar=solar, **_NIGHT)
+    without = _run_with_policy(prices, soc=_MIN_SOC, solar=solar, use_standby=False)
+
+    assert without.total_expected_profit_eur > 0.0
+    assert with_standby.total_expected_profit_eur == pytest.approx(without.total_expected_profit_eur)
+    assert not set(_standby_hours(with_standby)) & set(_NIGHT_HOURS)
+
+
+def test_a_night_slot_at_the_minimum_soc_still_grid_charges_when_a_cheap_slot_pays():
+    """The floor rule leaves GridCharge open: a cheap night buys instead of idling."""
+    cheap, dear = range(0, 6), range(15, 21)
+    prices = [
+        make_price(h, 0.02 if h in cheap else 0.40 if h in dear else 0.12) for h in range(24)
+    ]
+    result = _run_with_policy(prices, soc=_MIN_SOC, **_NIGHT)
+
+    charged = [s for s in result.slots if s.mode == StorageMode.GridCharge]
+    assert charged
+    assert all(s.start.hour in cheap for s in charged)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"power_off_available": False, "latitude": _LAT, "longitude": _LON},
+    {"power_off_available": True, "latitude": None, "longitude": _LON},
+    {"power_off_available": True, "latitude": _LAT, "longitude": None},
+])
+def test_no_standby_without_a_power_off_or_a_home_location(kwargs):
+    """No power-off control, or no location to compute the sun at: the plan is the one with Use Standby off."""
+    prices = _cheap_night_dear_morning()
+    result = _run_with_policy(prices, soc=0.6, **kwargs)
+    switched_off = _run_with_policy(prices, soc=0.6, use_standby=False)
+
+    assert _standby_hours(result) == []
+    assert _modes(result) == _modes(switched_off)
+    assert result.total_expected_profit_eur == pytest.approx(switched_off.total_expected_profit_eur)
+
+
+def test_use_standby_off_plans_the_same_with_or_without_power_off_and_location():
+    prices = _cheap_night_dear_morning()
+    off_with = _run_with_policy(prices, soc=_MIN_SOC, use_standby=False, **_NIGHT)
+    off_without = _run_with_policy(prices, soc=_MIN_SOC, use_standby=False)
+
+    assert _standby_hours(off_with) == []
+    assert _modes(off_with) == _modes(off_without)
 
 
 def test_allow_grid_charging_off_excludes_grid_charge_mode():
@@ -1132,26 +1296,50 @@ def test_days_beyond_the_forecast_are_skipped():
 # ---------------------------------------------------------------------------
 
 
-def test_envelope_collapsed_to_one_soc_plans_standby_and_still_reports_the_average():
-    """min_soc == max_soc leaves no usable battery: every slot StandBy, nothing earned, no crash."""
+def _run_collapsed_envelope(
+    *, solar=None, use_standby: bool = True, power_off_available: bool = True,
+    latitude: float | None = _LAT,
+):
+    """Plan a dark-or-sunny day on a battery whose min and max SoC are both 0.5."""
     bc = replace(default_battery_config(), min_soc=0.5, max_soc=0.5)
     state = default_battery_state(0.5)
     state.estimated_capacity_kwh = bc.nominal_capacity_kwh
     deg = degradation_cost_per_kwh(bc, state)
     prices = [make_price(h, 0.30 if h == 18 else 0.05) for h in range(24)]
     ps = build_price_series(prices, default_tariff_config(), now=NOW)
-    calc = calculate(ps, _make_gen_series([]), NOW)
+    calc = calculate(ps, _make_gen_series(solar or []), NOW)
     average = RunningSellAverage(value_eur_kwh=0.2, day=NOW.date())
-
     result = optimize_schedule(
         ps, calc, bc, state, deg, NOW, running_average=average,
-        discharge_gate_enabled=True,
+        discharge_gate_enabled=True, use_standby=use_standby,
+        power_off_available=power_off_available, latitude=latitude, longitude=_LON,
     )
+    return result, average
+
+
+def test_envelope_collapsed_to_one_soc_plans_standby_at_night_and_still_reports_the_average():
+    """min_soc == max_soc, no sun: StandBy in the night slots, SelfUse by day, the SoC unchanged."""
+    result, average = _run_collapsed_envelope()
 
     assert len(result.slots) == 24
-    assert {s.mode for s in result.slots} == {StorageMode.StandBy}
+    modes = {s.start.hour: s.mode for s in result.slots}
+    assert {h for h, m in modes.items() if m == StorageMode.StandBy} == set(_NIGHT_HOURS)
+    assert all(modes[h] == StorageMode.SelfUse for h in range(6, 15))
     assert all(s.expected_soc_after == pytest.approx(0.5) for s in result.slots)
     assert result.gate.average is average
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"use_standby": False},
+    {"power_off_available": False},
+    {"latitude": None},
+])
+def test_envelope_collapsed_to_one_soc_never_plans_standby_when_the_gate_is_closed(kwargs):
+    """Use Standby off, no power-off, or no home location: SelfUse throughout, never StandBy."""
+    result, _ = _run_collapsed_envelope(**kwargs)
+
+    assert len(result.slots) == 24
+    assert {s.mode for s in result.slots} == {StorageMode.SelfUse}
 
 
 def test_missing_timezone_plans_as_if_there_were_no_baseload_profile():

@@ -34,6 +34,7 @@ class SunSaleConfigFlow(SetupHub, config_entries.ConfigFlow, domain=DOMAIN):  # 
     """First-time setup: the root menu, opened on an empty installation."""
 
     VERSION = 1
+    MINOR_VERSION = 2
     _HUB_STEP_ID = "hub"
 
     def __init__(self) -> None:

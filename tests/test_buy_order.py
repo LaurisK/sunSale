@@ -372,7 +372,7 @@ def _node_context(order: BuyOrder | None) -> NodeContext:
     }
     if order is not None:
         primary[BuyOrder] = order
-    config = SimpleNamespace(local_tz=UTC, battery=battery)
+    config = SimpleNamespace(local_tz=UTC, battery=battery, latitude=None, longitude=None)
     return NodeContext(primary=primary, secondary={}, config=config, now=NOW)
 
 

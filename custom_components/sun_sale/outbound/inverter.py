@@ -22,6 +22,8 @@ state-read telemetry needed by the rest of the pipeline; their
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.core import HomeAssistant
 
@@ -83,6 +85,18 @@ RC_ADJUSTMENT_AC_PORT_VALUE = _RC_ADJUSTMENT_VALUES[_RC_ADJUSTMENT_AC_PORT]
 # dispatching for a full window.
 RC_TIMEOUT_MINUTES = 30.0
 
+# Register 43007 "Inverter power": the raw value that reads back, and is written
+# through ``switch.<device>_power_state``, for each state (solis_modbus
+# ``switch_sensors.py``: on_value 190 = 0xBE boot, off_value 222 = 0xDE shutdown).
+POWER_STATE_ON = 190
+POWER_STATE_OFF = 222
+
+# A power command still counts as in flight for this long: the readback lags a
+# write by up to solis_modbus's slowest poll cycle (~30 s, the same figure the
+# control module sizes its verify window on), so a boot command repeated inside
+# it would be redundant.
+_POWER_COMMAND_SETTLE = timedelta(seconds=30)
+
 # Register 33116 "Grid fault status 01", bit 0 "No grid" (Solis RS485_MODBUS
 # hybrid inverter protocol, grid fault status table). 0 = No, 1 = Yes.
 _GRID_FAULT_NO_GRID_BIT = 0x0001
@@ -122,6 +136,10 @@ class InverterController:
         ``grid_feed_in_power_limit_switch``     (export-limit enable)
         ``allow_export_under_self_use_switch``  (master export gate)
 
+      Optional power-off control (StandBy; both needed, else no power control):
+        ``power_state_switch``  (reg 43007 write)
+        ``power_state``         (reg 43007 raw readback, 190 on / 222 off)
+
     Missing entity IDs degrade gracefully — the write is logged as a warning
     and skipped, never raised.
     """
@@ -132,6 +150,7 @@ class InverterController:
         platform: InverterPlatform,
         entity_ids: dict[str, str],
         battery_config: BatteryConfig | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Initialise controller with platform, entity map, and optional battery config.
 
@@ -140,6 +159,7 @@ class InverterController:
             platform: Inverter platform enum determining the dispatch path.
             entity_ids: Platform-specific entity-ID map (see class docstring).
             battery_config: Battery parameters used to bound currents.
+            clock: Source of the current time (aware); injectable for tests.
         """
         self._hass = hass
         self._platform = platform
@@ -149,6 +169,18 @@ class InverterController:
         # keeps this controller's register-level diagnostics on their historical
         # "inverter:" tag.
         self._actuator = EntityActuator(hass, entity_ids, log_prefix="inverter")
+        # A power readback reported before this instant predates sunSale's start
+        # and says nothing about the inverter now (see ``get_power_state``).
+        self._clock = clock
+        self._built_at: datetime = clock()
+        # The raw 43007 value (190 / 222) of the last power write made by this
+        # process; ``None`` until the first one.
+        self._last_power_command: int | None = None
+        self._last_power_command_at: datetime | None = None
+        # Set by sunSale's own power-off write; cleared once a 190 readback
+        # follows its own power-on. While set, ``restore_power`` undoes the
+        # power-off. An inverter someone else powered off is never owed.
+        self._owes_power_on: bool = False
         # Platform telemetry codec — the single source of truth for the
         # battery / grid sign conventions. The controller is the platform
         # authority, so it owns the one selection; the coordinator threads
@@ -359,6 +391,130 @@ class InverterController:
         return value == RC_ADJUSTMENT_AC_PORT_VALUE
 
     # ------------------------------------------------------------------ #
+    # Power-off control (register 43007) — StandBy                         #
+    # ------------------------------------------------------------------ #
+
+    def has_power_control(self) -> bool:
+        """Return whether the inverter's power switch and its readback are both mapped."""
+        return bool(
+            self._entity_ids.get("power_state_switch")
+            and self._entity_ids.get("power_state")
+        )
+
+    def get_power_state(self, fresh: bool = False) -> int | None:
+        """Return the raw register 43007 readback (190 on / 222 off), or ``None``.
+
+        ``None`` when the sensor is unmapped, ``unavailable`` / ``unknown`` or
+        reads anything but the two documented values; every power write is
+        withheld on it.
+
+        Args:
+            fresh: Also return ``None`` unless the state was reported since this
+                controller was built (``last_reported``, else ``last_updated``).
+                A value restored from before the start is a guess, not a reading.
+        """
+        if fresh and not self._power_state_reported_since_build():
+            return None
+        raw = self._read_optional_float("power_state")
+        if raw is None or int(raw) not in (POWER_STATE_ON, POWER_STATE_OFF):
+            return None
+        return int(raw)
+
+    def _power_state_reported_since_build(self) -> bool:
+        """Return whether the power readback was reported after this controller was built."""
+        state = self._hass.states.get(self._entity_ids.get("power_state", ""))
+        if state is None:
+            return False
+        reported_at = (
+            getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
+        )
+        return reported_at is not None and reported_at >= self._built_at
+
+    async def set_power(self, want_on: bool, fresh: bool = False) -> bool | None:
+        """Switch the inverter on or off, unless the readback and our last command both agree.
+
+        An unreadable power state is never written to: a wrong guess powers a
+        working inverter off (or sends a boot command nobody needs), and the
+        readback is the only evidence that either is wanted. A readback that
+        already shows the wanted state does not stop the write when this
+        process last commanded the opposite: the readback lags the command.
+
+        Args:
+            want_on: ``True`` to boot the inverter, ``False`` to shut it down.
+            fresh: Treat a readback not reported since the controller was built
+                as unknown (the start wake).
+
+        Returns:
+            ``True`` when the inverter is (or was just commanded to be) in the
+            wanted state, ``None`` when the power state is unknown and nothing
+            was written. Always ``True`` without a power control, which has
+            nothing to switch.
+        """
+        if not self.has_power_control():
+            return True
+        state = self.get_power_state(fresh=fresh)
+        if state is None:
+            _LOGGER.warning(
+                "inverter: power state unreadable — not switching the inverter %s",
+                "on" if want_on else "off",
+            )
+            return None
+        want_state = POWER_STATE_ON if want_on else POWER_STATE_OFF
+        if state == want_state and self._last_power_command in (None, want_state):
+            return True
+        _LOGGER.info(
+            "inverter: power %s (readback %s, last command %s)",
+            "on" if want_on else "off", state, self._last_power_command,
+        )
+        await self._actuator.set_switch("power_state_switch", want_on, force=True)
+        self._last_power_command = want_state
+        self._last_power_command_at = self._clock()
+        if not want_on:
+            self._owes_power_on = True
+        return True
+
+    async def restore_power(self, adopt: bool = False, fresh: bool = False) -> bool | None:
+        """Power the inverter on if sunSale powered it off (or ``adopt`` says it may).
+
+        Undoes only sunSale's own power-off: an inverter somebody else powered
+        off is left alone unless ``adopt`` is set, which makes an off readback
+        sunSale's to undo (a slot change; a start with Use Standby on).
+
+        Args:
+            adopt: Treat a power-off found on the readback as owed too.
+            fresh: Treat a readback not reported since the controller was built
+                as unknown (the start wake).
+
+        Returns:
+            ``True`` when nothing is owed or the inverter is (or was just
+            commanded to be) on, ``None`` when the power state is unknown and
+            nothing was written.
+        """
+        if not self.has_power_control():
+            return True
+        state = self.get_power_state(fresh=fresh)
+        if state is None:
+            _LOGGER.warning("inverter: power state unreadable — not powering the inverter on")
+            return None
+        if adopt and state == POWER_STATE_OFF:
+            self._owes_power_on = True
+        if (
+            self._owes_power_on
+            and state == POWER_STATE_ON
+            and self._last_power_command != POWER_STATE_OFF
+        ):
+            self._owes_power_on = False
+        if not self._owes_power_on:
+            return True
+        if (
+            self._last_power_command == POWER_STATE_ON
+            and self._last_power_command_at is not None
+            and self._clock() - self._last_power_command_at < _POWER_COMMAND_SETTLE
+        ):
+            return True  # the boot command is still in flight; the readback lags
+        return await self.set_power(True, fresh=fresh)
+
+    # ------------------------------------------------------------------ #
     # Write side — apply_mode(StorageMode)                                 #
     # ------------------------------------------------------------------ #
 
@@ -381,13 +537,21 @@ class InverterController:
         register can no longer skip the writes that follow it, the RC
         engage/release block in particular.
 
+        With a power control (``has_power_control``) the sequence is bracketed
+        by the inverter's power: StandBy writes its hold registers and then
+        powers it off; every other mode first powers it on, but only if sunSale
+        powered it off itself (see :meth:`restore_power`) - an inverter somebody
+        else powered off stays off until the control module's slot-change
+        repair. The power write is withheld while the power state is unknown
+        (see :meth:`set_power`).
+
         On non-Solis platforms this is currently a no-op pending a
         platform-specific implementation; the call is logged so observability
         is not lost.
 
         Args:
-            mode: Target StorageMode (used for logging only — the concrete
-                register targets live in ``spec``).
+            mode: Target StorageMode (the concrete register targets live in
+                ``spec``; the mode only decides the power direction).
             spec: Concrete register targets for the requested mode.
             force: When ``True``, skip the cached-readback comparison and
                 always issue the underlying service call. Used by the
@@ -412,6 +576,8 @@ class InverterController:
             spec.rc_setpoint_w,
         )
 
+        if mode is not StorageMode.StandBy:
+            await self.restore_power()
         await self._apply_43110_bits(spec.reg_43110_value, force=force)
         if spec.charge_a is not None:
             await self._set_number(
@@ -475,6 +641,8 @@ class InverterController:
             await self._set_select(
                 "rc_grid_adjustment_select", _RC_ADJUSTMENT_OFF, force=force,
             )
+        if mode is StorageMode.StandBy:
+            await self.set_power(False)
 
     async def refresh_rc(self, spec: StorageModeSpec) -> None:
         """Re-arm the inverter-side RC function while an RC-backed mode is held.

@@ -4,7 +4,9 @@ Validates the capability seam (``docs/capability_seam.md``): that the caps the D
 was given equal ``min(configured, capable)`` per leg, and that the composed
 discharge-to-grid ceiling really is the binding one of its three legs. A gap
 between configured and planned is *expected* when the hardware advertises a lower
-bound — the check asserts the arithmetic, not the absence of a shortfall.
+bound — the check asserts the arithmetic, not the absence of a shortfall. It also
+checks that a driver reporting the inverter can be powered off (StandBy) does not
+also name its power-off control point degraded.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from .snapshot import Snapshot
 _CAP_TOL_KW = 1e-6
 
 
+
 @dataclass
 class CapabilityCheckResult:
     """Result of the capability deep-check."""
@@ -33,6 +36,7 @@ class CapabilityCheckResult:
     max_grid_discharge_kw: float | None = None
     battery_charge_limit_kw: float | None = None
     battery_discharge_limit_kw: float | None = None
+    power_off_available: bool | None = None
     configured_max_discharge_to_grid_kw: float | None = None
     configured_export_limit_kw: float | None = None
     planned_max_discharge_to_grid_kw: float | None = None
@@ -108,6 +112,7 @@ def check_capability(snap: Snapshot) -> CapabilityCheckResult:
     result.battery_charge_limit_kw = effective.get("battery_charge_limit_kw")
     result.battery_discharge_limit_kw = effective.get("battery_discharge_limit_kw")
     result.degraded = list(effective.get("degraded") or [])
+    result.power_off_available = effective.get("power_off_available")
     result.configured_max_discharge_to_grid_kw = policy.get("max_discharge_to_grid_kw")
     result.configured_export_limit_kw = policy.get("export_limit_kw")
     result.planned_max_discharge_to_grid_kw = effective.get(
@@ -220,6 +225,14 @@ def check_capability(snap: Snapshot) -> CapabilityCheckResult:
             result.mismatches.append(f"negative_{name}")
             result.overall_ok = False
 
+    # 6. A driver that can power the inverter off has its power-off control point
+    #    readable: ``power_off_available`` beside ``power_state`` named degraded is
+    #    a contradiction. (The converse is not checked: a driver without a power
+    #    control, such as the entity-driven ones, reports neither.)
+    if result.power_off_available and "power_state" in result.degraded:
+        result.mismatches.append("power_off_available_with_degraded_power_state")
+        result.overall_ok = False
+
     return result
 
 
@@ -295,6 +308,12 @@ class CapabilityCheckWidget(Static):
                 self._fmt(cc.planned_max_battery_discharge_kw),
             )
             yield reduction
+
+            power_off = (
+                "—" if cc.power_off_available is None
+                else "yes" if cc.power_off_available else "no (StandBy is not planned)"
+            )
+            yield Static(f"  Inverter can be powered off (StandBy): {power_off}")
 
             if cc.degraded:
                 yield Static(

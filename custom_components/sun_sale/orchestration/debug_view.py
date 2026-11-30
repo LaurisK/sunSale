@@ -881,6 +881,7 @@ def _effective_caps_block(coordinator: Any, data: dict) -> dict | None:
     if capability is None:
         return None
     knobs = coordinator.read_schedule_knobs()
+    config = getattr(coordinator, "_sun_sale_config", None)
     cycle_policy = data.get("schedule_policy")
     schedule = data.get("schedule")
     entity_ids = getattr(coordinator, "_inverter_entity_ids", None) or {}
@@ -905,6 +906,15 @@ def _effective_caps_block(coordinator: Any, data: dict) -> dict | None:
         # What the DP received, i.e. post-reduction.
         "planned_max_discharge_to_grid_kw": knobs.max_discharge_to_grid_kw,
         "planned_export_limit_kw":          knobs.export_limit_kw,
+        # What the DP received for StandBy, beside the use_standby switch:
+        # whether the driver can power the inverter off, and the home location
+        # the night gate (sun below the horizon) is computed at (None: no StandBy).
+        "power_off_available":              knobs.power_off_available,
+        "min_soc":                          _as_float(
+            getattr(coordinator.battery_config, "min_soc", None),
+        ),
+        "latitude":                         _as_float(getattr(config, "latitude", None)),
+        "longitude":                        _as_float(getattr(config, "longitude", None)),
         # What the schedule node planned with this cycle: the policy's battery
         # legs (hardware ceiling x the BMS limit read at plan time) reduced
         # against BatteryConfig, as ScheduleNode does. None before the first

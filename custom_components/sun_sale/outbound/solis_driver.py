@@ -33,10 +33,12 @@ from ..contract.models import (
     Limit,
     StorageMode,
 )
-from .driver import ControlRow, ControlStatus
+from .driver import POWER_ROW_NAME, ControlRow, ControlStatus
 from .heartbeat import Heartbeat
 from .inverter import (
     _NUMBER_WRITE_EPSILON,
+    POWER_STATE_OFF,
+    POWER_STATE_ON,
     RC_ADJUSTMENT_AC_PORT_VALUE,
     InverterController,
 )
@@ -62,6 +64,8 @@ _ROLE_CHARGE_CURRENT = "battery_max_charge_current"
 _ROLE_DISCHARGE_CURRENT = "battery_max_discharge_current"
 _ROLE_EXPORT_LIMIT = "backflow_power"
 _ROLE_RC_SETPOINT = "rc_setpoint"
+# Control points of the power-off (StandBy), named in ``degraded`` when missing.
+_ROLE_POWER_STATE = "power_state"
 
 # Readbacks captured by ``diagnostic_snapshot`` — everything that describes what
 # the inverter is doing, including the undocumented 33122 working mode.
@@ -74,6 +78,7 @@ _DIAGNOSTIC_ROLES: tuple[str, ...] = (
     "backflow_power",
     "rc_setpoint",
     "rc_grid_adjustment_select",
+    "power_state",
     "battery_soc",
     "battery_power_signed",
     "grid_power",
@@ -316,6 +321,10 @@ class SolisDriver:
         Solis mapping) or unavailable. They are not control points, so they never
         enter ``degraded`` and never reach :meth:`spec_for`.
 
+        ``power_off_available`` is ``True`` while the power-off control (switch and
+        readback) is mapped; without it the planner offers no StandBy and the
+        missing control point is named in ``degraded``.
+
         Args:
             now: Cycle timestamp recorded as ``resolved_at``.
             include_rc_leg: Whether the RC setpoint's advertised bound
@@ -345,7 +354,11 @@ class SolisDriver:
         ]
         if include_rc_leg:
             legs.append((_ROLE_RC_SETPOINT, rc))
-        degraded = tuple(role for role, limit in legs if not limit.known)
+        degraded_roles = [role for role, limit in legs if not limit.known]
+        power_off_available = self._inverter.has_power_control()
+        if not power_off_available:
+            degraded_roles.append(_ROLE_POWER_STATE)
+        degraded = tuple(degraded_roles)
         grid_discharge_kw = _binding(
             discharge_kw, rc_kw if include_rc_leg else None, export_kw,
         )
@@ -362,6 +375,7 @@ class SolisDriver:
             battery_discharge_limit_kw=_amps_to_kw(
                 self._inverter.get_battery_discharge_limit_a(), v,
             ),
+            power_off_available=power_off_available,
         )
 
     @staticmethod
@@ -381,6 +395,11 @@ class SolisDriver:
     ) -> None:
         """Drive the inverter to ``mode`` and (re)phase the RC heartbeat.
 
+        With a power control, StandBy writes the hold registers (0 A discharge,
+        export 0) and then powers the inverter off; every other mode powers it
+        on first, so the register writes land on a running inverter (see
+        :meth:`..outbound.inverter.InverterController.apply_mode`).
+
         An RC-backed target gets a fresh heartbeat anchored to this write; any
         other target stops the heartbeat a prior RC mode left running — the RC
         function is released by ``apply_mode`` itself, so re-arming it
@@ -399,6 +418,27 @@ class SolisDriver:
             else:
                 self._rc_heartbeat.stop()
 
+    async def wake(self, fresh: bool = False, adopt: bool = False) -> bool:
+        """Boot the inverter if sunSale powered it down, or if ``adopt`` says it may.
+
+        Args:
+            fresh: Judge on a power readback reported since sunSale started
+                only (the start wake); a restored value counts as unknown.
+            adopt: Also boot an inverter found off that sunSale did not power
+                off (a slot change; a start with Use Standby on).
+
+        Returns:
+            ``True`` when the inverter is on or was just commanded on (also when
+            there is no power control to switch); ``False`` when its power
+            state is unknown and nothing was written, so the caller retries.
+        """
+        async with self._write_lock:
+            return await self._inverter.restore_power(adopt=adopt, fresh=fresh) is not None
+
+    def is_powered_off(self) -> bool:
+        """Return whether the power readback says the inverter is shut down (``False`` if unknown)."""
+        return self._inverter.get_power_state() == POWER_STATE_OFF
+
     async def hold(self, mode: StorageMode, spec: StorageModeSpec) -> None:
         """Re-assert the RC function at the cycle boundary (no-op for passive modes).
 
@@ -412,12 +452,19 @@ class SolisDriver:
         itself, and an RC selector reading back wrong *is* the expiry this
         repairs.
 
+        Also re-sends a power-on that sunSale owes (it powered the inverter off
+        and the readback does not yet show it back on): a dropped boot command
+        is retried on every hold until the inverter reads on. An inverter
+        somebody else powered off is not owed and is left alone.
+
         Args:
-            mode: The mode still being held (logging only).
+            mode: The mode still being held.
             spec: Effective spec for ``mode``.
         """
         async with self._write_lock:
             self._held_spec = spec
+            if mode is not StorageMode.StandBy:
+                await self._inverter.restore_power()
             await self._inverter.refresh_rc(spec)
 
     def shutdown(self) -> None:
@@ -470,7 +517,12 @@ class SolisDriver:
     # --- Semantics: control surface + decode ---------------------------- #
 
     def decode_observed(self) -> StorageMode:
-        """Decode the inverter's current StorageMode from live register readbacks."""
+        """Decode the inverter's current StorageMode from live register readbacks.
+
+        A powered-down inverter is StandBy whatever the registers say.
+        """
+        if self.is_powered_off():
+            return StorageMode.StandBy
         return decode_mode(
             self._inverter.get_storage_control_word(),
             self._inverter.get_charge_current_a(),
@@ -502,10 +554,14 @@ class SolisDriver:
         rc_w = self._inverter.get_rc_setpoint_w()
         backflow_w = self._inverter.get_backflow_power_w()
         rc_engaged = self._inverter.is_rc_engaged()
+        mode = (
+            StorageMode.StandBy if self.is_powered_off()
+            else decode_mode(reg, charge_a, discharge_a, rc_w, backflow_w, rc_engaged)
+        )
         return InverterModeReading(
             timestamp=now,
             raw_state=reg,
-            mode=decode_mode(reg, charge_a, discharge_a, rc_w, backflow_w, rc_engaged),
+            mode=mode,
             charge_a=charge_a,
             discharge_a=discharge_a,
             rc_setpoint_w=rc_w,
@@ -535,11 +591,37 @@ class SolisDriver:
             Canonical register rows in ``apply_mode`` write order: ``reg_43110``,
             ``charge_a``, ``discharge_a``, ``export_limit_w``, an optional
             ``rc_enable`` (only when ``commanded`` is RC-backed), and
-            ``rc_setpoint_w``.
+            ``rc_setpoint_w``, then ``power_state`` where the power control is
+            mapped (see :meth:`power_rows`).
         """
-        return self.control_surface_for_spec(
-            self.effective_spec(commanded) if commanded is not None else None,
-        )
+        return [
+            *self.control_surface_for_spec(
+                self.effective_spec(commanded) if commanded is not None else None,
+            ),
+            *self.power_rows(commanded),
+        ]
+
+    def power_rows(self, commanded: StorageMode | None) -> list[ControlRow]:
+        """Return the inverter power row: 222 (off) for StandBy, 190 (on) otherwise.
+
+        Args:
+            commanded: The commanded mode, or ``None`` for an observed-only
+                readout (a no-target row).
+
+        Returns:
+            One ``power_state`` row, or none when the power control is unmapped.
+        """
+        if not self._inverter.has_power_control():
+            return []
+        desired = None
+        if commanded is not None:
+            desired = (
+                POWER_STATE_OFF if commanded is StorageMode.StandBy else POWER_STATE_ON
+            )
+        return [self._register_row(
+            POWER_ROW_NAME, "Inverter power (43007)",
+            desired, self._inverter.get_power_state(), exact=True,
+        )]
 
     def control_surface_for_spec(
         self, spec: StorageModeSpec | None

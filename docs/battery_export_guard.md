@@ -114,7 +114,9 @@ the `tools/checks` deep-check in §5.1 is its permanent form.
 
 **Rule:** SoC ≤ `min_soc` **and** a passive mode is commanded **and** the
 battery is discharging → command StandBy (discharge current 0 A) until SoC
-recovers above `min_soc` + hysteresis.
+recovers above `min_soc` + hysteresis. (Where the driver has a power control, StandBy
+now also powers the inverter off after those writes — a stronger stop than the 0 A
+hold, and the inverter then needs a wake before any other mode.)
 
 Recorder history, SoC < 6 % (`min_soc`): 09-04 03:27–10:05 (min 5 %, battery
 *not* discharging — the inverter's own 5 % floor held) and the 09-09 incident
@@ -143,7 +145,8 @@ only on the incident.
 Escalation on `tripped`, each step verified by the detector clearing:
 
 1. Re-issue `solis_dispatch_stop`, then force-re-command the held passive mode.
-2. Still tripped after one more persistence window → StandBy (0 A discharge).
+2. Still tripped after one more persistence window → StandBy (0 A discharge; on a
+   Solis with the power control, StandBy also powers the inverter off).
 3. SoC ≤ `min_soc` at any point → StandBy immediately (§4).
 
 Unknown until observed: whether the 4096 state honours a 0 A discharge limit.

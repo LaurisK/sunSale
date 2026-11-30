@@ -70,7 +70,8 @@ Three rules govern dispatch in `InverterControlModule.tick`:
   intent always reaches the inverter (once, on the cycle it changes).
 - **`automation_enabled` only gates the scheduler path.** When the override is `None`, the
   dispatcher only writes the current schedule slot's mode while the switch is on; with it off,
-  the module is observer-only.
+  the module is observer-only, except that sunSale powers the inverter back on if it powered
+  it off itself (see *StandBy: inverter power-off*).
 
 **A mode is a sequence of writes, and no single one may abort it.** Every write in `apply_mode`
 goes through `EntityActuator` (`outbound/entity_control.py`), which owns two guarantees the
@@ -106,6 +107,71 @@ automation toggle.
 `last_dispatch_target`, `last_dispatch_tick_at`, and `automation_enabled_at_dispatch` — so a user
 can confirm whether a UI mode change actually reached `apply_mode` or fell through one of the
 gates.
+
+## StandBy: inverter power-off (Solis)
+
+StandBy is the inverter's power-off (register 43007), not a battery hold; the planner
+offers it only at night (sun below the horizon at both ends of the slot), at any SoC, where
+it beats keeping the inverter on (`docs/MODULES.md`, `pipeline/schedule.py`). On a Solis
+with the power control resolved, `apply_mode(StandBy)` runs, in order: release dispatch
+(the rule above), the hold registers (43110 = 1, discharge 0 A, export 0), then the
+power switch off. Any other mode powers the inverter on first when sunSale powered it off
+(see the power rule): a passive mode before its register writes, a forced mode before the
+`solis_dispatch` block. The power switch is
+written only on a known readback (190 on / 222 off): an unknown or unavailable readback is
+never written, in either direction, and `driver.wake()` then returns `False`. `power_state`
+is a verified control row (desired 222 for StandBy, 190 otherwise; no row when the role is
+unmapped). A powered-down inverter (readback 222) decodes as StandBy. A manual `stand_by`
+override powers off at any SoC or sun, and exists only while Use Standby is on. A driver
+with no power control keeps the 0 A hold. The inverter does not wake by itself.
+
+### The power rule
+
+- **Write side.** `InverterController.set_power` is the only writer of register 43007.
+  It writes when the readback, or sunSale's own last power command, differs from the
+  wanted state (so a quick StandBy -> SelfUse flip still writes while the readback lags),
+  and never on an unknown readback. `restore_power(adopt, fresh)` powers on only while
+  sunSale owes it: set by sunSale's own power-off write, cleared once a 190 readback
+  follows its own power-on (a boot command written less than 30 s ago is not repeated).
+  `adopt` makes an off readback owed too. `fresh` treats a readback not reported since the
+  controller was built as unknown.
+- **Who powers on.** `apply_mode` for a mode other than StandBy, `hold` (re-sends a dropped
+  power-on of sunSale's own every cycle until the inverter reads on) and `wake` all go
+  through `restore_power`, so an inverter somebody else powered off is left alone inside a
+  slot, including by a mid-slot replan or an override press.
+- **Control side.** The power row counts in the verify loop (it covers sunSale's own
+  command) and is left out of the in-slot drift count, so an outside power change is not
+  repaired inside a slot. At a **slot change** (the slot covering `now` differs from the
+  previous dispatch's) with automation on and no override: a planned mode other than
+  StandBy calls `wake(adopt=True)`, which powers on an inverter found off; a planned
+  StandBy that finds the power row mismatched (the inverter is on) re-commands StandBy.
+  The first dispatch after a start is not a slot change.
+
+`wake()` is called by the control module under its dispatch lock, so it never overlaps a
+write, in these cases:
+
+- **Start.** Before the first command, on every dispatching tick until one `wake()` has
+  succeeded, on a readback reported since sunSale started (`fresh`): an unreadable or
+  restored power state returns `False` and the next tick tries again. It adopts an off
+  inverter only when Use Standby is on or a `stand_by` override is active; otherwise it
+  undoes nothing (sunSale owes nothing after a restart). A wake that succeeds only after
+  an earlier tick already commanded a mode arms one re-command of that mode (logged "start
+  wake"), so a StandBy written meanwhile is not left standing on a woken inverter. A mode
+  written during the inverter's ~40 s boot may be lost: a forced dispatch mode is re-pushed
+  by the next holding cycle, a passive mode is repaired by the drift reconcile after two
+  consecutive drifted ticks.
+- **A tick that issues no command:** automation off with no override, `no_target`,
+  `no_spec`. Nothing else is written, and only sunSale's own power-off is undone.
+- **Unload.** `release_for_unload()` runs in the coordinator's `async_shutdown` before the
+  control module shuts down and before it waits for a running cycle, bounded by a 10 s
+  timeout; a hang or failure is logged and does not block the unload. It undoes only
+  sunSale's own power-off. Home Assistant does not unload entries on a stop or restart, so
+  the coordinator also listens for `EVENT_HOMEASSISTANT_STOP` and runs the same
+  `async_shutdown`. An HA outage while the inverter is powered down leaves it off until
+  sunSale is running again.
+
+The coordinator also watches the `power_state` entity beside the mode registers, so a
+power change shows on the panel at once.
 
 ## Cycle timing
 
@@ -143,7 +209,7 @@ cycle where the resolved target differs from this stored value:
    (`_VERIFY_POLL_INTERVAL_S`) up to 30 s of total elapsed wall-clock (`_VERIFY_WINDOW_S`). Each
    poll re-reads **every register the commanded mode writes** — the 43110 bitmask plus whichever
    of `charge_a` / `discharge_a` / `export_limit_w` / `rc_setpoint_w` the spec carries, plus the
-   `rc_enable` row (RC function selector, register 43132) for RC-backed modes — and compares each
+   `power_state` row where the power control is mapped, plus the `rc_enable` row (RC function selector, register 43132) for RC-backed modes — and compares each
    to its target (`_build_register_status`, exact match for the bitmask and the selector,
    `_NUMBER_WRITE_EPSILON` slack for the numbers, mirroring `apply_mode`'s write tolerance).
 3. **All** registers match → `verify_state = "ok"` and the loop stops. Any mismatch within the

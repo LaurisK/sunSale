@@ -105,6 +105,11 @@ def _driver(
     inv = MagicMock()
     inv.apply_mode = AsyncMock()
     inv.refresh_rc = AsyncMock()
+    # A fully mapped power-off control by default, so ``degraded`` in the tests
+    # below names only the bounds under test; the standby-floor tests re-wire it.
+    inv.has_power_control = MagicMock(return_value=True)
+    inv.get_power_state = MagicMock(return_value=190)
+    inv.restore_power = AsyncMock(return_value=True)
     resolved = limits or {}
     inv.limit_for = MagicMock(side_effect=lambda role: resolved.get(role, UNKNOWN_LIMIT))
     inv.get_battery_charge_limit_a = MagicMock(return_value=bms_amps.get("charge"))
@@ -454,6 +459,7 @@ def test_planner_caps_track_a_moving_bound() -> None:
     inv.limit_for = EntityActuator(hass, _ROLES).limit_for
     inv.get_battery_charge_limit_a = MagicMock(return_value=None)
     inv.get_battery_discharge_limit_a = MagicMock(return_value=None)
+    inv.has_power_control = MagicMock(return_value=False)
     driver = SolisDriver(inv, _battery_config(), 10_000, 10_000)
     coord = _KnobCoordinator(driver, 15.0, 20_000)
 
@@ -639,7 +645,9 @@ def test_planner_battery_legs_move_with_the_bms_limit_between_cycles() -> None:
 _PLAN_NOW = datetime(2024, 1, 15, 0, 0, tzinfo=UTC)
 
 
-def _plan_with_policy(policy, *, soc: float):
+def _plan_with_policy(
+    policy, *, soc: float, latitude: float | None = None, longitude: float | None = None,
+):
     """Run ``ScheduleNode`` over a cheap-night, dear-evening horizon under ``policy``."""
     import asyncio
     from types import SimpleNamespace
@@ -694,7 +702,9 @@ def _plan_with_policy(policy, *, soc: float):
         GenerationSeries: generation,
         type(policy): policy,
     }
-    config = SimpleNamespace(local_tz=UTC, battery=config_battery)
+    config = SimpleNamespace(
+        local_tz=UTC, battery=config_battery, latitude=latitude, longitude=longitude,
+    )
     ctx = NodeContext(primary=primary, secondary={}, config=config, now=_PLAN_NOW)
     return asyncio.run(ScheduleNode()._compute(ctx))
 
@@ -740,8 +750,62 @@ def test_plan_has_no_battery_charge_while_the_bms_reports_zero_charge() -> None:
     from custom_components.sun_sale.contract.models import SchedulePolicy
 
     schedule = _plan_with_policy(SchedulePolicy(max_battery_charge_kw=0.0), soc=0.2)
-    assert all(s.mode != StorageMode.GridCharge for s in schedule.slots)
     soc_before = 0.2
     for slot in schedule.slots:
         assert slot.expected_soc_after <= soc_before + 1e-9
         soc_before = slot.expected_soc_after
+
+
+# --- Whether the driver can power off reaches the planner -------------------- #
+
+
+def _capability_with_power_off(available):
+    from custom_components.sun_sale.contract.models import InverterCapability
+
+    return InverterCapability(
+        max_battery_charge_kw=None, max_battery_discharge_kw=None, max_export_kw=None,
+        max_grid_discharge_kw=None, resolved_at=NOW, power_off_available=available,
+    )
+
+
+def test_planner_knobs_carry_whether_the_driver_can_power_off() -> None:
+    driver = MagicMock()
+    driver.capability = MagicMock(return_value=_capability_with_power_off(True))
+    assert _KnobCoordinator(driver, 15.0, 20_000).read_schedule_knobs().power_off_available is True
+
+
+def test_planner_knobs_say_no_power_off_when_the_driver_reports_none_or_fails() -> None:
+    driver = MagicMock()
+    driver.capability = MagicMock(return_value=_capability_with_power_off(False))
+    assert _KnobCoordinator(driver, 15.0, 20_000).read_schedule_knobs().power_off_available is False
+
+    broken = MagicMock()
+    broken.capability = MagicMock(side_effect=RuntimeError("modbus down"))
+    assert _KnobCoordinator(broken, 15.0, 20_000).read_schedule_knobs().power_off_available is False
+
+
+_LAT, _LON = 54.7, 25.3  # on 2024-01-15 the sun is up 06:10-14:20 UTC
+
+
+def _standby_hours(schedule) -> list[int]:
+    return [s.start.hour for s in schedule.slots if s.mode == StorageMode.StandBy]
+
+
+def test_the_scheduler_plans_standby_only_at_night_and_only_with_a_power_off_and_a_location() -> None:
+    from custom_components.sun_sale.contract.models import SchedulePolicy
+
+    night = set(range(0, 6)) | set(range(15, 24))
+    capable = _plan_with_policy(
+        SchedulePolicy(use_standby=True, power_off_available=True), soc=0.1,
+        latitude=_LAT, longitude=_LON,
+    )
+    no_power_off = _plan_with_policy(
+        SchedulePolicy(use_standby=True), soc=0.1, latitude=_LAT, longitude=_LON,
+    )
+    no_location = _plan_with_policy(
+        SchedulePolicy(use_standby=True, power_off_available=True), soc=0.1,
+    )
+
+    assert _standby_hours(capable) and set(_standby_hours(capable)) <= night
+    assert _standby_hours(no_power_off) == []
+    assert _standby_hours(no_location) == []

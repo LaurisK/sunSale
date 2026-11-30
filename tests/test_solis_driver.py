@@ -26,6 +26,10 @@ def _inverter() -> MagicMock:
     inv = MagicMock()
     inv.apply_mode = AsyncMock()
     inv.refresh_rc = AsyncMock()
+    # No power-off control by default; tests of StandBy's power-off wire it.
+    inv.has_power_control = MagicMock(return_value=False)
+    inv.get_power_state = MagicMock(return_value=None)
+    inv.restore_power = AsyncMock(return_value=True)
     for getter in (
         "get_storage_control_word", "get_charge_current_a",
         "get_discharge_current_a", "get_backflow_power_w",
@@ -57,6 +61,7 @@ def test_base_driver_interface_is_platform_neutral():
     class _MinimalNeutralDriver:
         async def apply_mode(self, mode, spec, force=False): ...
         async def hold(self, mode, spec): ...
+        async def wake(self, fresh: bool = False) -> bool: return True
         def shutdown(self) -> None: ...
         def get_grid_power(self) -> float: return 0.0
         def grid_available(self) -> bool | None: return None
@@ -282,3 +287,287 @@ def test_telemetry_only_platform_reports_no_grid_status():
         )
         assert drv.grid_available() is None, platform
         assert drv.grid_status_entities() == (), platform
+
+
+# --- Power-off control: StandBy powers the inverter down ------------------- #
+
+# The Solis driver over a real controller, so the order of the service calls the
+# inverter integration receives is what is asserted.
+from datetime import UTC, datetime  # noqa: E402
+
+from tests.test_inverter_solis import (  # noqa: E402
+    POWER_ENTITY_IDS,
+    POWER_SWITCH,
+    SOLIS_ENTITY_IDS,
+    _call_targets,
+    _State,
+    make_battery_config,
+    make_controller,
+)
+
+_NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+
+class _Clock:
+    """A settable controller clock."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _stack(power: str | None, clock: _Clock | None = None, **extra: _State):
+    """Return (driver, hass) over a real controller with the power roles mapped."""
+    states = {POWER_ENTITY_IDS["storage_control_readback"]: _State("64"), **extra}
+    if power is not None:
+        states[POWER_ENTITY_IDS["power_state"]] = _State(
+            power, last_reported=datetime(2099, 1, 1, tzinfo=UTC),
+        )
+    controller, hass = make_controller(
+        state_map=states, entity_ids=POWER_ENTITY_IDS,
+        battery_config=make_battery_config(), clock=clock,
+    )
+    return SolisDriver(controller, make_battery_config(), 10_000, 10_000), hass
+
+
+def _mock_power(state: int | None, mapped: bool = True) -> tuple[SolisDriver, MagicMock]:
+    """Return a driver over a mock inverter whose power readback is ``state``."""
+    inv = _inverter()
+    inv.has_power_control = MagicMock(return_value=mapped)
+    inv.get_power_state = MagicMock(return_value=state)
+    return _driver(inv), inv
+
+
+@pytest.mark.asyncio
+async def test_wake_is_true_once_the_inverter_is_on_or_commanded_on():
+    drv, inv = _mock_power(222)
+    assert await drv.wake() is True
+    inv.restore_power.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wake_is_false_when_the_power_state_is_unknown():
+    drv, inv = _mock_power(None)
+    inv.restore_power = AsyncMock(return_value=None)
+    assert await drv.wake() is False
+
+
+@pytest.mark.asyncio
+async def test_wake_never_touches_the_power_switch_on_an_unknown_state():
+    drv, hass = _stack("unavailable")
+    assert await drv.wake() is False
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+@pytest.mark.asyncio
+async def test_wake_boots_an_inverter_sunsale_powered_down():
+    drv, hass = _stack("190")
+    await drv.apply_mode(StorageMode.StandBy, drv.effective_spec(StorageMode.StandBy))
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State(
+        "222", last_reported=datetime(2099, 1, 1, tzinfo=UTC),
+    )
+    hass.services.async_call.reset_mock()
+    assert await drv.wake() is True
+    assert _call_targets(hass) == [("turn_on", POWER_SWITCH)]
+
+
+@pytest.mark.asyncio
+async def test_wake_leaves_an_inverter_somebody_else_powered_down_alone():
+    drv, hass = _stack("222")
+    assert await drv.wake() is True
+    assert _call_targets(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_wake_with_adopt_boots_an_inverter_somebody_else_powered_down():
+    drv, hass = _stack("222")
+    assert await drv.wake(adopt=True) is True
+    assert _call_targets(hass) == [("turn_on", POWER_SWITCH)]
+
+
+@pytest.mark.parametrize(("mode", "desired"), [
+    (StorageMode.StandBy, 222),
+    (StorageMode.SelfUse, 190),
+    (StorageMode.Discharge, 190),
+    (StorageMode.GridCharge, 190),
+])
+def test_power_row_targets_222_for_standby_and_190_otherwise(mode, desired):
+    drv, _ = _mock_power(190)
+    row = {r.name: r for r in drv.control_surface(mode)}["power_state"]
+    assert row.desired == desired
+    assert row.observed == 190
+    assert row.status == ("match" if desired == 190 else "mismatch")
+
+
+def test_power_row_without_a_command_is_observed_only():
+    drv, _ = _mock_power(222)
+    row = {r.name: r for r in drv.control_surface(None)}["power_state"]
+    assert (row.desired, row.observed, row.status) == (None, 222, "no_target")
+
+
+def test_power_row_is_unknown_not_mismatch_when_the_readback_is_missing():
+    drv, _ = _mock_power(None)
+    row = {r.name: r for r in drv.control_surface(StorageMode.SelfUse)}["power_state"]
+    assert row.status == "unknown"
+
+
+def test_there_is_no_power_row_when_the_role_is_unmapped():
+    drv, _ = _mock_power(None, mapped=False)
+    assert "power_state" not in {r.name for r in drv.control_surface(StorageMode.StandBy)}
+
+
+def test_a_powered_down_inverter_decodes_to_standby_whatever_the_registers_say():
+    drv, inv = _mock_power(222)
+    inv.get_storage_control_word = MagicMock(return_value=1)
+    inv.get_discharge_current_a = MagicMock(return_value=100.0)
+    inv.get_backflow_power_w = MagicMock(return_value=10_000)
+    assert drv.decode_observed() is StorageMode.StandBy
+    assert drv.observe(_NOW).mode is StorageMode.StandBy
+
+
+def test_a_running_inverter_decodes_from_its_registers():
+    drv, inv = _mock_power(190)
+    inv.get_storage_control_word = MagicMock(return_value=1)
+    inv.get_discharge_current_a = MagicMock(return_value=100.0)
+    inv.get_backflow_power_w = MagicMock(return_value=10_000)
+    assert drv.decode_observed() is StorageMode.SelfUse
+
+
+@pytest.mark.asyncio
+async def test_standby_after_discharge_on_the_rc_path_holds_then_powers_off():
+    drv, hass = _stack("190")
+    await drv.apply_mode(StorageMode.Discharge, drv.spec_for(StorageMode.Discharge))
+    before = len(hass.services.async_call.call_args_list)
+
+    await drv.apply_mode(StorageMode.StandBy, drv.spec_for(StorageMode.StandBy))
+
+    calls = hass.services.async_call.call_args_list[before:]
+    assert not [c for c in calls if c.args[0] == "solis_modbus"]  # no dispatch stop on RC
+    targets = [(c.args[1], c.args[2]["entity_id"]) for c in calls]
+    assert targets[-1] == ("turn_off", POWER_SWITCH)
+    writes = {
+        c.args[2]["entity_id"]: c.args[2]["value"]
+        for c in calls if c.args[0] == "number"
+    }
+    assert writes[SOLIS_ENTITY_IDS["battery_max_discharge_current"]] == 0.0
+    assert writes[SOLIS_ENTITY_IDS["backflow_power"]] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_manual_standby_override_powers_off_at_high_soc_with_solar():
+    # The operator's stand_by powers the inverter down at any SoC or sun: the
+    # driver does not gate it (that is the planner's job, not the override's).
+    drv, hass = _stack(
+        "190",
+        **{
+            POWER_ENTITY_IDS["battery_soc"]: _State("80"),
+            "sensor.solis_pv_power": _State("3000"),
+        },
+    )
+    await drv.apply_mode(StorageMode.StandBy, drv.spec_for(StorageMode.StandBy))
+    assert _call_targets(hass)[-1] == ("turn_off", POWER_SWITCH)
+
+
+# --- power-off availability (what the planner may offer StandBy on) -------- #
+
+
+def test_power_off_is_available_with_both_power_roles_mapped():
+    drv, _ = _stack("190")
+    cap = drv.capability(_NOW)
+    assert cap.power_off_available is True
+    assert "power_state" not in cap.degraded
+
+
+def test_power_off_is_not_available_and_degraded_when_the_roles_are_unmapped():
+    controller, _ = make_controller()  # no power roles: a manually mapped Solis
+    drv = SolisDriver(controller, make_battery_config(), 10_000, 10_000)
+    cap = drv.capability(_NOW)
+    assert cap.power_off_available is False
+    assert "power_state" in cap.degraded
+
+
+@pytest.mark.parametrize("missing", ["power_state_switch", "power_state"])
+def test_power_off_is_not_available_with_either_power_role_missing(missing):
+    entity_ids = {k: v for k, v in POWER_ENTITY_IDS.items() if k != missing}
+    controller, _ = make_controller(
+        state_map={POWER_ENTITY_IDS["power_state"]: _State("190")}, entity_ids=entity_ids,
+    )
+    drv = SolisDriver(controller, make_battery_config(), 10_000, 10_000)
+    cap = drv.capability(_NOW)
+    assert cap.power_off_available is False
+    assert "power_state" in cap.degraded
+
+
+@pytest.mark.asyncio
+async def test_wake_writes_nothing_on_a_power_state_reported_before_the_start():
+    # A 222 restored from before sunSale started is not evidence about now.
+    drv, hass = _stack("190")
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State(
+        "222", last_reported=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+
+    assert await drv.wake(fresh=True) is False
+    assert await drv.wake(fresh=True) is False  # still pending on the next call
+    assert not [c for c in _call_targets(hass) if c[1] == POWER_SWITCH]
+
+
+async def _stack_after_own_standby_then_selfuse(clock: _Clock):
+    """Own StandBy, then SelfUse whose power-on the inverter drops (readback stays 222)."""
+    drv, hass = _stack("190", clock=clock)
+    await drv.apply_mode(StorageMode.StandBy, drv.effective_spec(StorageMode.StandBy))
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("222")
+    await drv.apply_mode(StorageMode.SelfUse, drv.effective_spec(StorageMode.SelfUse), force=True)
+    hass.services.async_call.reset_mock()
+    return drv, hass
+
+
+@pytest.mark.asyncio
+async def test_hold_resends_a_dropped_power_on_of_its_own_until_the_inverter_reads_on():
+    clock = _Clock()
+    drv, hass = await _stack_after_own_standby_then_selfuse(clock)
+    spec = drv.effective_spec(StorageMode.SelfUse)
+
+    clock.now += timedelta(minutes=5)
+    await drv.hold(StorageMode.SelfUse, spec)
+    clock.now += timedelta(minutes=5)
+    await drv.hold(StorageMode.SelfUse, spec)
+    assert _call_targets(hass).count(("turn_on", POWER_SWITCH)) == 2
+
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("190")
+    hass.services.async_call.reset_mock()
+    await drv.hold(StorageMode.SelfUse, spec)
+    await drv.hold(StorageMode.SelfUse, spec)
+    assert ("turn_on", POWER_SWITCH) not in _call_targets(hass)
+
+
+@pytest.mark.asyncio
+async def test_hold_does_not_power_on_an_inverter_somebody_else_powered_off():
+    drv, hass = _stack("222")
+    await drv.hold(StorageMode.SelfUse, drv.effective_spec(StorageMode.SelfUse))
+    assert ("turn_on", POWER_SWITCH) not in _call_targets(hass)
+
+
+@pytest.mark.asyncio
+async def test_hold_of_standby_never_powers_on():
+    clock = _Clock()
+    drv, hass = await _stack_after_own_standby_then_selfuse(clock)
+    clock.now += timedelta(minutes=5)
+    await drv.hold(StorageMode.StandBy, drv.effective_spec(StorageMode.StandBy))
+    assert ("turn_on", POWER_SWITCH) not in _call_targets(hass)
+
+
+@pytest.mark.asyncio
+async def test_hold_does_not_repeat_a_power_on_the_readback_has_not_caught_up_with_yet():
+    clock = _Clock()
+    drv, hass = _stack("190", clock=clock)
+    await drv.apply_mode(StorageMode.StandBy, drv.effective_spec(StorageMode.StandBy))
+    hass._states[POWER_ENTITY_IDS["power_state"]] = _State("222")
+    await drv.apply_mode(StorageMode.SelfUse, drv.effective_spec(StorageMode.SelfUse), force=True)
+    hass.services.async_call.reset_mock()
+
+    clock.now += timedelta(seconds=5)
+    await drv.hold(StorageMode.SelfUse, drv.effective_spec(StorageMode.SelfUse))
+
+    assert ("turn_on", POWER_SWITCH) not in _call_targets(hass)

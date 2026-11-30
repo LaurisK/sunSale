@@ -869,6 +869,15 @@ class EntityControlDriver:
             return write
         return replace(write, value=clamped)
 
+    async def wake(self, fresh: bool = False, adopt: bool = False) -> bool:
+        """Return ``True`` without a call: no entity platform powers the inverter down.
+
+        Its StandBy plan is the old battery hold, offered only through the manual
+        override (``capability()`` reports no power-off), so there is
+        nothing to wake.
+        """
+        return True
+
     def shutdown(self) -> None:
         """Stop the keep-alive heartbeat so no re-issue survives an unload."""
         self._keepalive.stop()

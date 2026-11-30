@@ -29,7 +29,7 @@ Conventions:
 
 slot_physics never "second-guesses" a mode: FeedIn/SelfUse will export
 even when ``sell_eur_kwh < 0`` because that's what the hardware does. The
-scheduler is responsible for picking a price-aware mode (NoExport or StandBy)
+scheduler is responsible for picking a price-aware mode (NoExport)
 during negative-sell windows; the DP sees the negative reward and learns.
 """
 from __future__ import annotations
@@ -127,14 +127,10 @@ def simulate_slot(
     #   SelfUse / FeedIn / Discharge     → caller-supplied cap (inf when not set);
     #                                      Discharge additionally rate-caps the
     #                                      battery leg via max_discharge_to_grid_kw
-    #   NoExport / StandBy / GridCharge  → 0 (export disabled by the spec)
+    #   NoExport / GridCharge            → 0 (export disabled by the spec)
+    #   StandBy                          → inverter off: no PV, battery idle, house on the grid
     if mode == StorageMode.StandBy:
-        # Hold: charge from surplus allowed, discharge barred, export disabled.
-        flows = _simulate_self_use(
-            solar_kwh, baseload_kwh, headroom_kwh,
-            drawdown_storage_kwh, max_charge_kwh, max_discharge_kwh=0.0, cover_eff=cover_eff,
-            export_cap_kwh=0.0,
-        )
+        flows = _simulate_standby(baseload_kwh, solar_kwh)
     elif mode == StorageMode.SelfUse:
         flows = _simulate_self_use(
             solar_kwh, baseload_kwh, headroom_kwh,
@@ -255,6 +251,30 @@ class _Flows:
     batt_to_house: float = 0.0  # part of batt_discharge that covers the house load
 
 
+def _simulate_standby(baseload_kwh: float, solar_kwh: float) -> _Flows:
+    """Model StandBy as the inverter's power-off: no PV, battery idle, house on the grid.
+
+    The planner offers StandBy only in night slots (sun below the horizon), where
+    PV is next to nothing, so modelling the power-off (all PV curtailed, nothing
+    exported) is exact there. The inverter's own off-state draw is not modelled:
+    the battery loses no SoC the model could show.
+
+    Args:
+        baseload_kwh: Expected household draw for the slot.
+        solar_kwh: Expected solar generation for the slot, all of it curtailed.
+
+    Returns:
+        _Flows for the slot.
+    """
+    return _Flows(
+        grid_in=baseload_kwh,
+        grid_out=0.0,
+        batt_charge=0.0,
+        batt_discharge=0.0,
+        curtailed=solar_kwh,
+    )
+
+
 def _simulate_idle(
     solar_kwh: float,
     baseload_kwh: float,
@@ -266,8 +286,8 @@ def _simulate_idle(
     the battery neither charges nor discharges, solar covers baseload first, and
     any surplus exports up to the cap (callers pass 0 to curtail instead). Kept
     deliberately do-nothing so an unschedulable mode can never fabricate battery
-    activity in the DP's valuation. StandBy is *not* routed here — it holds
-    charge but still soaks surplus solar (see ``simulate_slot``).
+    activity in the DP's valuation. StandBy is *not* routed here — it powers
+    the inverter off, so its PV is curtailed (see ``_simulate_standby``).
 
     Args:
         solar_kwh: Expected solar generation for the slot.
@@ -544,7 +564,7 @@ def _export_or_curtail(
     """Split a solar surplus into exported and curtailed parts using the cap.
 
     The export decision is price-blind — modes (not slot_physics) decide
-    whether export is allowed by passing ``0.0`` (NoExport/StandBy/GridCharge)
+    whether export is allowed by passing ``0.0`` (NoExport/GridCharge)
     or a non-zero cap. The DP picks a price-aware mode; the resulting reward
     will reflect a loss when ``sell_eur_kwh`` is negative.
 

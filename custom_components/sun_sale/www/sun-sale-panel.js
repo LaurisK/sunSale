@@ -1145,9 +1145,9 @@
 
     _SCHEDULE_SWITCHES = [
       { key: 'automation',             label: 'Automation enabled',     match: ['automation'],
-        info: 'When off, sunSale still computes schedules but sends no commands to the inverter (observer-only).' },
-      { key: 'use_standby',            label: 'Use standby (night)',    match: ['use_standby'],
-        info: 'When on, the scheduler may pick StandBy (battery idle) during no-generation windows.' },
+        info: 'When off, sunSale still computes schedules but sends no commands to the inverter, except powering it back on if sunSale powered it off.' },
+      { key: 'use_standby',            label: 'Use standby (night power-off)', match: ['use_standby'],
+        info: 'When on, sunSale may power the inverter off at night (sun below the horizon), at any charge, when that beats keeping it on; the manual stand_by is offered only while this is on.' },
       { key: 'allow_grid_charging',    label: 'Allow grid charging',    match: ['allow_grid_charging'],
         info: 'When on, the scheduler may force grid-charge the battery at low prices.' },
       { key: 'allow_feed_in',          label: 'Allow feed-in',          match: ['allow_feed_in'],

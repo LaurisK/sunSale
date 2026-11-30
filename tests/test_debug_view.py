@@ -875,6 +875,23 @@ def _cycle_data(*, charge_kw, discharge_kw):
     }
 
 
+def test_capability_block_exposes_what_the_standby_night_gate_received():
+    coord = _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072)
+    coord.read_schedule_knobs = lambda: ScheduleKnobs(power_off_available=True)
+    coord._sun_sale_config = SimpleNamespace(latitude=54.7, longitude=25.3)
+    block = debug_view._effective_caps_block(coord, {})
+    assert block["power_off_available"] is True
+    assert block["latitude"] == 54.7
+    assert block["longitude"] == 25.3
+    assert block["min_soc"] == pytest.approx(0.1)
+
+    unknown = _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072)
+    block = debug_view._effective_caps_block(unknown, {})
+    assert block["power_off_available"] is False
+    assert block["latitude"] is None
+    assert block["longitude"] is None
+
+
 def test_capability_block_exposes_the_bms_limits_and_their_entities():
     block = debug_view._effective_caps_block(
         _caps_coordinator(register_leg_kw=10.24, bms_charge_kw=3.072), {},

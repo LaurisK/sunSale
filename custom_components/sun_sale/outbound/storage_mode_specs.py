@@ -146,7 +146,11 @@ def build_specs(
         StorageMode.StandBy: StorageModeSpec(
             reg_43110_value=1,
             export_limit_w=0,
-            # Hold: only discharge is barred; charging from surplus stays enabled.
+            # The register layer under the inverter's power-off: with a power
+            # control the driver writes this, then shuts the inverter down
+            # (``SolisDriver.apply_mode``); without one this is the whole mode,
+            # a battery hold (only discharge is barred; charging from surplus
+            # stays enabled).
             charge_a=i_charge_max_a,
             discharge_a=0.0,
             rc_setpoint_w=0,
@@ -186,8 +190,10 @@ def decode_mode(
         must not read as Discharge once the selector has dropped.
       * **43110 = 1** (SelfUse) covers StandBy, NoExport, and SelfUse.
         ``discharge_a`` ≈ 0 means the battery is barred from draining → StandBy
-        (a battery *hold*; it may still charge from surplus, so ``charge_a`` is
-        not part of this test). With discharge enabled, ``backflow_power_w``
+        (the register layer under the power-off, or the whole hold on an install
+        with no power control; it may still charge from surplus, so ``charge_a``
+        is not part of this test). A powered-down inverter reads StandBy before
+        this decoder runs (``SolisDriver.decode_observed``). With discharge enabled, ``backflow_power_w``
         separates SelfUse (cap > 0) from NoExport (cap = 0) — Solis Cloud EMS
         suppresses export by writing that number entity to 0 while leaving
         register 43110 at 1, and ``apply_mode`` writes it the same way. ``None``

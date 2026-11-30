@@ -442,6 +442,16 @@ def test_schedule_policy_clamps_out_of_range_knobs():
     assert pol.profitability_tilt_alpha != -999.0
 
 
+def test_schedule_policy_carries_whether_the_driver_can_power_off():
+    primary = {}
+    SchedulePolicyStep(lambda: ScheduleKnobs(power_off_available=True)).seed(primary, _NOW)
+    assert primary[SchedulePolicy].power_off_available is True
+
+    primary = {}
+    SchedulePolicyStep(lambda: ScheduleKnobs()).seed(primary, _NOW)
+    assert primary[SchedulePolicy].power_off_available is False
+
+
 def test_schedule_policy_passes_export_limit_unclamped():
     """seed forwards export_limit_kw as-is — deployment config, not a knob."""
     knobs = ScheduleKnobs(

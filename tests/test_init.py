@@ -393,3 +393,43 @@ async def test_setup_with_no_retired_sensor_entries_removes_nothing():
         await async_setup_entry(hass, entry)
 
     registry.async_remove.assert_not_called()
+
+
+# --- Use Standby is switched off once on upgrade (config entry minor version 2) --- #
+
+
+async def test_a_minor_version_1_entry_migrates_to_2_with_the_use_standby_reset_marker():
+    from custom_components.sun_sale import async_migrate_entry
+    from custom_components.sun_sale.contract.const import CONF_USE_STANDBY_RESET_PENDING
+
+    hass = make_hass()
+    entry = make_entry()
+    entry.minor_version = 1
+    entry.options = {"some_option": 5}
+
+    assert await async_migrate_entry(hass, entry) is True
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        options={"some_option": 5, CONF_USE_STANDBY_RESET_PENDING: True},
+        minor_version=2,
+    )
+
+
+async def test_a_minor_version_2_entry_is_not_migrated():
+    from custom_components.sun_sale import async_migrate_entry
+
+    hass = make_hass()
+    entry = make_entry()
+    entry.minor_version = 2
+    entry.options = {}
+
+    assert await async_migrate_entry(hass, entry) is True
+
+    hass.config_entries.async_update_entry.assert_not_called()
+
+
+def test_new_config_entries_are_created_at_minor_version_2():
+    from custom_components.sun_sale.config_flow import SunSaleConfigFlow
+
+    assert SunSaleConfigFlow.MINOR_VERSION == 2
