@@ -386,6 +386,11 @@ def _simulate_grid_charge(
     that much sun, SelfUse charges the battery for free — but the flows are
     still correct if it is asked to.
 
+    With no headroom (a full battery) or no charge leg, nothing is charged and
+    the grid only covers baseload: a hold, not a purchase. The scheduler does
+    not plan that (``pipeline.schedule._run_dp`` offers GridCharge only where
+    it can charge, a pinned slot included).
+
     Args:
         solar_kwh: Expected solar generation for the slot.
         baseload_kwh: Expected household draw for the slot.

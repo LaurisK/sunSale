@@ -25,6 +25,11 @@ _STAGES = frozenset({1, 2, 3, 4, 5, 6})
 _HOUSE_RESERVE_STAGE = 3
 _BUY_ORDER_STAGE = 4
 
+# GridCharge only buys: the planner offers it only where it can charge, with no
+# exception, so a planned GridCharge slot always charges. 1 W separates a real
+# charge, even a sub-bucket top-up, from the 0 kW hold.
+_BUY_MIN_POWER_KW = 1e-3
+
 # StandBy (the inverter's power-off) is planned only in slots with the sun below
 # the horizon at both ends. A night slot that starts at the minimum SoC must idle
 # as StandBy (or buy), within this SoC tolerance of the floor.
@@ -191,7 +196,8 @@ class FeedInFloorCheck:
 def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
     """Validate schedule slot ordering and summed profit matches the declared total.
 
-    Every GridCharge / Discharge slot must name the stage that chose it (1 to 6).
+    Every GridCharge / Discharge slot must name the stage that chose it (1 to 6),
+    and every GridCharge slot must charge (more than ``_BUY_MIN_POWER_KW``).
 
     Args:
         snap: Coordinator snapshot containing outputs.schedule.
@@ -267,6 +273,11 @@ def check_schedule(snap: Snapshot) -> ScheduleCheckResult:
         if s.get("mode") in _GRID_MODE_VALUES and s.get("stage") not in _STAGES:
             ok = False
             result.mismatches.append(f"stage {start_str}")
+            result.overall_ok = False
+
+        if "grid_charge" == s.get("mode") and (s.get("power_kw") or 0.0) <= _BUY_MIN_POWER_KW:
+            ok = False
+            result.mismatches.append(f"grid_charge {start_str}: charges nothing (0 kW)")
             result.overall_ok = False
 
         problem = _standby_problem(

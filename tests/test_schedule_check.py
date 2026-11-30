@@ -10,6 +10,11 @@ import pytest
 # tools/ is a sibling of tests/, not a package — add to sys.path explicitly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from custom_components.sun_sale.contract.models import PriceSeries, Schedule  # noqa: E402
+from tests.test_schedule import (  # noqa: E402
+    _assert_the_order_pin_fell_back,
+    _plan_where_the_order_pin_finds_the_battery_full,
+)
 from tools.integration_check import (  # noqa: E402
     Snapshot,
     check_schedule,
@@ -219,11 +224,14 @@ _GOOD_HOUSE_RESERVE = {
 
 def _house_reserve_snap(block: dict | None, *, buy_of_stage_3_slot: float = 0.10,
                         enabled: bool = True) -> Snapshot:
-    """Terminal snapshot whose one schedule slot is a stage-3 GridCharge priced ``buy_of_stage_3_slot``."""
+    """Terminal snapshot whose one schedule slot is a stage-3 GridCharge priced ``buy_of_stage_3_slot``.
+
+    The slot buys 2 kW: a GridCharge slot that buys nothing is not a plan the planner makes.
+    """
     snap = _terminal_snap(dict(_GOOD_TERMINAL), enabled=enabled)
     schedule = snap.debug["outputs"]["schedule"]
     slot = schedule["slots"][0]
-    slot.update({"mode": "grid_charge", "stage": 3})
+    slot.update({"mode": "grid_charge", "stage": 3, "power_kw": 2.0})
     schedule["house_reserve"] = block
     snap.debug["pipeline"]["pricing"]["slots"][3].update(
         {"start": slot["start"], "buy": buy_of_stage_3_slot},
@@ -825,7 +833,8 @@ def _standby_snap(
             "inputs": {"battery": {"soc": soc_before}},
             "outputs": {"schedule": {
                 "slots": [{
-                    "start": start, "end": end, "mode": mode, "power_kw": 0.0,
+                    "start": start, "end": end, "mode": mode,
+                    "power_kw": 3.0 if mode == "grid_charge" else 0.0,
                     "expected_soc_after": soc_before, "expected_profit_eur": 0.0,
                     "reason": "test",
                     "stage": stage if stage is not None else 6 if mode == "grid_charge" else None,
@@ -903,3 +912,108 @@ def test_a_stage_tagged_night_slot_at_the_minimum_soc_is_not_held_to_idling() ->
     """An earlier stage pinned the slot (Discharge reaching the floor): the plan did not choose it."""
     result = check_schedule(_standby_snap(hour=2, soc_before=0.10, mode="discharge", stage=5))
     assert _not_idling_flags(result) == []
+
+
+# ---------------------------------------------------------------------------
+# GridCharge only buys: a grid charge planned at 0 kW is a defect
+# ---------------------------------------------------------------------------
+
+
+def _grid_charge_snap(*, power_kw: float, soc_after: float) -> Snapshot:
+    """Snapshot with one grid_charge hour, tagged with a built stage, planned at ``power_kw``."""
+    snap = _snap({"allow_grid_charging": True})
+    slot = snap.debug["outputs"]["schedule"]["slots"][0]
+    slot.update(
+        mode="grid_charge", power_kw=power_kw, expected_soc_after=soc_after,
+        reason="Grid charge", stage=6,
+    )
+    return snap
+
+
+def test_a_grid_charge_slot_that_buys_energy_passes() -> None:
+    result = check_schedule(_grid_charge_snap(power_kw=3.0, soc_after=0.8))
+    assert result.overall_ok is True
+
+
+def test_a_grid_charge_slot_that_tops_up_to_a_full_battery_passes() -> None:
+    """A part-slot charge that ends on max SoC still buys energy; only 0 kW is a hold."""
+    result = check_schedule(_grid_charge_snap(power_kw=0.2, soc_after=1.0))
+    assert result.overall_ok is True
+
+
+@pytest.mark.parametrize("soc_after", [1.0, 0.5], ids=["full_battery", "half_full_battery"])
+def test_a_grid_charge_slot_planned_at_zero_kw_is_flagged(soc_after: float) -> None:
+    """A grid-charge slot that buys nothing is a defect at any SoC: the check reads the power."""
+    result = check_schedule(_grid_charge_snap(power_kw=0.0, soc_after=soc_after))
+    assert result.overall_ok is False
+    assert result.mismatches, "a failing check names what failed"
+
+
+# ---------------------------------------------------------------------------
+# A real plan whose buy-order pin found the battery full
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_of_plan(plan: Schedule, series: PriceSeries) -> Snapshot:
+    """Snapshot of a planner result, serialised as the debug view publishes its schedule.
+
+    Carries the slots, the gate and the buy-order report and the prices; the
+    precharge, terminal and house-reserve blocks are left out, so their checks do not run.
+    """
+    order = plan.buy_order
+    return Snapshot(
+        entry_id="test",
+        debug={
+            "config": {"time_zone": "UTC", "round_trip_efficiency": 0.9},
+            "pipeline": {
+                "schedule_policy": {
+                    "use_standby": True, "allow_grid_charging": True, "allow_discharge_to_grid": True,
+                    "discharge_gate_enabled": True, "effective": {"power_off_available": False},
+                },
+                "pricing": {"slots": [
+                    {
+                        "start": p.start.isoformat(), "buy": p.buy_eur_kwh, "sell": p.sell_eur_kwh,
+                        "priced": p.priced, "forecast": p.forecast,
+                    }
+                    for p in series.slots
+                ]},
+            },
+            "outputs": {"schedule": {
+                "slots": [
+                    {
+                        "start": s.start.isoformat(), "end": s.end.isoformat(), "mode": s.mode.value,
+                        "power_kw": s.power_kw, "expected_soc_after": round(s.expected_soc_after, 4),
+                        "expected_profit_eur": s.expected_profit_eur, "spillover_kwh": round(s.spillover_kwh, 4),
+                        "stage": s.stage, "reason": s.reason,
+                    }
+                    for s in plan.slots
+                ],
+                "total_expected_profit_eur": plan.total_expected_profit_eur,
+                "computed_at": plan.computed_at.isoformat(),
+                "gate": {
+                    "active": plan.gate.active,
+                    "average_eur_kwh": plan.gate.average.value_eur_kwh,
+                    "average_day": plan.gate.average.day.isoformat(),
+                    "round_trip_gain_eur": plan.gate.round_trip_gain_eur,
+                    "overfill_gain_eur": plan.gate.overfill_gain_eur,
+                },
+                "buy_order": {
+                    "active": order.active, "remaining_kwh": order.remaining_kwh,
+                    "deadline": order.deadline.isoformat(),
+                    "boundary": order.boundary.isoformat() if order.boundary is not None else None,
+                    "price_eur_kwh": order.price_eur_kwh, "planned_kwh": order.planned_kwh,
+                },
+            }},
+        },
+    )
+
+
+def test_the_deep_check_passes_a_plan_whose_buy_order_pin_fell_back_into_a_discharge() -> None:
+    """The order's pin at 05:00 found the battery full and became a sale: the check must not read it as stage 4."""
+    plan, series = _plan_where_the_order_pin_finds_the_battery_full()
+    _assert_the_order_pin_fell_back(plan)
+
+    result = check_schedule(_snapshot_of_plan(plan, series))
+
+    assert result.buy_order is not None and result.buy_order.problems == []
+    assert result.overall_ok is True, f"the deep check fails a valid plan: {result.mismatches}"

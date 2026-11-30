@@ -16,6 +16,10 @@ battery gives the house nothing either way, so a night slot there ties and the
 tie goes to StandBy. With Use Standby off, a driver that cannot power
 off, or no home location, StandBy is not offered at all.
 
+GridCharge only buys: it is offered only where it can charge — below the top
+SoC bucket and with a charge leg above 0; a slot pinned to it falls back to
+the free choices where it cannot (see ``_run_dp``).
+
 Scope:
   - per-slot house load and its cover efficiency (H / D, capped at the round-trip
     efficiency) from BaseLoadProfile (local-hour buckets).
@@ -323,7 +327,9 @@ def _adopt(
     """Return ``state`` with ``plan`` as the plan so far, tagging its new grid slots.
 
     A slot keeps the tag of the first stage whose plan gave it a grid mode; a slot
-    an earlier stage tagged is pinned in ``plan`` and keeps its tag. A solve with
+    an earlier stage tagged is pinned in ``plan`` and keeps its tag while it keeps
+    its mode. A pinned GridCharge that can no longer charge falls back (see
+    ``_run_dp``), and the mode it takes is tagged as this stage's. A solve with
     GridCharge open also trades inside the horizon, which is the profit stage's
     business, so a stage whose target is a quantity claims only the slots that
     serve it: ``claims`` says per slot index, and a new GridCharge slot it does
@@ -346,10 +352,14 @@ def _adopt(
             return int(_Stage.PROFIT)
         return int(stage)
 
+    before = (
+        [slot.mode for slot in state.plan.schedule.slots] if state.plan is not None
+        else [None] * len(plan.schedule.slots)
+    )
     stage_of = tuple(
-        old if old is not None else tag_of(index, slot)
-        for index, (old, slot) in enumerate(
-            zip(state.stage_of, plan.schedule.slots, strict=True),
+        old if old is not None and mode_before is slot.mode else tag_of(index, slot)
+        for index, (old, mode_before, slot) in enumerate(
+            zip(state.stage_of, before, plan.schedule.slots, strict=True),
         )
     )
     return replace(state, plan=plan, stage_of=stage_of)
@@ -1740,6 +1750,12 @@ def _run_dp(
     stage hold each at their own price, the rest at the flat price, into which
     the profitability tilt is already baked.
 
+    GridCharge only buys: it is offered only in a cell where it can charge —
+    below the full bucket (``max_soc``) and with a charge leg above 0
+    (``battery_config.max_charge_power_kw``). Elsewhere it charges nothing and
+    only holds the battery idle while the grid feeds the house; offering that
+    hold made filling up early worth more than buying in the cheapest slot.
+
     Args:
         future_slots: Slots to schedule (chronological).
         baseload_kwh: Expected house load per slot (length matches ``future_slots``).
@@ -1765,7 +1781,9 @@ def _run_dp(
             nothing.
         pinned: Per-slot fixed modes; a slot with one has that mode as its only
             choice, whatever the masks and ``closed`` say (a stage keeps what an
-            earlier stage gave the slot). ``None`` pins nothing.
+            earlier stage gave the slot) — except a pinned GridCharge in a cell
+            where it cannot charge, which takes the choices the slot would have
+            there unpinned, without GridCharge. ``None`` pins nothing.
         closed: Modes removed from the choices of every slot that is not pinned
             (e.g. GridCharge while a stage may only sell).
         outcomes: Table sized ``n_slots × n_buckets × len(actions)`` holding the
@@ -1791,6 +1809,8 @@ def _run_dp(
     """
     n_slots = len(future_slots)
     n_buckets = bucketer.n_buckets
+    full_bucket = n_buckets - 1
+    can_charge = battery_config.max_charge_power_kw > 0
     n_modes = len(actions)
     # Slot t's "previous mode" index ranges over 0..n_modes (with n_modes meaning
     # "no previous", used at the very first decision when the inverter mode is
@@ -1847,27 +1867,36 @@ def _run_dp(
                 {StorageMode.StandBy} if t < waypoint.boundary_index else {StorageMode.GridCharge}
             )
         pin = None if pinned is None or pinned[t] not in actions else pinned[t]
-        allowed_outside = [
-            action == pin if pin is not None else action not in barred
-            for action in actions
-        ]
-        # StandBy is never pinned and never offered by day: a night slot lets it
-        # compete (``standby_open``), and a tie at its bottom bucket goes to StandBy.
+        # The choices of the slot were it free (a pinned GridCharge that cannot
+        # charge falls back to them). StandBy is never pinned and never offered by
+        # day: a night slot lets it compete (``standby_open``), and a tie at its
+        # bottom bucket goes to StandBy.
+        free_outside = [action not in barred for action in actions]
         standby_open = (
-            pin is None and StorageMode.StandBy in actions
-            and StorageMode.StandBy not in barred
+            StorageMode.StandBy in actions and StorageMode.StandBy not in barred
             and (night_slots is None or night_slots[t])
         )
         if night_slots is not None and not standby_open:
-            allowed_outside = [
+            free_outside = [
                 ok and action != StorageMode.StandBy
-                for ok, action in zip(allowed_outside, actions, strict=True)
+                for ok, action in zip(free_outside, actions, strict=True)
             ]
+        pin_only = None if pin is None else [action == pin for action in actions]
+        falls_back = pin is None or pin is StorageMode.GridCharge
         for b in range(n_buckets):
             # Rule F is a tie-break, not a closure: every allowed action stays open
             # at the floor, so a night slot with forecast PV still values it.
             at_floor = standby_open and night_slots is not None and b == 0
-            allowed = allowed_outside
+            allowed = free_outside if pin_only is None else pin_only
+            if falls_back and (b == full_bucket or not can_charge):
+                # GridCharge only buys: where it cannot charge it would hold
+                # the battery idle while the grid feeds the house, and that
+                # hold made filling up early worth more than buying in the
+                # cheapest slot. A pinned GridCharge takes the free choices.
+                allowed = [
+                    ok and action != StorageMode.GridCharge
+                    for ok, action in zip(free_outside, actions, strict=True)
+                ]
             soc_in = bucketer.to_soc(b)
             # Per-action outcome is independent of prev_mode (only the penalty
             # depends on it), so compute outcomes once per (b, action) and

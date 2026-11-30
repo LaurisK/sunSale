@@ -520,14 +520,21 @@ def test_a_plan_that_already_peaks_above_the_target_is_left_alone():
 
 def test_profit_buys_do_not_count_toward_the_target():
     # Cheap nights and a 0.4 kW house: the plain plan fills to the ceiling for
-    # profit, but stage 6 comes after the precharge, so the target is
-    # still bought first and the plan ends up holding it.
+    # profit, but stage 6 comes after the precharge, so the gap to the target is
+    # measured on the plan with no grid trades and is still bought first, as the
+    # stock-up stage's own buys. (Where the plan ends is no evidence here: a full
+    # battery is never held in grid-charge mode, so the 0.4 kW house drains it
+    # to the same end SoC with or without the precharge.)
     prices = _prices()
     plain = plan(prices, precharge=None, load=_flat_load(0.4))
     held = plan(prices, precharge=_active(), load=_flat_load(0.4))
     assert _plan_peak(plain) >= 0.8
     assert held.precharge.active
-    assert held.slots[-1].expected_soc_after > plain.slots[-1].expected_soc_after + 0.2
+    assert held.precharge.peak_soc == pytest.approx(0.30)
+    assert held.precharge.shortfall_kwh == pytest.approx((0.8 - 0.30) * 10.0)
+    bought = [s for s in held.slots if s.mode is GRID_CHARGE]
+    assert bought
+    assert all(s.stage == 2 for s in bought), "the target's buys are the stock-up stage's, not the profit stage's"
 
 
 def test_the_precharge_pass_judges_the_plan_on_the_haircut_sun():

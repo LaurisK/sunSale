@@ -14,11 +14,16 @@ from custom_components.sun_sale.contract.models import (
     BaseLoadProfile,
     BaseLoadSlot,
     BatteryConfig,
+    BuyOrder,
     DayClass,
     GenerationSeries,
     GenerationSlot,
+    Precharge,
+    PriceSeries,
     ProfitabilityScore,
+    RunningBuyAverage,
     RunningSellAverage,
+    Schedule,
     SolarForecast,
     StorageMode,
     TariffConfig,
@@ -171,14 +176,12 @@ def test_multi_leg_arbitrage_visited():
 
 
 def test_no_charge_when_full():
-    """At max_soc, DP cannot GridCharge (no headroom to put kWh in)."""
+    """At max_soc there is no headroom, so the slot is not GridCharge, not even as a 0 kW hold."""
     bc = default_battery_config()
     prices = [make_price(0, 0.01)] + [make_price(h, 0.50) for h in range(1, 4)]
     result = run(prices, soc=bc.max_soc, battery_config=bc)
-    # Slot 0 has no headroom — GridCharge would charge 0 kWh. DP may pick anything
-    # neutral (SelfUse/StandBy); the key is it does not waste a "trade" attempt here.
     slot_0 = next(s for s in result.slots if s.start.hour == 0)
-    assert slot_0.power_kw == 0.0 or slot_0.mode != StorageMode.GridCharge
+    assert slot_0.mode != StorageMode.GridCharge
 
 
 def test_no_discharge_when_empty():
@@ -679,7 +682,13 @@ def test_use_standby_off_excludes_standby_mode():
 _LAT, _LON = 54.7, 25.3            # Vilnius; on 2024-01-15 the sun is up 06:10-14:20 UTC
 _NIGHT_HOURS = (0, 1, 2, 3, 4, 5, 15, 16, 17, 18, 19, 20, 21, 22, 23)  # UTC, both ends below
 _MIN_SOC = 0.10                    # the default battery's min_soc, DP bucket 0
+_HALF_BUCKET = (0.95 - 0.10) / 50 / 2   # the DP snaps SoC to the nearest of 51 buckets
 _NIGHT = {"power_off_available": True, "latitude": _LAT, "longitude": _LON}
+
+
+def _soc_before(result, start_soc: float) -> list[float]:
+    """SoC at the start of each slot: the start SoC, then each slot's end."""
+    return [start_soc, *(s.expected_soc_after for s in result.slots[:-1])]
 
 
 def _standby_hours(result) -> list[int]:
@@ -819,6 +828,241 @@ def test_use_standby_off_plans_the_same_with_or_without_power_off_and_location()
 
     assert _standby_hours(off_with) == []
     assert _modes(off_with) == _modes(off_without)
+
+
+# ---------------------------------------------------------------------------
+# GridCharge only buys: a full battery is never held idle in grid-charge mode
+# ---------------------------------------------------------------------------
+#
+# A battery that wastes energy when it feeds the house is worth leaving
+# untouched. Measured on a 64 kWh Solis install (derived power, 2026-11-26
+# 22:00Z to 2026-11-29 15:14Z, no sun, no grid): the battery covering the house
+# drains 0.153 kW to deliver 0.053 kW, a cover efficiency of about 0.37, while
+# the grid supplies the same house for 0.03-0.04 kW. Parking a full battery in
+# GridCharge at 0 kW is such an idle, and it made filling the battery at midday
+# worth more than buying in the cheaper slots of the night. GridCharge exists to
+# buy energy, so a buy has to land in the cheapest slots the plan sees.
+
+_DRAIN_KW = 0.161                  # storage drain while the battery covers the house
+_HOUSE_LOAD_KW = 0.0593            # what the same house draws from the grid: 0.0593 / 0.161 = 0.37
+_OBSERVED_CHARGE_KW = 1.64         # charge rate read from the BMS at 92 % SoC, 2026-11-29 12:20 local
+_NEAR_FULL_SOC = 0.92
+_TONIGHT_FROM_HOUR = 22
+
+
+def _plan_near_full_battery_at_midday(*, use_standby: bool) -> tuple[list, dict]:
+    """Plan 12:00 of day 1 to the end of day 2 for a 64 kWh battery at 92 % charging at 1.64 kW.
+
+    Hourly spot, EUR/kWh, with the default tariff: 0.189 from 12:00 to 21:59
+    (buy 0.277), 0.158 for the last two hours of the evening (buy 0.240, the
+    cheapest the plan sees), day 2 small hours 0.31 (sell 0.285, which pays for
+    tonight's buy but not for midday's) and 0.20 for the rest of day 2 (buy 0.290).
+
+    Returns:
+        The plan's slots and each slot start's buy price.
+    """
+    now = NOW.replace(hour=12)
+    next_day = NOW + timedelta(days=1)
+    prices = [make_price(h, 0.189 if h < _TONIGHT_FROM_HOUR else 0.158) for h in range(12, 24)]
+    prices += [make_price(h, 0.31 if h < 7 else 0.20, base=next_day) for h in range(24)]
+    bc = replace(
+        default_battery_config(), nominal_capacity_kwh=64.0, min_soc=0.05, max_soc=1.0,
+        max_charge_power_kw=_OBSERVED_CHARGE_KW, max_discharge_power_kw=15.0,
+    )
+    state = default_battery_state(_NEAR_FULL_SOC)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    ps = build_price_series(prices, default_tariff_config(), now=now)
+    calc = calculate(ps, _make_gen_series([]), now)
+    result = optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), now,
+        base_load_profile=_flat_baseload(_DRAIN_KW, house_load_kw=_HOUSE_LOAD_KW), local_tz=UTC,
+        use_standby=use_standby, **(_NIGHT if use_standby else {}),
+    )
+    return result.slots, {s.start: s.buy_eur_kwh for s in ps.slots}
+
+
+@pytest.mark.parametrize("use_standby", [False, True], ids=["standby_off", "standby_at_night"])
+def test_a_near_full_battery_plans_no_grid_charge_before_tonights_cheaper_slots(use_standby):
+    """At midday the buy is 0.277 and from 22:00 it is 0.240: nothing is bought before 22:00."""
+    slots, _ = _plan_near_full_battery_at_midday(use_standby=use_standby)
+
+    tonight = NOW.replace(hour=_TONIGHT_FROM_HOUR)
+    early = [s.start.strftime("%H:%M") for s in slots if s.mode == StorageMode.GridCharge and s.start < tonight]
+    assert early == [], f"grid charge planned at {early} while the slots from 22:00 are cheaper"
+
+
+@pytest.mark.parametrize("use_standby", [False, True], ids=["standby_off", "standby_at_night"])
+def test_a_near_full_battery_buys_only_in_the_cheapest_slots_the_plan_sees(use_standby):
+    """Tomorrow morning's sale pays for tonight's 0.240 buy: the plan buys, and only at that price."""
+    slots, buy_of = _plan_near_full_battery_at_midday(use_standby=use_standby)
+
+    bought = [s for s in slots if s.mode == StorageMode.GridCharge]
+    assert bought, "the sale at 0.285 pays for a buy at 0.240, but no buy was planned"
+    cheapest = min(buy_of.values())
+    dearer = [s.start.strftime("%d %H:%M") for s in bought if buy_of[s.start] > cheapest + 1e-9]
+    assert dearer == [], f"bought in slots {dearer} dearer than the cheapest buy {cheapest:.3f}"
+
+
+# A house the battery serves at 0.4 efficiency: 0.5 kW drain for a 0.2 kW load.
+_WASTEFUL_HOUSE = _flat_baseload(0.5, house_load_kw=0.2)
+_EVENING_PEAK_HOURS = (18, 19, 20)
+_TOP_CELL_FROM_SOC = 0.95 - _HALF_BUCKET + 1e-6   # the DP snaps SoC to the nearest of 51 buckets
+
+
+def _flat_prices() -> list:
+    return [make_price(h, 0.10) for h in range(24)]
+
+
+def _cheap_night_dear_evening_prices() -> list:
+    """Spot 0.01 for hours 0-2, 0.50 for the evening peak, 0.12 otherwise: a sale pays for a night buy."""
+    return [
+        make_price(h, 0.01 if h < 3 else 0.50 if h in _EVENING_PEAK_HOURS else 0.12) for h in range(24)
+    ]
+
+
+_FULL_BATTERY_SCENARIOS = [
+    pytest.param(_flat_prices, 0.95, id="flat_prices_starting_full"),
+    pytest.param(_flat_prices, 0.92, id="flat_prices_starting_just_under_full"),
+    pytest.param(_cheap_night_dear_evening_prices, 0.95, id="cheap_night_starting_full"),
+    pytest.param(_cheap_night_dear_evening_prices, 0.50, id="cheap_night_filling_the_battery"),
+    pytest.param(_cheap_night_dear_evening_prices, 0.30, id="cheap_night_filling_the_battery_from_low"),
+]
+
+
+def _plan_wasteful_house(prices: list, soc: float):
+    """Plan a dark day for a battery that covers the house at 0.4 efficiency; StandBy offered at night."""
+    bc = default_battery_config()
+    state = default_battery_state(soc)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    ps = build_price_series(prices, default_tariff_config(), now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+    return optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+        base_load_profile=_WASTEFUL_HOUSE, local_tz=UTC,
+        use_standby=True, **_NIGHT,
+    )
+
+
+@pytest.mark.parametrize("prices_of, start_soc", _FULL_BATTERY_SCENARIOS)
+def test_a_full_battery_is_never_held_idle_in_grid_charge_mode(prices_of, start_soc):
+    """Every GridCharge slot buys energy: none is planned at 0 kW to leave a full battery untouched."""
+    result = _plan_wasteful_house(prices_of(), start_soc)
+
+    idle = [s.start.hour for s in result.slots if s.mode == StorageMode.GridCharge and s.power_kw <= 0.0]
+    assert idle == [], f"full battery held in grid-charge mode at hours {idle}"
+
+
+@pytest.mark.parametrize("prices_of, start_soc", _FULL_BATTERY_SCENARIOS)
+def test_no_grid_charge_slot_starts_from_a_full_battery(prices_of, start_soc):
+    """A slot that starts with the battery at max SoC is not GridCharge, however it got full."""
+    result = _plan_wasteful_house(prices_of(), start_soc)
+
+    from_full = [
+        s.start.hour
+        for s, soc_before in zip(result.slots, _soc_before(result, start_soc), strict=True)
+        if s.mode == StorageMode.GridCharge and soc_before >= _TOP_CELL_FROM_SOC
+    ]
+    assert from_full == [], f"grid charge planned at hours {from_full} with the battery already full"
+
+
+# Spot prices, EUR/kWh, of 48 hourly slots from 00:00 of day 1 (a random draw, kept as it is).
+_ORDER_PIN_SPOTS = [
+    0.289, 0.264, 0.225, 0.084, 0.113, 0.220, 0.246, 0.025, 0.067, 0.271, 0.053, 0.203,
+    0.112, 0.201, 0.261, 0.183, 0.130, 0.110, 0.194, 0.196, 0.135, 0.151, 0.170, 0.092,
+    0.070, 0.179, 0.048, 0.187, 0.245, 0.252, 0.091, 0.136, 0.279, 0.118, 0.298, 0.076,
+    0.255, 0.031, 0.207, 0.246, 0.173, 0.197, 0.276, 0.299, 0.070, 0.166, 0.031, 0.126,
+]
+
+
+def _plan_where_the_order_pin_finds_the_battery_full() -> tuple[Schedule, PriceSeries]:
+    """Plan a 9 kWh order due at 06:00 from a battery at 60 %, with every grid stage switched on.
+
+    The order buys at 03:00 and 05:00; the profit pass buys at 04:00 up to full,
+    so the order's pick at 05:00 finds the battery full and has to take the
+    choices a free slot has there. The precharge (target 95 %, buy average 0.192),
+    the discharge gate (sell bar 0.131) and a 6 kWh load reserve are on, the house
+    is covered at 0.4 efficiency. StandBy is not offered: at night it would hold the
+    battery at 04:00 instead of the profit pass buying up to full, and this case is
+    the pin's fall-back, not the night gate.
+    """
+    bc = default_battery_config()
+    state = default_battery_state(0.60)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    prices = [make_price(h, spot) for h, spot in enumerate(_ORDER_PIN_SPOTS[:24])]
+    prices += [make_price(h, spot, base=NOW + timedelta(days=1)) for h, spot in enumerate(_ORDER_PIN_SPOTS[24:])]
+    ps = build_price_series(prices, default_tariff_config(), now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+    result = optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+        base_load_profile=_WASTEFUL_HOUSE, local_tz=UTC,
+        use_standby=False,
+        buy_order=BuyOrder(
+            placed_kwh=9.0, placed_at=NOW, deadline=NOW + timedelta(hours=6),
+            remaining_kwh=9.0, counted_until=NOW,
+        ),
+        precharge=Precharge(
+            average=RunningBuyAverage(value_eur_kwh=0.192, day=NOW.date()), active=True,
+            target_soc=0.95, peak_soc=None, shortfall_kwh=5.0,
+        ),
+        running_average=RunningSellAverage(value_eur_kwh=0.131, day=NOW.date()),
+        discharge_gate_enabled=True,
+        load_reserve=LoadReserve(storage_kwh=6.0, house_kwh=2.0),
+    )
+    return result, ps
+
+
+def _assert_the_order_pin_fell_back(result: Schedule) -> None:
+    """Fail loudly when the geometry no longer makes an order pin find the battery full."""
+    by_hour = {s.start.hour: s for s in result.slots if s.start.date() == NOW.date()}
+    assert by_hour[3].mode == StorageMode.GridCharge and by_hour[3].stage == 4, "the order no longer buys at 03:00"
+    assert by_hour[4].mode == StorageMode.GridCharge and by_hour[4].expected_soc_after >= 0.95 - 1e-6, (
+        "the profit pass no longer fills the battery at 04:00, so the case is not the one meant"
+    )
+    assert by_hour[5].mode != StorageMode.GridCharge, (
+        "the order's pick at 05:00 did not fall back, so the case is not the one meant"
+    )
+
+
+def test_a_grid_charge_an_earlier_stage_pinned_is_dropped_once_a_later_stage_has_filled_the_battery():
+    """The order's pin at 05:00 finds the battery full: it ends as a non-GridCharge, nothing is held at 0 kW."""
+    result, _ = _plan_where_the_order_pin_finds_the_battery_full()
+
+    _assert_the_order_pin_fell_back(result)
+    idle = [(s.start.strftime("%H:%M"), s.stage) for s in result.slots
+            if s.mode == StorageMode.GridCharge and s.power_kw <= 0.0]
+    assert idle == [], f"grid-charge slots (start, stage) that buy nothing: {idle}"
+
+
+def test_a_slot_that_fell_back_from_a_pin_into_another_mode_carries_no_stale_stage_tag():
+    """A stage tag names a stage that gives the slot its mode: stages 2-4 buy, stages 1 and 5 sell."""
+    result, _ = _plan_where_the_order_pin_finds_the_battery_full()
+
+    _assert_the_order_pin_fell_back(result)
+    wrong = [
+        (s.start.strftime("%H:%M"), s.mode.value, s.stage) for s in result.slots
+        if (s.mode == StorageMode.Discharge and s.stage in (2, 3, 4))
+        or (s.mode == StorageMode.GridCharge and s.stage in (1, 5))
+    ]
+    assert wrong == [], f"slots (start, mode, stage) whose tag cannot have given them that mode: {wrong}"
+
+
+@pytest.mark.parametrize("start_soc", [0.30, 0.60, 0.85])
+def test_a_zero_charge_limit_plans_no_grid_charge_at_any_soc(start_soc):
+    """With the BMS allowing no charge current the battery cannot take energy: GridCharge is never planned."""
+    bc = replace(default_battery_config(), max_charge_power_kw=0.0)
+    state = default_battery_state(start_soc)
+    state.estimated_capacity_kwh = bc.nominal_capacity_kwh
+    ps = build_price_series(_cheap_night_dear_evening_prices(), default_tariff_config(), now=NOW)
+    calc = calculate(ps, _make_gen_series([]), NOW)
+
+    result = optimize_schedule(
+        ps, calc, bc, state, degradation_cost_per_kwh(bc, state), NOW,
+        base_load_profile=_WASTEFUL_HOUSE, local_tz=UTC,
+        use_standby=True, **_NIGHT,
+    )
+
+    held = [s.start.hour for s in result.slots if s.mode == StorageMode.GridCharge]
+    assert held == [], f"grid charge planned at hours {held} with a charge limit of 0 kW"
 
 
 def test_allow_grid_charging_off_excludes_grid_charge_mode():
