@@ -17,7 +17,7 @@ requests are all welcome.
 
 ```bash
 python -m venv venv && source venv/bin/activate
-pip install -r requirements_dev.txt
+pip install -r requirements_dev.txt       # test tools pinned in requirements_test.txt, as on GitHub
 
 scripts/install-hooks.sh                  # gate pushes on the checks below
 ```
@@ -39,7 +39,10 @@ including the **paths**: CI lints `custom_components tools tests`, so a local
 `tests/`. A local command that differs from CI is worse than no local command —
 it hands out confidence it has not earned.
 
-`ruff` and `mypy` are pinned exactly in `requirements_dev.txt` and in the
+The test tools are pinned exactly in `requirements_test.txt`, which CI and
+`requirements_dev.txt` both install, and CI runs the Node major in `.node-version`;
+`tests/test_toolchain.py` fails when your machine differs (install that Node major
+yourself). `ruff` and `mypy` are pinned exactly in `requirements_dev.txt` and in the
 workflow. Both add rules in minor releases, so floating them means an upstream
 release can turn master red with no change here. Bump the pins deliberately,
 with any resulting fixes in the same commit.

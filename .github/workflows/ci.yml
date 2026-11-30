@@ -21,26 +21,28 @@ jobs:
     name: pytest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      # The same Node major as the local machine (.node-version); tests/test_toolchain.py
+      # checks it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
       # The suite mocks Home Assistant wholesale in tests/conftest.py (it injects
-      # stub modules into sys.modules), so it needs no real HA install — only the
-      # test runner. Deliberately NOT installing requirements_dev.txt: its
-      # pytest-homeassistant-custom-component plugin imports real HA at plugin
-      # init, before conftest runs, which would shadow the stubs and change what
-      # is under test. `textual` is required because test_baked_observed_check.py
-      # imports through tools.integration_check, whose TUI (tools/checks/app.py)
-      # imports textual (rich comes in transitively). `holidays` (the integration's
-      # runtime requirement, manifest.json) and `pyyaml` are required because
-      # test_pricing_check, test_profitability_check, test_holiday_calendar and
-      # test_solis_modbus_contract `importorskip` them: without them those tests
-      # skip silently and the holiday-tariff selection is untested in CI. Keep
-      # this set equal to the test subset of requirements_dev.txt (all of it except
-      # pytest-homeassistant-custom-component).
+      # stub modules into sys.modules), so it needs no real HA install, only the
+      # test runner. Installs requirements_test.txt, the same file the local venv
+      # gets through requirements_dev.txt, so both run the same tool versions.
+      # Not requirements_dev.txt itself: that adds ruff and mypy, which have their
+      # own jobs. The HA test plugin (pytest-homeassistant-custom-component) is in
+      # neither file: it imports real HA at plugin init, before conftest runs, which
+      # would shadow the stubs and change what is under test. `textual`, `holidays`
+      # and `pyyaml` are there so test_baked_observed_check, test_pricing_check,
+      # test_profitability_check, test_holiday_calendar and test_solis_modbus_contract
+      # do not skip silently on a missing package.
       - name: Install test dependencies
-        run: pip install pytest pytest-asyncio pytest-cov textual "holidays>=0.35" "pyyaml>=6.0"
+        run: pip install -r requirements_test.txt
       - name: Run test suite
         run: >-
           pytest -q
@@ -61,7 +63,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload coverage.xml
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml
           path: coverage.xml
@@ -71,8 +73,8 @@ jobs:
     name: ruff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # Pinned to match requirements_dev.txt: a floating lint tool turns master
@@ -86,8 +88,8 @@ jobs:
     name: mypy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # mypy is configured with ignore_missing_imports (pyproject.toml), so it
@@ -103,8 +105,8 @@ jobs:
     name: import-smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # Latest stable HA, deliberately unpinned so API drift surfaces here in CI
@@ -119,14 +121,14 @@ jobs:
     name: hassfest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: home-assistant/actions/hassfest@master
 
   hacs:
     name: HACS
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: hacs/action@main
         with:
           category: integration
@@ -151,12 +153,12 @@ jobs:
         ref: [latest-release, master]
     continue-on-error: ${{ matrix.ref == 'master' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install test dependencies
-        run: pip install pytest pytest-asyncio pyyaml
+        run: pip install -r requirements_test.txt
       - name: Check out solis_modbus
         run: |
           git clone --quiet https://github.com/Pho3niX90/solis_modbus.git upstream-solis

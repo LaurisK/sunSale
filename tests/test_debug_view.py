@@ -725,7 +725,7 @@ def _install_ha_fakes(monkeypatch: pytest.MonkeyPatch, hass: _FakeHass, encoded:
     monkeypatch.setitem(sys.modules, "homeassistant.loader", loader)
     monkeypatch.setitem(sys.modules, "homeassistant.helpers.json", json_helper)
     # aiohttp is a stub under test; give the reply a body and content type to read back.
-    monkeypatch.setattr(debug_view.web, "Response", SimpleNamespace)
+    monkeypatch.setattr(debug_view, "web", SimpleNamespace(Response=SimpleNamespace))
 
 
 def _request(hass: _FakeHass) -> SimpleNamespace:

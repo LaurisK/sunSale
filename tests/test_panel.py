@@ -28,8 +28,10 @@ def test_panel_parses_as_javascript():
 
 @needs_node
 def test_panel_behaviour_suite_passes():
+    files = sorted((_ROOT / "tests" / "panel").glob("*.test.js"))
+    assert files, "no panel behaviour test files found"
     result = subprocess.run(
-        [_NODE, "--test", str(_ROOT / "tests" / "panel")],
+        [_NODE, "--test", *map(str, files)],
         capture_output=True, text=True, check=False, cwd=_ROOT,
     )
     assert 0 == result.returncode, result.stdout + result.stderr

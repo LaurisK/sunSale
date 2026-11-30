@@ -10,8 +10,10 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-11-30
+
 ### Changed
-- **Use Standby is switched off once when an existing install upgrades.** Use Standby used to default on, and its saved state would otherwise opt every existing install into the inverter power-off. The first start after this update turns it off; switch it on again to use it. A new entry starts off, as before.
+- **Use Standby is switched off once when an existing install upgrades.** Use Standby used to default on, and its saved state would otherwise opt every existing install into the inverter power-off. The first start after this update turns it off; switch it on again to use it. A new entry starts off. The planner no longer holds the battery idle: in 0.12.0 StandBy held it (no discharge, solar charging allowed) at any hour, but with Use Standby off the battery now feeds the house whenever it has charge, and with it on the inverter powers off at night instead.
 - **The manual `stand_by` override exists only while Use Standby is on.** The mode override offers `stand_by` only then, switching Use Standby off releases an active `stand_by` override back to sunSale's schedule, and a saved `stand_by` override comes back as sunSale while Use Standby is off.
 - **The start wake only trusts a power state reported since sunSale started**, so a value restored from before the start never causes a power write; it is retried each tick until one is reported.
 - **Backup / EPS behaviour while the inverter is powered off is unverified.** Do not enable Use Standby where the backup port feeds loads that must stay powered.
@@ -1463,7 +1465,8 @@ against real hardware — see the status note in [`README.md`](README.md).
   in the chart, and left out of the series-level statistics and every EMA quality
   bucket.
 
-[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/LaurisK/sunSale/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/LaurisK/sunSale/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/LaurisK/sunSale/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/LaurisK/sunSale/compare/v0.9.1...v0.10.0

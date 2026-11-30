@@ -5,8 +5,9 @@
 # This script is the single source of truth for "does this pass CI". The
 # ruff and mypy commands below are mirrored verbatim in .github/workflows/ci.yml;
 # if one changes, change both. The pytest gate runs the same suite on the same
-# install set (requirements_dev.txt; CI installs the test subset, including
-# `holidays` and `pyyaml` so no test skips on a missing package); CI only adds
+# install set (requirements_dev.txt, which includes the exact pins of
+# requirements_test.txt that CI installs) and the Node major of .node-version
+# (tests/test_toolchain.py fails on drift); CI only adds
 # coverage measurement (--cov) on top. Local invocations that differ from CI are
 # worse than useless -- they hand out false confidence, which is how a failing
 # commit gets pushed in the first place.
