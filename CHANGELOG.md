@@ -21,6 +21,7 @@ Any behavior-affecting change bumps the `version` in
 - **Use Standby is off for a new entry.**
 
 ### Fixed
+- **Discharge gate: the overfill stage no longer sells battery energy the sun will not refill.** It used to sell energy the battery would otherwise spend on the house inside the planning horizon, on installs where the battery covers the house at a poor efficiency, even with no sun to bring it back (live 2026-11-28: a 00:30 sale at 0.140 €/kWh between grid purchases at 0.29-0.30). It now keeps a sale only when, on the boosted sun, the plan stores the energy it sells as extra solar, short by at most one SoC step, and never with no solar refill.
 - **Solis Remote Dispatch:** after a Home Assistant restart or entry reload during a forced charge or discharge, the next passive mode now stops the dispatch still running on the inverter instead of leaving it to the 20-minute failsafe. sunSale now stops any running dispatch when it commands a passive mode, including one started by SolisCloud.
 
 ## [0.12.0] — 2026-11-28

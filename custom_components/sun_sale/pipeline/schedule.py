@@ -32,8 +32,11 @@ Scope:
          would otherwise be exported cheaply. The policy is built on every future
          slot's solar × (1 + the overfill boost) and stored energy is sold in the
          best-priced slots — under the running sell average too — as long as the
-         sun brings it back by the horizon end. Nothing the sun would not refill
-         is sold, so with no overfill this stage changes nothing.
+         sun brings it back by the horizon end: the stage's plan is kept only when,
+         on the boosted sun, it stores the energy it sells as PV the plan before
+         it does not store, short by at most one SoC bucket and never by more than
+         that PV. A sale with no refill is never kept, so with no overfill this
+         stage sells nothing.
       2. Stock-up (the Precharge switch, see ``pipeline.precharge``). Target: buy
          what is cheap now to sell beyond the horizon, up to the precharge
          target. When the plan so far (and the sun beyond it, less the forecast
@@ -723,20 +726,33 @@ def optimize_schedule(
                 return state
             # No test for "the plan fills the battery" first: a plan that exports
             # the surplus instead of storing it never peaks at max_soc, yet the
-            # room is just as worth making. The hold keeps the DP from selling
-            # anything the boosted sun does not bring back, so with no overfill
-            # nothing is sold and the gain is 0.
+            # room is just as worth making. The hold protects only the energy the
+            # plan ends with, not what it spends inside the horizon (the house
+            # overnight), so the refill test below is what keeps a sale to the
+            # energy the boosted sun brings back.
             planned = roll(state.plan.choice, boosted_solar_kwh)
             hold = holding(state.terminal, planned.slots[-1].expected_soc_after)
             room = plan(
                 hold, boosted_solar_kwh, None, frozenset({StorageMode.GridCharge}),
                 cost_blocked, feed_in_mask,
             )
+            room_boosted = roll(room.choice, boosted_solar_kwh)
             gain = (
-                _plan_value(roll(room.choice, boosted_solar_kwh), battery_config.min_soc, cap_kwh, hold)
+                _plan_value(room_boosted, battery_config.min_soc, cap_kwh, hold)
                 - _plan_value(planned, battery_config.min_soc, cap_kwh, hold)
             )
-            if gain > _STAGE_MIN_GAIN_EUR:
+            # GridCharge is closed in both plans, so every rise outside a
+            # Discharge slot is stored PV. One SoC bucket is the DP's resolution;
+            # the tolerance never exceeds the refill, so a sale with none is
+            # never kept.
+            start_soc = _roll_start_soc(battery_config, battery_state)
+            refill_kwh = (
+                _stored_kwh(room_boosted, start_soc, cap_kwh)
+                - _stored_kwh(planned, start_soc, cap_kwh)
+            )
+            sold_kwh = _sold_kwh(room_boosted, start_soc, cap_kwh)
+            refilled = refill_kwh >= sold_kwh - min(bucketer.step_soc * cap_kwh, refill_kwh)
+            if gain > _STAGE_MIN_GAIN_EUR and refilled:
                 return _adopt(
                     replace(state, overfill_gain=gain), room, _Stage.OVERFILL,
                 )
@@ -1016,6 +1032,56 @@ def _plan_value(
     return schedule.total_expected_profit_eur + _terminal_value(
         schedule.slots[-1].expected_soc_after, floor_soc, cap_kwh, terminal,
     )
+
+
+def _roll_start_soc(battery_config: BatteryConfig, battery_state: BatteryState) -> float:
+    """Return the SoC a forward roll starts from: the measured one, clamped to max_soc.
+
+    Start from the measured SoC even when it sits below min_soc (an inverter
+    over-discharge). Lifting it to the floor made the planner believe in energy
+    the battery does not hold; only the upper bound is clamped.
+    """
+    return max(0.0, min(battery_config.max_soc, battery_state.soc))
+
+
+def _stored_kwh(schedule: Schedule, start_soc: float, cap_kwh: float) -> float:
+    """Return the storage kWh a plan adds outside its Discharge slots.
+
+    Args:
+        schedule: A rolled-forward plan.
+        start_soc: SoC the roll started from.
+        cap_kwh: Estimated usable capacity.
+
+    Returns:
+        The sum of the SoC rises in the slots that are not Discharge, in kWh.
+    """
+    rise_soc = 0.0
+    before_soc = start_soc
+    for slot in schedule.slots:
+        if StorageMode.Discharge is not slot.mode:
+            rise_soc += max(0.0, slot.expected_soc_after - before_soc)
+        before_soc = slot.expected_soc_after
+    return rise_soc * cap_kwh
+
+
+def _sold_kwh(schedule: Schedule, start_soc: float, cap_kwh: float) -> float:
+    """Return the storage kWh a plan drains in its Discharge slots.
+
+    Args:
+        schedule: A rolled-forward plan.
+        start_soc: SoC the roll started from.
+        cap_kwh: Estimated usable capacity.
+
+    Returns:
+        The sum of the SoC drops in the Discharge slots, in kWh.
+    """
+    drop_soc = 0.0
+    before_soc = start_soc
+    for slot in schedule.slots:
+        if StorageMode.Discharge is slot.mode:
+            drop_soc += max(0.0, before_soc - slot.expected_soc_after)
+        before_soc = slot.expected_soc_after
+    return drop_soc * cap_kwh
 
 
 def _night_slots(
@@ -1557,6 +1623,11 @@ class _Bucketer:
         """Number of buckets in the discretization."""
         return self._n
 
+    @property
+    def step_soc(self) -> float:
+        """SoC between two adjacent buckets (0 without an envelope)."""
+        return self._step
+
     def to_index(self, soc: float) -> int:
         """Snap a continuous SoC to its nearest bucket index, clamped to range.
 
@@ -1951,10 +2022,7 @@ def _forward_roll(
         Schedule with per-slot StorageMode, projected SoC, reward, and reason.
         Per-slot reward includes any mode-change penalty already deducted.
     """
-    # Start from the measured SoC even when it sits below min_soc (an inverter
-    # over-discharge). Lifting it to the floor made the planner believe in
-    # energy the battery does not hold; only the upper bound is clamped.
-    soc = max(0.0, min(battery_config.max_soc, battery_state.soc))
+    soc = _roll_start_soc(battery_config, battery_state)
     schedule_slots: list[ScheduleSlot] = []
     total_profit = 0.0
     sentinel_prev = len(actions)

@@ -83,10 +83,15 @@ def _gen(day2_kwh: dict[int, float]) -> GenerationSeries:
 
 def plan(prices, *, avg: float | None, soc: float = 0.90, solar: dict[int, float] | None = None,
          enabled: bool = True, boost: float = 0.2, now: datetime = NOW,
-         **kwargs) -> Schedule:
-    """Run ``optimize_schedule`` over the two-day horizon with the gate settings."""
+         capacity_kwh: float | None = None, **kwargs) -> Schedule:
+    """Run ``optimize_schedule`` over the two-day horizon with the gate settings.
+
+    ``capacity_kwh`` replaces the default battery's estimated capacity (10 kWh).
+    """
     bc = default_battery_config()
     state = default_battery_state(soc)
+    if capacity_kwh is not None:
+        state = BatteryState(soc=soc, estimated_capacity_kwh=capacity_kwh)
     deg = degradation_cost_per_kwh(bc, state)
     series = build_price_series(prices, default_tariff_config(), now=NOW)
     calc = calculate(series, _gen(solar or {}), now)
@@ -536,6 +541,63 @@ def test_overfill_stage_sells_nothing_the_sun_would_not_bring_back():
     got = plan(prices, avg=0.30, soc=0.90, now=_LATE)
     sells = _sell_by_start(got, prices)
     assert not any(s.mode is D and sells[s.start] < 0.30 for s in got.slots)
+    assert got.gate.overfill_gain_eur == 0.0
+
+
+# The 2026-11-28 night sale: the battery covers the house overnight badly -
+# 0.06 kW of house load for 0.16 kW of storage drain, a cover efficiency of
+# 0.375 - and spends everything above the floor on it inside the horizon, so the
+# base plan ends at the floor and holds nothing. One night slot sells for 0.225
+# (spot 0.25), under the 0.30 bar but far above the cycle cost, and there is no
+# sun at all: a sale there is worth more than the house cover it replaces, yet
+# no sun refills it. These tests check stage 1 only: stage 6 is not constrained
+# by them and may still sell the spike slot.
+_WASTEFUL_HOUSE_LOAD_KW = 0.06
+_WASTEFUL_DRAIN_KW = 0.16
+_NIGHT_SPIKE = {2: 0.25}
+
+
+def _wasteful_cover_profile() -> BaseLoadProfile:
+    """Return a profile whose battery covers 0.06 kW of house load with 0.16 kW of drain, every hour."""
+    return BaseLoadProfile(
+        slots=tuple(
+            BaseLoadSlot(
+                hour=h, baseload_kw=_WASTEFUL_DRAIN_KW, sample_count=1, is_fallback=False,
+                house_load_kw=_WASTEFUL_HOUSE_LOAD_KW,
+            )
+            for h in range(24)
+        ),
+        fallback_kw=_WASTEFUL_DRAIN_KW, overall_p10_kw=_WASTEFUL_DRAIN_KW,
+        overall_median_kw=_WASTEFUL_DRAIN_KW, confidence=1.0, sample_count=1,
+        distinct_days=1, computed_at=NOW,
+    )
+
+
+def test_overfill_stage_does_not_sell_house_cover_the_sun_never_refills():
+    prices = _prices(_NIGHT_SPIKE)
+    got = plan(prices, avg=0.30, soc=0.30, base_load_profile=_wasteful_cover_profile())
+    assert got.gate.active is True
+    stage_1 = [s.start for s in got.slots if s.mode is D and s.stage == 1]
+    assert stage_1 == [], f"stage 1 sold with no sun to refill it, at {stage_1}"
+    assert got.gate.overfill_gain_eur == 0.0
+
+
+# One SoC bucket is (0.95 - 0.10) / 50 of the capacity: 1.02 kWh at 60 kWh. At SoC
+# 0.12 only 1.2 kWh sit above the floor, so the unrefilled spike sale is under a
+# bucket - the size the refill tolerance is for - and still earns well over €0.01.
+_SUB_BUCKET_CAPACITY_KWH = 60.0
+_SUB_BUCKET_SOC = 0.12
+
+
+def test_overfill_stage_does_not_sell_less_than_a_bucket_the_sun_never_refills():
+    prices = _prices(_NIGHT_SPIKE)
+    got = plan(
+        prices, avg=0.30, soc=_SUB_BUCKET_SOC, capacity_kwh=_SUB_BUCKET_CAPACITY_KWH,
+        base_load_profile=_wasteful_cover_profile(),
+    )
+    assert got.gate.active is True
+    stage_1 = [s.start for s in got.slots if s.mode is D and s.stage == 1]
+    assert stage_1 == [], f"stage 1 sold under one SoC bucket with no sun to refill it, at {stage_1}"
     assert got.gate.overfill_gain_eur == 0.0
 
 
