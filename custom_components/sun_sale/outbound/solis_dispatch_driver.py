@@ -33,9 +33,11 @@ path.
 
 **Shared ownership warning.** The 44100 block is a single-writer resource:
 SolisCloud's EMS drives the same registers. sunSale releases dispatch whenever a
-passive mode is commanded, so the cloud can hold the fallback while sunSale is
-idle — but while sunSale holds a forced mode, a foreign write shows up as
-register drift and is re-commanded by the control module's reconcile path.
+passive mode is commanded — one it started itself, or any the ``dispatch_active``
+readback shows running (a dispatch that outlived a restart, or SolisCloud's) — so
+the cloud can hold the fallback only while sunSale commands nothing. While sunSale
+holds a forced mode, a foreign write shows up as register drift and is
+re-commanded by the control module's reconcile path.
 """
 from __future__ import annotations
 
@@ -621,9 +623,15 @@ class SolisDispatchDriver:
         self._reconfirm_payload = None
 
     async def _release(self) -> None:
-        """Stop Remote Dispatch, handing control back to the register path."""
+        """Stop Remote Dispatch when this process commanded one or the inverter reports one.
+
+        ``_commanded`` is lost on a restart or entry reload while a dispatch
+        keeps running on the inverter, so the ``dispatch_active`` readback is
+        the second witness. An unreadable or unmapped readback is not one: no
+        stop is sent for it, which leaves SolisCloud's hold alone.
+        """
         self._cancel_reconfirm()
-        if self._commanded is None:
+        if self._commanded is None and self._read("dispatch_active") != 1:
             return
         self._commanded = None
         await self._call(SERVICE_DISPATCH_STOP, {})

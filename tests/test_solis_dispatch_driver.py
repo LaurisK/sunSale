@@ -296,6 +296,60 @@ async def test_passive_mode_without_prior_dispatch_does_not_call_stop() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [StorageMode.SelfUse, StorageMode.StandBy])
+async def test_passive_mode_stops_a_dispatch_running_after_a_restart(mode) -> None:
+    """A fresh process still stops a dispatch the inverter reports as running.
+
+    After a restart ``_commanded`` is empty, but the dispatch the previous
+    process started keeps running until its failsafe; the readback is the only
+    witness of it.
+    """
+    drv, inv, hass = _driver({_ROLES["dispatch_active"]: _State("1")})
+    order: list[str] = []
+    inv.apply_mode.side_effect = lambda *a, **k: order.append("register_write")
+    hass.services.async_call.side_effect = (
+        lambda domain, service, *a, **k: order.append(service)
+    )
+    await drv.apply_mode(mode, drv.spec_for(mode))
+    assert order == [SERVICE_DISPATCH_STOP, "register_write"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readback", ["unknown", "unavailable", "0", None])
+async def test_passive_mode_sends_no_stop_when_readback_is_not_running(
+    readback,
+) -> None:
+    """Nothing commanded and no running dispatch seen: SolisCloud's hold is untouched."""
+    states = {} if readback is None else {_ROLES["dispatch_active"]: _State(readback)}
+    drv, _, hass = _driver(states)
+    await drv.apply_mode(StorageMode.SelfUse, drv.spec_for(StorageMode.SelfUse))
+    assert _dispatch_calls(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_passive_mode_sends_no_stop_when_dispatch_active_is_unmapped() -> None:
+    inv = _inverter()
+    hass = _hass(_capable())
+    roles = {k: v for k, v in _ROLES.items() if k != "dispatch_active"}
+    base = SolisDriver(inv, default_battery_config(), 10_000, 10_000)
+    drv = SolisDispatchDriver(base, hass, roles)
+    await drv.apply_mode(StorageMode.SelfUse, drv.spec_for(StorageMode.SelfUse))
+    assert _dispatch_calls(hass) == []
+
+
+@pytest.mark.asyncio
+async def test_passive_mode_stops_a_commanded_dispatch_even_when_readback_says_off() -> None:
+    """The readback may lag a write; what this process commanded is still stopped."""
+    drv, _, hass = _driver({_ROLES["dispatch_active"]: _State("0")})
+    await drv.apply_mode(
+        StorageMode.Discharge, drv.spec_for(StorageMode.Discharge),
+    )
+    await drv.apply_mode(StorageMode.SelfUse, drv.spec_for(StorageMode.SelfUse))
+    services = [s for s, _ in _dispatch_calls(hass)]
+    assert services == [SERVICE_DISPATCH, SERVICE_DISPATCH_STOP]
+
+
+@pytest.mark.asyncio
 async def test_hold_re_pushes_the_block_to_refresh_the_failsafe() -> None:
     drv, _, hass = _driver()
     spec = drv.spec_for(StorageMode.Discharge)

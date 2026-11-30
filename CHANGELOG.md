@@ -10,6 +10,9 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Fixed
+- **Solis Remote Dispatch:** after a Home Assistant restart or entry reload during a forced charge or discharge, the next passive mode now stops the dispatch still running on the inverter instead of leaving it to the 20-minute failsafe. sunSale now stops any running dispatch when it commands a passive mode, including one started by SolisCloud.
+
 ## [0.12.0] — 2026-11-28
 
 ### Added

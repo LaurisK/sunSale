@@ -21,7 +21,7 @@ register-level details of the Solis writes themselves live in
 >
 > **Warning: the 44100 block is a single-writer resource.** SolisCloud's EMS
 > drives the same registers. sunSale releases dispatch whenever a passive mode is
-> commanded, so the cloud can hold the fallback while sunSale is idle — but a
+> commanded, when it started one or the `dispatch_active` readback shows one running (e.g. one that outlived a restart, or SolisCloud's), so the cloud can hold the fallback only while sunSale commands nothing — and a
 > foreign write during a held forced mode surfaces as register drift and is
 > re-commanded by the reconcile path. Do not run both controllers over the same
 > slot.
