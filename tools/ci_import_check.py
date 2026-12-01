@@ -11,7 +11,15 @@ modules, and class-definition-time signature breakage — without needing a
 running HA event loop. Modules are expected to be side-effect-free at import
 time; if one needs a live loop to import, that is a finding, not a script bug.
 
-Run: ``python tools/ci_import_check.py`` (exits non-zero if any import fails).
+Importing does not see an attribute that is looked up on an HA *object* at run
+time (a registry, the restore store, the config-entries manager), which is how
+the removed ``RestoreStateData.last_states`` reached the live box. The unit
+tests fake those objects from the one declaration in ``tests/ha_surface.py``;
+this script also checks, against the real HA, that every declared name exists
+on the real class, so the declaration cannot drift from HA unnoticed.
+
+Run: ``python tools/ci_import_check.py`` (exits non-zero if any import fails or a
+declared HA name is missing).
 """
 
 from __future__ import annotations
@@ -50,11 +58,32 @@ def _iter_module_names() -> list[str]:
     return names
 
 
-def main() -> int:
-    """Import every integration module and report failures.
+def _check_ha_surfaces() -> list[str]:
+    """Return one line per declared HA name the real HA class lacks.
 
     Returns:
-        Process exit code: 0 if all modules import cleanly, 1 otherwise.
+        Lines like ``homeassistant.core:Config: country``; empty when every
+        declared name exists (or its class cannot be imported, reported as such).
+    """
+    from tests.ha_surface import SURFACES, undeclared_names
+
+    problems: list[str] = []
+    for class_path, names in SURFACES.items():
+        try:
+            missing = undeclared_names(class_path, names)
+        except Exception as err:  # noqa: BLE001 - a moved class is a finding too
+            problems.append(f"{class_path}: cannot inspect ({type(err).__name__}: {err})")
+            continue
+        problems.extend(f"{class_path}: {name}" for name in missing)
+    return problems
+
+
+def main() -> int:
+    """Import every integration module, then check the declared HA surfaces.
+
+    Returns:
+        Process exit code: 0 if all modules import cleanly and every declared
+        HA name exists, 1 otherwise.
     """
     # Ensure the repo root is importable so ``custom_components.*`` resolves.
     sys.path.insert(0, str(_REPO_ROOT))
@@ -73,10 +102,17 @@ def main() -> int:
         for name, tb in failures:
             print(f"--- {name} ---")
             print(tb)
-        return 1
+    else:
+        print("All modules imported cleanly.")
 
-    print("All modules imported cleanly.")
-    return 0
+    surface_problems = _check_ha_surfaces()
+    if surface_problems:
+        print(f"\n{len(surface_problems)} declared Home Assistant name(s) missing from the real HA:\n")
+        print("\n".join(surface_problems))
+    else:
+        print("Every declared Home Assistant name exists on the real HA.")
+
+    return 1 if failures or surface_problems else 0
 
 
 if __name__ == "__main__":

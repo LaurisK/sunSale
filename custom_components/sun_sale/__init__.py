@@ -149,8 +149,14 @@ def _load_reserve_switch_was_on(hass: HomeAssistant, entry: ConfigEntry) -> bool
     )
     if entity_id is None:
         return None
-    stored = async_get_restore_state(hass).last_states.get(entity_id)
-    return stored is not None and stored.state.state == STATE_ON
+    # async_get_stored_states (plural) is the one reader every supported HA has:
+    # RestoreStateData.last_states was removed in 2026.11 and async_get_stored_state
+    # (singular) only exists from then on.
+    stored_states = async_get_restore_state(hass).async_get_stored_states()
+    return any(
+        stored.state.entity_id == entity_id and stored.state.state == STATE_ON
+        for stored in stored_states
+    )
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

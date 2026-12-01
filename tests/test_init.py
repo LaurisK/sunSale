@@ -11,23 +11,21 @@ from custom_components.sun_sale.contract.const import (
     CONF_USE_STANDBY_RESET_PENDING,
     DOMAIN,
 )
+from tests import ha_surface
 
 
 def make_hass(domain_data: dict | None = None) -> MagicMock:
-    hass = MagicMock()
+    hass = ha_surface.make_hass()
     hass.data = {DOMAIN: domain_data} if domain_data is not None else {}
-    hass.http = MagicMock()
     hass.http.async_register_static_paths = AsyncMock()
-    hass.services = MagicMock()
     hass.services.has_service.return_value = False
-    hass.config_entries = MagicMock()
     hass.config_entries.async_forward_entry_setups = AsyncMock()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     return hass
 
 
 def make_entry(entry_id: str = "test_entry") -> MagicMock:
-    entry = MagicMock()
+    entry = ha_surface.make_config_entry()
     entry.entry_id = entry_id
     entry.add_update_listener.return_value = MagicMock()
     return entry
@@ -334,7 +332,7 @@ async def test_a_successful_setup_registers_the_update_and_started_listeners():
 
 async def test_setup_removes_the_registry_entries_of_the_retired_sensors():
     """The forecast and calculation sensors no longer exist; their entries must not linger."""
-    registry = MagicMock()
+    registry = ha_surface.fake("EntityRegistry")
     registered = {
         "test_entry_forecast_pipeline": "sensor.sunsale_forecast",
         "test_entry_calculation_pipeline": "sensor.sunsale_calculation",
@@ -361,7 +359,7 @@ async def test_setup_removes_the_registry_entries_of_the_retired_sensors():
 
 async def test_setup_removes_the_registry_entry_of_the_retired_load_reserve_extra_number():
     """The buy order replaced the Load Reserve Extra number; its entry must not linger as unavailable."""
-    registry = MagicMock()
+    registry = ha_surface.fake("EntityRegistry")
     registered = {
         "test_entry_load_reserve_extra_kwh": "number.sunsale_load_reserve_extra",
         "test_entry_load_reserve_days": "number.sunsale_load_reserve_days",
@@ -386,7 +384,7 @@ async def test_setup_removes_the_registry_entry_of_the_retired_load_reserve_extr
 
 async def test_setup_with_no_retired_sensor_entries_removes_nothing():
     """A fresh install has nothing to clean up."""
-    registry = MagicMock()
+    registry = ha_surface.fake("EntityRegistry")
     registry.async_get_entity_id.return_value = None
     hass = make_hass()
     entry = make_entry()
@@ -402,6 +400,15 @@ async def test_setup_with_no_retired_sensor_entries_removes_nothing():
 # --- Use Standby is switched off once on upgrade (config entry minor version 2) --- #
 
 
+def _stored_state(entity_id: str, state: str) -> MagicMock:
+    """Return a saved state of ``entity_id`` as HA's restore data holds it."""
+    stored = ha_surface.fake("StoredState")
+    stored.state = ha_surface.fake("State")
+    stored.state.entity_id = entity_id
+    stored.state.state = state
+    return stored
+
+
 async def _migrate_with_load_reserve_switch(saved_state: str | None, *, switch_registered: bool = True,
                                       minor_version: int = 2):
     """Run async_migrate_entry for an entry whose retired Load Reserve switch last held ``saved_state``.
@@ -412,18 +419,18 @@ async def _migrate_with_load_reserve_switch(saved_state: str | None, *, switch_r
     from custom_components.sun_sale import async_migrate_entry
 
     switch_id = "switch.sunsale_load_reserve"
-    registry = MagicMock()
+    registry = ha_surface.fake("EntityRegistry")
     registry.async_get_entity_id.side_effect = (
         lambda domain, platform, unique_id: (
             switch_id if switch_registered and (domain, platform, unique_id)
             == ("switch", DOMAIN, "test_entry_load_reserve") else None
         )
     )
-    restore_data = MagicMock()
-    restore_data.last_states = (
-        {} if saved_state is None
-        else {switch_id: MagicMock(state=MagicMock(state=saved_state))}
-    )
+    restore_data = ha_surface.fake("RestoreStateData")
+    restore_data.async_get_stored_states.return_value = [] if saved_state is None else [
+        _stored_state("switch.some_other_entity", "on"),
+        _stored_state(switch_id, saved_state),
+    ]
     hass = make_hass()
     entry = make_entry()
     entry.minor_version = minor_version
@@ -500,7 +507,7 @@ def test_new_config_entries_are_created_at_minor_version_3():
 
 async def test_setup_removes_the_registry_entry_of_the_retired_load_reserve_switch():
     """The Days number replaced the Load Reserve switch; its entry must not linger as unavailable."""
-    registry = MagicMock()
+    registry = ha_surface.fake("EntityRegistry")
     registered = {
         "test_entry_load_reserve": "switch.sunsale_load_reserve",
         "test_entry_precharge": "switch.sunsale_precharge",

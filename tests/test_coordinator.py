@@ -36,13 +36,14 @@ from custom_components.sun_sale.inbound.pricing import NordpoolTranslator
 from custom_components.sun_sale.inbound.telemetry import GenericCodec, SolisCodec
 from custom_components.sun_sale.orchestration import coordinator as coordinator_module
 from custom_components.sun_sale.orchestration.coordinator import SunSaleCoordinator
+from tests import ha_surface
 
 BASE = datetime(2024, 1, 15, 10, 0, 0, tzinfo=UTC)
 
 
 def _make_coordinator():
-    hass = MagicMock()
-    entry = MagicMock()
+    hass = ha_surface.make_hass()
+    entry = ha_surface.make_config_entry()
     entry.data = {
         CONF_NORDPOOL_ENTITY: "sensor.nordpool",
         CONF_SOLAR_FORECAST_ENTITY: "sensor.solar",
@@ -691,9 +692,9 @@ def _setup_ready_coordinator():
     """Build a coordinator whose entry holds a minimal generic-platform install."""
     from custom_components.sun_sale.contract import const as c
 
-    hass = MagicMock()
+    hass = ha_surface.make_hass()
     hass.async_add_executor_job = AsyncMock()
-    entry = MagicMock()
+    entry = ha_surface.make_config_entry()
     entry.entry_id = "e1"
     entry.options = {}
     entry.data = {

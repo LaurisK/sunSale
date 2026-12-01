@@ -10,6 +10,9 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Fixed
+- **Installs updated to 0.12.2 failed to start.** The settings upgrade that folds the Load Reserve switch into Load Reserve Days read the old switch's saved state through a Home Assistant call that Home Assistant 2026.11 no longer has, so every sunSale entry showed "migration error" after the restart and nothing was planned or dispatched. The upgrade now reads the saved state in a way every supported Home Assistant version has. After updating, restart Home Assistant: an entry in migration error is not retried on its own, and it keeps its settings, so the upgrade then runs as intended (a switch that was off becomes 0 days, one that was on keeps its days). Home Assistant forgets the saved state of a switch that no longer exists after 7 days, so restart soon after updating.
+
 ## [0.12.2] — 2026-12-01
 
 ### Changed

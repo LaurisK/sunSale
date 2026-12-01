@@ -8,8 +8,6 @@ every existing install on its current behaviour without a migration.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 from custom_components.sun_sale.contract.const import (
     CONF_BATTERY_MAX_CHARGE_POWER,
     CONF_BATTERY_MAX_DISCHARGE_POWER,
@@ -49,6 +47,7 @@ from custom_components.sun_sale.inbound.pricing import (
 )
 from custom_components.sun_sale.orchestration import persistent_store
 from custom_components.sun_sale.orchestration.coordinator import SunSaleCoordinator
+from tests import ha_surface
 
 _PRICE_TRANSLATORS = (
     NordpoolTranslator,
@@ -132,7 +131,7 @@ async def _setup_coordinator(monkeypatch, extra: dict | None = None) -> SunSaleC
         extra: Entry-data keys to add to / override the base entry.
     """
     monkeypatch.setattr(persistent_store, "Store", _NoDiskStore)
-    hass = MagicMock()
+    hass = ha_surface.make_hass()
     hass.config.time_zone = "Europe/Vilnius"
     hass.config.latitude = 54.7
     hass.config.longitude = 25.3
@@ -143,7 +142,7 @@ async def _setup_coordinator(monkeypatch, extra: dict | None = None) -> SunSaleC
         """Execute an executor job synchronously in place of a thread."""
         return func(*args)
     hass.async_add_executor_job = _run_job
-    entry = MagicMock()
+    entry = ha_surface.make_config_entry()
     entry.entry_id = "capability_entry"
     entry.data = {**_ENTRY, **(extra or {})}
     entry.options = {}

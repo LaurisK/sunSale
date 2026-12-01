@@ -37,15 +37,18 @@ jobs:
       # Not requirements_dev.txt itself: that adds ruff and mypy, which have their
       # own jobs. The HA test plugin (pytest-homeassistant-custom-component) is in
       # neither file: it imports real HA at plugin init, before conftest runs, which
-      # would shadow the stubs and change what is under test. `textual`, `holidays`
-      # and `pyyaml` are there so test_baked_observed_check, test_pricing_check,
-      # test_profitability_check, test_holiday_calendar and test_solis_modbus_contract
-      # do not skip silently on a missing package.
+      # would shadow the stubs and change what is under test. `textual` and `holidays`
+      # are there so test_baked_observed_check, test_pricing_check,
+      # test_profitability_check and test_holiday_calendar do not skip silently
+      # on a missing package; `pyyaml` is for the solis_modbus contract job.
       - name: Install test dependencies
         run: pip install -r requirements_test.txt
+      # test_solis_modbus_contract.py is ignored here: it needs an upstream
+      # solis_modbus checkout, which the `solis_modbus contract` job runs it against.
       - name: Run test suite
         run: >-
           pytest -q
+          --ignore=tests/test_solis_modbus_contract.py
           --cov=custom_components/sun_sale --cov=tools
           --cov-report=term-missing:skip-covered
           --cov-report=xml
@@ -102,19 +105,29 @@ jobs:
         run: mypy custom_components/sun_sale
 
   import-smoke:
-    name: import-smoke
+    name: import-smoke (python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # HA drops old Pythons: an unpinned `pip install homeassistant` on 3.12
+    # resolves to 2025.1.4, not the current release. 3.14 gets the latest HA
+    # (the one that broke the settings upgrade in 0.12.2); 3.12 keeps the
+    # oldest HA this job can still install.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-      # Latest stable HA, deliberately unpinned so API drift surfaces here in CI
-      # rather than on the live install. Imports the integration against real HA
-      # to catch renamed/removed symbols the mocked unit suite cannot see.
+          python-version: ${{ matrix.python-version }}
+      # HA unpinned on purpose, so API drift surfaces here in CI rather than on
+      # the live install.
       - name: Install Home Assistant
         run: pip install homeassistant
-      - name: Import every integration module
+      # Imports every module against real HA (renamed or removed symbols) and
+      # checks that every attribute and method sunSale uses on an HA runtime
+      # object (tests/ha_surface.py) exists on the real class.
+      - name: Import every integration module and check the declared HA surface
         run: python tools/ci_import_check.py
 
   hassfest:

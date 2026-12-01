@@ -277,11 +277,13 @@ def test_singleton_spec_json_roundtrip(spec):
     assert restored == value
 
 
-@pytest.mark.parametrize("spec", SINGLETON_STORE_SPECS, ids=lambda s: s.storage_key)
+@pytest.mark.parametrize(
+    "spec",
+    [s for s in SINGLETON_STORE_SPECS if s.default is not None],
+    ids=lambda s: s.storage_key,
+)
 def test_singleton_spec_default_is_empty(spec):
-    """When a spec declares a default factory it produces an empty container."""
-    if spec.default is None:
-        pytest.skip("no default declared (absent value is meaningful)")
+    """A spec's default factory produces an empty container (specs without one: absent is meaningful)."""
     empty = spec.default()
     # Re-serialising the empty default and reloading it must be a fixed point.
     assert spec.deserialize(_json_roundtrip(spec.serialize(empty))) == empty
