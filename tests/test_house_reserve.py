@@ -368,7 +368,7 @@ def test_a_zero_reserve_leaves_the_plan_to_the_other_stages():
 # ---------------------------------------------------------------------------
 
 
-def _node_context(*, load_reserve_enabled: bool) -> NodeContext:
+def _node_context(*, load_reserve_days: int) -> NodeContext:
     """A NodeContext with what ScheduleNode reads: a dark two-day forecast and a split house load."""
     battery = default_battery_config()
     state = default_battery_state(_FLOOR_SOC)
@@ -387,21 +387,28 @@ def _node_context(*, load_reserve_enabled: bool) -> NodeContext:
         DegradationCost: DegradationCost(value_kwh=degradation_cost_per_kwh(battery, state)),
         BaseLoadProfile: _profile(0.30, 0.18),
         GenerationSeries: generation,
-        SchedulePolicy: SchedulePolicy(
-            load_reserve_enabled=load_reserve_enabled, load_reserve_days=2,
-        ),
+        SchedulePolicy: SchedulePolicy(load_reserve_days=load_reserve_days),
     }
     config = SimpleNamespace(local_tz=UTC, battery=battery, latitude=None, longitude=None)
     return NodeContext(primary=primary, secondary={}, config=config, now=NOW)
 
 
 async def test_node_reports_the_house_reserve_with_the_learned_saving_ratio():
-    schedule = await ScheduleNode()._compute(_node_context(load_reserve_enabled=True))
+    schedule = await ScheduleNode()._compute(_node_context(load_reserve_days=2))
     assert schedule.house_reserve is not None
     assert schedule.house_reserve.reserve_kwh > 0
     assert schedule.house_reserve.saving_ratio == pytest.approx(0.6)
 
 
-async def test_node_reports_no_house_reserve_while_load_reserve_is_off():
-    schedule = await ScheduleNode()._compute(_node_context(load_reserve_enabled=False))
+async def test_node_reports_no_house_reserve_at_zero_load_reserve_days():
+    schedule = await ScheduleNode()._compute(_node_context(load_reserve_days=0))
     assert schedule.house_reserve is None
+    assert schedule.terminal is not None
+    assert schedule.terminal.reserve_kwh == 0.0
+
+
+async def test_node_sizes_the_reserve_for_one_day_when_set_to_one():
+    one = await ScheduleNode()._compute(_node_context(load_reserve_days=1))
+    two = await ScheduleNode()._compute(_node_context(load_reserve_days=2))
+    assert one.house_reserve is not None and two.house_reserve is not None
+    assert 0 < one.house_reserve.reserve_kwh < two.house_reserve.reserve_kwh

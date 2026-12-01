@@ -11,7 +11,6 @@ from .const import (
     DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
     DEFAULT_SCHEDULE_DISCHARGE_GATE,
     DEFAULT_SCHEDULE_FEED_IN_FLOOR,
-    DEFAULT_SCHEDULE_LOAD_RESERVE,
     DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
@@ -363,7 +362,7 @@ class FeedInFloor:
 
 @dataclass(frozen=True)
 class HouseReserve:
-    """What stage 3 (house reserve) did to a plan (``SchedulePolicy.load_reserve_enabled``).
+    """What stage 3 (house reserve) did to a plan (``SchedulePolicy.load_reserve_days`` above 0).
 
     ``reserve_kwh`` is the storage kWh the next days' house load needs beyond the
     horizon and ``house_kwh`` the grid kWh the house would buy for the same hours.
@@ -479,7 +478,7 @@ class Schedule:
     # None unless the feed-in floor is switched on (and the plan got past the
     # degenerate early returns).
     feed_in_floor: FeedInFloor | None = None
-    # None while Load Reserve is off.
+    # None while Load Reserve is off (0 days).
     house_reserve: HouseReserve | None = None
     # None while there is no buy order to fill.
     buy_order: BuyOrderPlan | None = None
@@ -518,12 +517,11 @@ class SchedulePolicy:
             solar instead of planning exports the inverter cannot deliver.
             ``None`` = uncapped (legacy behaviour, and the fallback for a bare
             ``SchedulePolicy()`` in ``ScheduleNode``).
-        ``load_reserve_enabled`` — when True, end-of-horizon charge up to the
-            next days' household load that forecast solar will not cover is
-            valued at the price of buying that load instead of the flat
-            sell-side terminal value. Can only make the planner hold more.
         ``load_reserve_days`` — how many days after the horizon end the reserve
-            covers. Read only while ``load_reserve_enabled``.
+            covers; above 0, end-of-horizon charge up to the next days'
+            household load that forecast solar will not cover is valued at the
+            price of buying that load instead of the flat sell-side terminal
+            value (can only make the planner hold more). 0 = no reserve.
         ``discharge_gate_enabled`` — when True, Discharge-to-grid is offered only
             in slots selling at or above the running sell-price average, and the
             planner assumes a stronger sun than forecast so it leaves room for
@@ -565,8 +563,7 @@ class SchedulePolicy:
     # InverterCapability; never written by an entity. False → no StandBy.
     power_off_available: bool = False
     # Value the next days' uncovered house load at buy price at the horizon end
-    # (see pipeline.schedule.load_reserve_kwh). Off → the flat terminal value.
-    load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
+    # (see pipeline.schedule.estimate_load_reserve_kwh). 0 days → the flat terminal value.
     load_reserve_days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS   # days after the horizon end covered
     discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
     # Fraction added to the forecast when planning (the knob is in percent).

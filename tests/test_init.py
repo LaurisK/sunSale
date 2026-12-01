@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from custom_components.sun_sale import _PANEL_URLS_KEY, async_setup_entry, async_unload_entry
-from custom_components.sun_sale.contract.const import DOMAIN
+from custom_components.sun_sale.contract.const import (
+    CONF_LOAD_RESERVE_DAYS_RESET_PENDING,
+    CONF_USE_STANDBY_RESET_PENDING,
+    DOMAIN,
+)
 
 
 def make_hass(domain_data: dict | None = None) -> MagicMock:
@@ -398,38 +402,122 @@ async def test_setup_with_no_retired_sensor_entries_removes_nothing():
 # --- Use Standby is switched off once on upgrade (config entry minor version 2) --- #
 
 
-async def test_a_minor_version_1_entry_migrates_to_2_with_the_use_standby_reset_marker():
-    from custom_components.sun_sale import async_migrate_entry
-    from custom_components.sun_sale.contract.const import CONF_USE_STANDBY_RESET_PENDING
+async def _migrate_with_load_reserve_switch(saved_state: str | None, *, switch_registered: bool = True,
+                                      minor_version: int = 2):
+    """Run async_migrate_entry for an entry whose retired Load Reserve switch last held ``saved_state``.
 
+    ``saved_state`` ``None`` = the restore data has no record of the switch.
+    Returns the hass whose ``async_update_entry`` call is to be inspected.
+    """
+    from custom_components.sun_sale import async_migrate_entry
+
+    switch_id = "switch.sunsale_load_reserve"
+    registry = MagicMock()
+    registry.async_get_entity_id.side_effect = (
+        lambda domain, platform, unique_id: (
+            switch_id if switch_registered and (domain, platform, unique_id)
+            == ("switch", DOMAIN, "test_entry_load_reserve") else None
+        )
+    )
+    restore_data = MagicMock()
+    restore_data.last_states = (
+        {} if saved_state is None
+        else {switch_id: MagicMock(state=MagicMock(state=saved_state))}
+    )
     hass = make_hass()
     entry = make_entry()
-    entry.minor_version = 1
+    entry.minor_version = minor_version
     entry.options = {"some_option": 5}
+    with patch("custom_components.sun_sale.er") as er_module, \
+            patch("custom_components.sun_sale.async_get_restore_state", return_value=restore_data):
+        er_module.async_get.return_value = registry
+        assert await async_migrate_entry(hass, entry) is True
+    return hass, entry
 
-    assert await async_migrate_entry(hass, entry) is True
+
+@pytest.mark.parametrize("saved_state", ["off", "unknown", "unavailable", None])
+async def test_migration_to_3_marks_an_entry_whose_load_reserve_switch_was_off_or_never_set(saved_state):
+    hass, entry = await _migrate_with_load_reserve_switch(saved_state)
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        options={"some_option": 5, CONF_LOAD_RESERVE_DAYS_RESET_PENDING: True},
+        minor_version=3,
+    )
+
+
+async def test_migration_to_3_leaves_an_entry_whose_load_reserve_switch_was_on_with_its_days():
+    hass, entry = await _migrate_with_load_reserve_switch("on")
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry, options={"some_option": 5}, minor_version=3,
+    )
+
+
+async def test_migration_to_3_leaves_an_entry_with_no_load_reserve_switch_with_its_own_days():
+    hass, entry = await _migrate_with_load_reserve_switch("off", switch_registered=False)
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry, options={"some_option": 5}, minor_version=3,
+    )
+
+
+async def test_a_minor_version_1_entry_gets_both_markers():
+    hass, entry = await _migrate_with_load_reserve_switch("off", minor_version=1)
+
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        options={
+            "some_option": 5,
+            CONF_USE_STANDBY_RESET_PENDING: True,
+            CONF_LOAD_RESERVE_DAYS_RESET_PENDING: True,
+        },
+        minor_version=3,
+    )
+
+
+async def test_a_minor_version_1_entry_with_the_switch_on_gets_only_the_use_standby_marker():
+    hass, entry = await _migrate_with_load_reserve_switch("on", minor_version=1)
 
     hass.config_entries.async_update_entry.assert_called_once_with(
         entry,
         options={"some_option": 5, CONF_USE_STANDBY_RESET_PENDING: True},
-        minor_version=2,
+        minor_version=3,
     )
 
 
-async def test_a_minor_version_2_entry_is_not_migrated():
-    from custom_components.sun_sale import async_migrate_entry
-
-    hass = make_hass()
-    entry = make_entry()
-    entry.minor_version = 2
-    entry.options = {}
-
-    assert await async_migrate_entry(hass, entry) is True
+async def test_a_minor_version_3_entry_is_not_migrated():
+    hass, _ = await _migrate_with_load_reserve_switch("off", minor_version=3)
 
     hass.config_entries.async_update_entry.assert_not_called()
 
 
-def test_new_config_entries_are_created_at_minor_version_2():
+def test_new_config_entries_are_created_at_minor_version_3():
     from custom_components.sun_sale.config_flow import SunSaleConfigFlow
 
-    assert SunSaleConfigFlow.MINOR_VERSION == 2
+    assert SunSaleConfigFlow.MINOR_VERSION == 3
+
+
+async def test_setup_removes_the_registry_entry_of_the_retired_load_reserve_switch():
+    """The Days number replaced the Load Reserve switch; its entry must not linger as unavailable."""
+    registry = MagicMock()
+    registered = {
+        "test_entry_load_reserve": "switch.sunsale_load_reserve",
+        "test_entry_precharge": "switch.sunsale_precharge",
+        "other_entry_load_reserve": "switch.other_load_reserve",
+    }
+    registry.async_get_entity_id.side_effect = (
+        lambda domain, platform, unique_id: (
+            registered.get(unique_id) if (domain, platform) == ("switch", DOMAIN) else None
+        )
+    )
+    hass = make_hass()
+    entry = make_entry()
+
+    with patch("custom_components.sun_sale.SunSaleCoordinator", return_value=_failing_coordinator()), \
+            patch("custom_components.sun_sale.er") as er_module:
+        er_module.async_get.return_value = registry
+        await async_setup_entry(hass, entry)
+
+    removed = {c.args[0] for c in registry.async_remove.call_args_list}
+    assert removed == {"switch.sunsale_load_reserve"}

@@ -40,7 +40,6 @@ from ..contract.const import (
     DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING,
     DEFAULT_SCHEDULE_DISCHARGE_GATE,
     DEFAULT_SCHEDULE_FEED_IN_FLOOR,
-    DEFAULT_SCHEDULE_LOAD_RESERVE,
     DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
     DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW,
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
@@ -176,7 +175,6 @@ class ScheduleKnobs:
     profitability_tilt_alpha: float = DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA
     terminal_value_discount: float = DEFAULT_SCHEDULE_TERMINAL_VALUE_DISCOUNT
     max_discharge_to_grid_kw: float | None = DEFAULT_SCHEDULE_MAX_DISCHARGE_TO_GRID_KW
-    load_reserve_enabled: bool = DEFAULT_SCHEDULE_LOAD_RESERVE
     load_reserve_days: float = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS
     buy_order_hours: float = DEFAULT_BUY_ORDER_HOURS
     discharge_gate_enabled: bool = DEFAULT_SCHEDULE_DISCHARGE_GATE
@@ -728,7 +726,6 @@ class SchedulePolicyStep(CycleStep):
             allow_grid_charging=k.allow_grid_charging,
             allow_feed_in=k.allow_feed_in,
             allow_discharge_to_grid=k.allow_discharge_to_grid,
-            load_reserve_enabled=k.load_reserve_enabled,
             load_reserve_days=int(round(_clamp(
                 k.load_reserve_days,
                 SCHEDULE_LOAD_RESERVE_DAYS_MIN,

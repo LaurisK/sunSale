@@ -1498,7 +1498,7 @@ def test_big_solar_next_days_reserve_only_the_nights():
                            total_d4_kwh=20.0)
     reserve = estimate_load_reserve_kwh(
         gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
-        now=NOW, local_tz=UTC, eff=0.9,
+        now=NOW, local_tz=UTC, eff=0.9, days=3,
     ).storage_kwh
     assert reserve == pytest.approx(3 * 20 * 0.5 / 0.9)
 
@@ -1508,9 +1508,29 @@ def test_missing_day_totals_are_skipped_not_guessed():
     short = _gen_with_totals(range(10, 14), total_d2_kwh=20.0)
     reserve = estimate_load_reserve_kwh(
         short, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
-        now=NOW, local_tz=UTC, eff=0.9,
+        now=NOW, local_tz=UTC, eff=0.9, days=3,
     ).storage_kwh
     # Only d2 counts: 20 dark hours × 0.5 kW.
+    assert reserve == pytest.approx(20 * 0.5 / 0.9)
+
+
+def test_zero_days_reserve_nothing():
+    """Zero days after the horizon end: no hour is reserved for."""
+    gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0, total_d3_kwh=20.0)
+    reserve = estimate_load_reserve_kwh(
+        gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
+        now=NOW, local_tz=UTC, eff=0.9, days=0,
+    )
+    assert (reserve.storage_kwh, reserve.house_kwh) == (0.0, 0.0)
+
+
+def test_one_day_reserves_the_first_day_after_the_horizon_end():
+    """One day: the 20 dark hours of d2 at 0.5 kW, nothing of d3."""
+    gen = _gen_with_totals(range(10, 14), total_d2_kwh=20.0, total_d3_kwh=20.0)
+    reserve = estimate_load_reserve_kwh(
+        gen, _flat_baseload(0.5), horizon_end=NOW + timedelta(days=2),
+        now=NOW, local_tz=UTC, eff=0.9, days=1,
+    ).storage_kwh
     assert reserve == pytest.approx(20 * 0.5 / 0.9)
 
 
@@ -1518,7 +1538,7 @@ def test_no_forecast_at_all_reserves_nothing():
     """No daily totals: no day is reserved for."""
     reserve = estimate_load_reserve_kwh(
         GenerationSeries(slots=()), _flat_baseload(0.5),
-        horizon_end=NOW + timedelta(days=1), now=NOW, local_tz=UTC, eff=1.0,
+        horizon_end=NOW + timedelta(days=1), now=NOW, local_tz=UTC, eff=1.0, days=3,
     )
     assert (reserve.storage_kwh, reserve.house_kwh) == (0.0, 0.0)
 

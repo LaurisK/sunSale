@@ -162,7 +162,7 @@ class ScheduleNode(DagNode):
         # (see estimate_load_reserve_kwh). The horizon ends where the DP's slots
         # do: the last slot the calculation priced.
         load_reserve: schedule_module.LoadReserve | None = None
-        if policy.load_reserve_enabled and calc.slots:
+        if policy.load_reserve_days > 0 and calc.slots:
             load_reserve = schedule_module.estimate_load_reserve_kwh(
                 generation, base_load_profile,
                 horizon_end=calc.slots[-1].end,

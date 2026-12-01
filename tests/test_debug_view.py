@@ -109,7 +109,7 @@ def make_coordinator(
     mode_change_penalty_eur_per_kwh: float = 0.005,
     profitability_tilt_alpha: float = 0.5,
     terminal_value_discount: float = 0.5,
-    load_reserve_enabled: bool = False,
+    load_reserve_days: int = 0,
     terminal: TerminalValuation | None = None,
     discharge_gate_enabled: bool = False,
     gate: DischargeGate | None = None,
@@ -138,8 +138,7 @@ def make_coordinator(
         mode_change_penalty_eur_per_kwh=mode_change_penalty_eur_per_kwh,
         profitability_tilt_alpha=profitability_tilt_alpha,
         terminal_value_discount=terminal_value_discount,
-        load_reserve_enabled=load_reserve_enabled,
-        load_reserve_days=5,
+        load_reserve_days=load_reserve_days,
         buy_order_hours=6.0,
         discharge_gate_enabled=discharge_gate_enabled,
         overfill_boost_pct=20.0,
@@ -378,7 +377,7 @@ def test_view_url_and_auth():
 def test_schedule_terminal_serialised():
     """The two-tier terminal valuation reaches outputs.schedule.terminal."""
     coord = make_coordinator(
-        load_reserve_enabled=True,
+        load_reserve_days=5,
         terminal=TerminalValuation(
             reserve_kwh=12.5, reserve_eur_kwh=0.21, flat_eur_kwh=0.065,
         ),
@@ -390,8 +389,8 @@ def test_schedule_terminal_serialised():
         "precharge_kwh": 0.0, "precharge_eur_kwh": 0.0,
     }
     assert schedule["computed_at"] == BASE.isoformat()
-    assert result["pipeline"]["schedule_policy"]["load_reserve_enabled"] is True
     assert result["pipeline"]["schedule_policy"]["load_reserve_days"] == 5
+    assert "load_reserve_enabled" not in result["pipeline"]["schedule_policy"]
     assert result["pipeline"]["schedule_policy"]["buy_order_hours"] == 6.0
     assert result["config"]["round_trip_efficiency"] == 0.9
 
@@ -400,7 +399,7 @@ def test_schedule_terminal_none_when_not_applied():
     """A degenerate schedule carries no terminal block."""
     result = _entry_dict("e", make_coordinator())
     assert result["outputs"]["schedule"]["terminal"] is None
-    assert result["pipeline"]["schedule_policy"]["load_reserve_enabled"] is False
+    assert result["pipeline"]["schedule_policy"]["load_reserve_days"] == 0
 
 
 def test_pricing_slots_carry_forecast_flag():
@@ -463,7 +462,7 @@ def test_schedule_feed_in_floor_none_while_switched_off():
 def test_schedule_house_reserve_serialised():
     """Stage 3's reserve, saving ratio, value and what it bought for reach outputs.schedule."""
     coord = make_coordinator(
-        load_reserve_enabled=True,
+        load_reserve_days=5,
         house_reserve=HouseReserve(
             reserve_kwh=6.00004, house_kwh=3.6, saving_ratio=0.6, value_eur_kwh=0.1234567,
             end_kwh_before=2.5, remainder_kwh=3.50004, active=True,

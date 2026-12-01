@@ -94,9 +94,10 @@ class ScheduleCheckResult:
 _EUR_TOL = 1e-3
 _KWH_TOL = 0.05
 
-# Mirrors DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS in contract/const.py — used when the snapshot's
-# policy block predates the load_reserve_days knob.
-_LOAD_RESERVE_DAYS = 3
+
+def _load_reserve_days(policy: dict) -> int:
+    """Return the policy's Load Reserve days; 0 (also when absent) means no reserve."""
+    return int(policy.get("load_reserve_days") or 0)
 
 
 @dataclass
@@ -696,13 +697,13 @@ def _check_terminal(
         TerminalCheck with declared and recomputed figures.
     """
     tc = TerminalCheck(
-        enabled=bool(policy.get("load_reserve_enabled")),
+        enabled=_load_reserve_days(policy) > 0,
         declared_flat_eur_kwh=terminal.get("flat_eur_kwh") or 0.0,
         declared_reserve_eur_kwh=terminal.get("reserve_eur_kwh") or 0.0,
         declared_reserve_kwh=terminal.get("reserve_kwh") or 0.0,
     )
     if not tc.enabled and tc.declared_reserve_kwh > _KWH_TOL:
-        tc.ok = False  # switch off yet a reserve was held
+        tc.ok = False  # Load Reserve off (0 days) yet a reserve was held
         return tc
 
     eff = snap.config.get("round_trip_efficiency")
@@ -733,7 +734,7 @@ def _check_terminal(
     if tc.enabled:
         reserve = _recompute_reserve(
             snap, slots, eff,
-            days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
+            days=_load_reserve_days(policy),
         )
         if reserve is None:
             tc.skip_reason = "reserve size not recomputable (forecast/baseload missing)"
@@ -800,7 +801,7 @@ def _check_house_reserve(
         HouseReserveCheck with the declared and recomputed figures and any broken invariant.
     """
     hc = HouseReserveCheck(
-        enabled=bool(policy.get("load_reserve_enabled")),
+        enabled=_load_reserve_days(policy) > 0,
         active=bool(house_reserve.get("active")),
         declared_house_kwh=house_reserve.get("house_kwh") or 0.0,
         declared_saving_ratio=house_reserve.get("saving_ratio") or 0.0,
@@ -832,7 +833,7 @@ def _check_house_reserve(
     reserve = (
         _recompute_reserve(
             snap, slots, eff,
-            days=int(policy.get("load_reserve_days") or _LOAD_RESERVE_DAYS),
+            days=_load_reserve_days(policy),
         ) if eff is not None else None
     )
     if reserve is None or eff is None or not rows:

@@ -14,7 +14,6 @@ from custom_components.sun_sale.switch import (
     AutomationSwitch,
     DischargeGateSwitch,
     FeedInFloorSwitch,
-    LoadReserveSwitch,
     PrechargeSwitch,
     UseStandbySwitch,
 )
@@ -85,7 +84,6 @@ def _make_policy_switch(cls, **knob_values):
         (AllowGridChargingSwitch, "allow_grid_charging", "allow_grid_charging"),
         (AllowFeedInSwitch, "allow_feed_in", "allow_feed_in"),
         (AllowDischargeToGridSwitch, "allow_discharge_to_grid", "allow_discharge_to_grid"),
-        (LoadReserveSwitch, "load_reserve_enabled", "load_reserve"),
         (DischargeGateSwitch, "discharge_gate_enabled", "discharge_gate"),
         (FeedInFloorSwitch, "feed_in_floor_enabled", "feed_in_floor"),
         (PrechargeSwitch, "precharge_enabled", "precharge"),
@@ -106,7 +104,6 @@ def test_policy_switch_mirrors_coordinator(cls, attr, suffix):
         (AllowGridChargingSwitch, "allow_grid_charging"),
         (AllowFeedInSwitch, "allow_feed_in"),
         (AllowDischargeToGridSwitch, "allow_discharge_to_grid"),
-        (LoadReserveSwitch, "load_reserve_enabled"),
         (DischargeGateSwitch, "discharge_gate_enabled"),
         (FeedInFloorSwitch, "feed_in_floor_enabled"),
         (PrechargeSwitch, "precharge_enabled"),

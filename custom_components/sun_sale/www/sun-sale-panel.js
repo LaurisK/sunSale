@@ -1154,8 +1154,6 @@
         info: 'When on, the scheduler may prioritise feed-in to the grid during surplus-solar slots.' },
       { key: 'allow_discharge_to_grid',label: 'Allow discharge to grid',match: ['allow_discharge_to_grid'],
         info: 'When on, the scheduler may pick the explicit Discharge-to-grid mode at high sell prices.' },
-      { key: 'load_reserve',           label: 'Load reserve',           match: ['load_reserve'],
-        info: 'When on, charge the house will need over the next three days (load forecast solar will not cover) is valued at buy price at the end of the plan, so the planner stops selling it at an evening peak only to buy it back overnight.' },
       { key: 'discharge_gate',         label: 'Discharge above average', match: ['discharge_above_average'],
         info: 'When on, stored energy is sold to the grid only in slots priced at or above the running sell-price average (0.9 × previous + 0.1 × yesterday\'s realized sale price, updated daily). The plan is also built for a stronger sun than forecast (the overfill boost), so the battery keeps room for it: stored energy is sold in the best-priced slots, below the average too, when the sun refills it. Buy-then-sell and sell-then-buy pairs inside the known prices are planned below the average as well.' },
       { key: 'feed_in_floor',         label: 'Feed-in above average',  match: ['feed_in_above_average'],
@@ -1174,7 +1172,7 @@
       { key: 'max_discharge_to_grid',  label: 'Max discharge to grid',  match: ['max_discharge_to_grid'], unit: 'kW',
         info: 'AC power cap (kW) for Discharge-to-grid mode. Below the hardware max it limits how aggressively the planner schedules grid export.' },
       { key: 'load_reserve_days',      label: 'Load reserve days',      match: ['load_reserve_days'], unit: 'd',
-        info: 'How many days after the end of the plan the load reserve covers (3–6). Days the solar forecast does not reach are skipped. Only used while the Load reserve switch is on.' },
+        info: 'Load reserve: how many days after the end of the plan the house load is held at buy price (0–6, 0 = off). Charge the house will need over those days (load forecast solar will not cover) is valued at buy price at the end of the plan, so the planner stops selling it at an evening peak only to buy it back overnight. Days the solar forecast does not reach are skipped.' },
       { key: 'buy_order',              label: 'Buy order energy',      match: ['buy_order_energy'], unit: 'kWh',
         info: 'Energy to buy (kWh) within the Buy order hours, on top of what the house reserve holds. Setting it places an order with its deadline that many hours from now (0 cancels); the planner buys it in the cheapest slots before then, and the number counts down as the battery really charges from the grid. Whatever is left at the deadline lapses. Once bought it is ordinary stored energy that the planner may sell later.' },
       { key: 'buy_order_hours',        label: 'Buy order hours',        match: ['buy_order_hours'], unit: 'h',
@@ -1225,7 +1223,7 @@
       const cacheKey = `${domain}|${matchAll.join('|')}`;
       if (this._findCache.has(cacheKey)) return this._findCache.get(cacheKey);
       let found = null;
-      // The slug may carry a device-name prefix (`switch.garadge_sunsale_load_reserve`).
+      // The slug may carry a device-name prefix (`switch.garadge_sunsale_precharge`).
       for (const eid of Object.keys(this._hass.states)) {
         if (!eid.startsWith(`${domain}.`) || !eid.includes('sunsale_')) continue;
         // When scoped to a config entry, ignore entities of sibling entries.

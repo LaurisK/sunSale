@@ -641,7 +641,6 @@ def _build_entry(capture: _EntryCapture) -> dict:
                 "allow_grid_charging":     bool(capture.knobs.allow_grid_charging),
                 "allow_feed_in":           bool(capture.knobs.allow_feed_in),
                 "allow_discharge_to_grid": bool(capture.knobs.allow_discharge_to_grid),
-                "load_reserve_enabled":    bool(capture.knobs.load_reserve_enabled),
                 "load_reserve_days":       int(capture.knobs.load_reserve_days),
                 "buy_order_hours":         round(float(capture.knobs.buy_order_hours), 2),
                 "discharge_gate_enabled":  bool(capture.knobs.discharge_gate_enabled),

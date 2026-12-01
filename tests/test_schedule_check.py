@@ -86,7 +86,7 @@ def _terminal_snap(terminal: dict, *, enabled: bool = True) -> Snapshot:
     """
     snap = _snap({
         "allow_grid_charging": True,
-        "load_reserve_enabled": enabled,
+        "load_reserve_days": 3 if enabled else 0,
         "terminal_value_discount": 0.5,
         "profitability_tilt_alpha": 0.5,
     })

@@ -478,40 +478,29 @@ def _battery_reading() -> BatteryReading:
     )
 
 
-def test_schedule_policy_passes_load_reserve_switch():
-    """seed forwards the load-reserve switch; it defaults off."""
-    base = dict(
-        use_standby=True, allow_grid_charging=True, allow_feed_in=True,
-        allow_discharge_to_grid=True,
-        mode_change_penalty_eur_per_kwh=0.005,
-        profitability_tilt_alpha=0.5,
-        terminal_value_discount=0.5,
-        max_discharge_to_grid_kw=None,
-    )
+_RESERVE_BASE = dict(
+    use_standby=True, allow_grid_charging=True, allow_feed_in=True,
+    allow_discharge_to_grid=True,
+    mode_change_penalty_eur_per_kwh=0.005,
+    profitability_tilt_alpha=0.5,
+    terminal_value_discount=0.5,
+    max_discharge_to_grid_kw=None,
+)
+
+
+def test_schedule_policy_load_reserve_days_default_to_zero_meaning_no_reserve():
+    """With no knob set the policy asks for no house reserve."""
     primary = {}
-    SchedulePolicyStep(lambda: ScheduleKnobs(**base)).seed(primary, _NOW)
-    assert primary[SchedulePolicy].load_reserve_enabled is False
-    SchedulePolicyStep(
-        lambda: ScheduleKnobs(**base, load_reserve_enabled=True),
-    ).seed(primary, _NOW)
-    assert primary[SchedulePolicy].load_reserve_enabled is True
+    SchedulePolicyStep(lambda: ScheduleKnobs(**_RESERVE_BASE)).seed(primary, _NOW)
+    assert primary[SchedulePolicy].load_reserve_days == 0
 
 
-def test_schedule_policy_clamps_load_reserve_knobs():
-    """Days clamp to 3–6 and round to whole days; extra kWh never negative."""
-    base = dict(
-        use_standby=True, allow_grid_charging=True, allow_feed_in=True,
-        allow_discharge_to_grid=True,
-        mode_change_penalty_eur_per_kwh=0.005,
-        profitability_tilt_alpha=0.5,
-        terminal_value_discount=0.5,
-        max_discharge_to_grid_kw=None,
-        load_reserve_enabled=True,
-    )
-    for days, want_days in ((1, 3), (99, 6), (4.6, 5)):
+def test_schedule_policy_clamps_load_reserve_days_to_0_6_and_rounds_to_whole_days():
+    """Days clamp to 0-6 and round to whole days."""
+    for days, want_days in ((-2, 0), (0, 0), (1, 1), (4.6, 5), (99, 6)):
         primary = {}
         SchedulePolicyStep(lambda d=days: ScheduleKnobs(
-            **base, load_reserve_days=d,
+            **_RESERVE_BASE, load_reserve_days=d,
         )).seed(primary, _NOW)
         pol = primary[SchedulePolicy]
         assert pol.load_reserve_days == want_days

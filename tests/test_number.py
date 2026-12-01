@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from custom_components.sun_sale.contract.const import CONF_LOAD_RESERVE_DAYS_RESET_PENDING
 from custom_components.sun_sale.contract.models import BuyOrder
 from custom_components.sun_sale.number import (
     BuyOrderEnergyNumber,
@@ -129,12 +130,68 @@ async def test_restore_numeric_state_overrides_default(monkeypatch):
     assert coord.knobs.terminal_value_discount == pytest.approx(0.25)
 
 
-def test_load_reserve_knob_bounds():
-    """Days span 3–6 in whole days."""
+def test_load_reserve_days_span_0_to_6_in_whole_days():
     days, _ = _make_number(LoadReserveDaysNumber, "load_reserve_days", 3)
     assert (
         days._attr_native_min_value, days._attr_native_max_value, days._attr_native_step,
-    ) == (3, 6, 1)
+    ) == (0, 6, 1)
+
+
+def test_a_new_install_has_load_reserve_days_at_zero():
+    assert ScheduleKnobs().load_reserve_days == 0
+
+
+@pytest.mark.parametrize("days", [0, 1, 6])
+async def test_load_reserve_days_accept_0_1_and_6(days):
+    n, coord = _make_number(LoadReserveDaysNumber, "load_reserve_days", 3)
+    await n.async_set_native_value(days)
+    assert coord.knobs.load_reserve_days == days
+
+
+# --- Load Reserve Days is reset to 0 once on upgrade (one-shot marker in the options) --- #
+
+
+def _days_number_with_options(options: dict, saved: str, monkeypatch):
+    n, coord = _make_number(LoadReserveDaysNumber, "load_reserve_days", 0)
+    n._entry.options = options
+    n.hass = MagicMock()
+    n.async_write_ha_state = MagicMock()
+
+    async def _fake_last_state():
+        return SimpleNamespace(state=saved)
+
+    monkeypatch.setattr(n, "async_get_last_state", _fake_last_state)
+    return n, coord
+
+
+async def test_restored_days_with_the_upgrade_marker_become_zero_and_the_marker_is_removed(monkeypatch):
+    n, coord = _days_number_with_options(
+        {CONF_LOAD_RESERVE_DAYS_RESET_PENDING: True, "keep": 1}, "3", monkeypatch,
+    )
+
+    await n.async_added_to_hass()
+
+    assert coord.knobs.load_reserve_days == 0
+    assert n.native_value == 0
+    n.hass.config_entries.async_update_entry.assert_called_once_with(n._entry, options={"keep": 1})
+
+
+async def test_restored_days_without_the_marker_are_kept_on_a_later_setup(monkeypatch):
+    n, coord = _days_number_with_options({"keep": 1}, "3", monkeypatch)
+
+    await n.async_added_to_hass()
+
+    assert coord.knobs.load_reserve_days == 3
+    n.hass.config_entries.async_update_entry.assert_not_called()
+
+
+async def test_the_upgrade_marker_resets_days_even_with_no_saved_state(monkeypatch):
+    n, coord = _days_number_with_options({CONF_LOAD_RESERVE_DAYS_RESET_PENDING: True}, "unknown", monkeypatch)
+    coord.knobs.load_reserve_days = 3
+
+    await n.async_added_to_hass()
+
+    assert coord.knobs.load_reserve_days == 0
 
 
 def test_overfill_boost_knob_is_a_percentage_defaulting_to_twenty():

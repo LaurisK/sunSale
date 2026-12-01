@@ -9,18 +9,23 @@ from homeassistant.components.frontend import async_remove_panel
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.panel_custom import async_register_panel
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, STATE_ON
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.restore_state import async_get as async_get_restore_state
 
 from .contract.const import (
+    CONF_LOAD_RESERVE_DAYS_RESET_PENDING,
     CONF_PANEL_TITLE,
     CONF_USE_STANDBY_RESET_PENDING,
+    CONFIG_ENTRY_MINOR_VERSION,
     DOMAIN,
+    LOAD_RESERVE_SWITCH_SUFFIX,
     RETIRED_NUMBER_KEYS,
     RETIRED_SENSOR_KEYS,
     RETIRED_STORAGE_KEYS,
+    RETIRED_SWITCH_KEYS,
     STORAGE_KEY_CAPACITY,
 )
 from .orchestration.coordinator import SunSaleCoordinator
@@ -126,14 +131,44 @@ SERVICE_FORCE_RECALCULATE = "force_recalculate"
 SERVICE_FORCE_VERIFY_INVERTER_MODE = "force_verify_inverter_mode"
 
 
-async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate a config entry to minor version 2: Use Standby is switched off once.
+def _load_reserve_switch_was_on(hass: HomeAssistant, entry: ConfigEntry) -> bool | None:
+    """Read the retired Load Reserve switch's last saved state from HA's restore data.
 
-    Use Standby used to default on and its saved state would otherwise opt every
-    existing install into the inverter power-off. The migration only leaves the
-    marker; the Use Standby switch applies it on its next add and removes it.
+    Args:
+        hass: Home Assistant instance.
+        entry: Config entry whose unique id scopes the switch.
+
+    Returns:
+        ``None`` when the entry has no such switch in the entity registry; else
+        whether its last saved state was ``on``. A missing, ``unknown`` or
+        ``unavailable`` saved state reads as off, which is how the switch
+        restored itself before it was retired (the flag kept its default, off).
+    """
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "switch", DOMAIN, f"{entry.entry_id}_{LOAD_RESERVE_SWITCH_SUFFIX}",
+    )
+    if entity_id is None:
+        return None
+    stored = async_get_restore_state(hass).last_states.get(entity_id)
+    return stored is not None and stored.state.state == STATE_ON
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate a config entry to minor version 3.
+
+    Minor 2: Use Standby is switched off once. It used to default on and its
+    saved state would otherwise opt every existing install into the inverter
+    power-off.
+
+    Minor 3: the Load Reserve switch is folded into the Load Reserve Days number
+    (0 = off). An entry whose switch was off keeps no reserve: the marker makes
+    the number apply 0. An entry whose switch was on keeps its saved days.
+
+    The migration only leaves markers; the Use Standby switch and the Load
+    Reserve Days number apply theirs on their next add and remove them.
     HA migrates an entry only while its stored minor version is below the flow's,
-    and new entries are created at minor 2, so this runs once per existing entry.
+    and new entries are created at the current minor, so this runs once per
+    existing entry.
 
     Args:
         hass: Home Assistant instance.
@@ -142,12 +177,13 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     Returns:
         ``True`` always: nothing here can make the entry unusable.
     """
+    options = dict(entry.options)
     if entry.minor_version < 2:
-        hass.config_entries.async_update_entry(
-            entry,
-            options={**entry.options, CONF_USE_STANDBY_RESET_PENDING: True},
-            minor_version=2,
-        )
+        options[CONF_USE_STANDBY_RESET_PENDING] = True
+    if entry.minor_version < 3 and _load_reserve_switch_was_on(hass, entry) is False:
+        options[CONF_LOAD_RESERVE_DAYS_RESET_PENDING] = True
+    if entry.minor_version < CONFIG_ENTRY_MINOR_VERSION:
+        hass.config_entries.async_update_entry(entry, options=options, minor_version=CONFIG_ENTRY_MINOR_VERSION)
     return True
 
 
@@ -270,7 +306,7 @@ async def _async_setup_started_coordinator(
 
 
 def _async_remove_retired_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove the entity-registry entries of sensors and numbers no platform creates any more.
+    """Remove the entity-registry entries of sensors, numbers and switches no platform creates any more.
 
     Without this they stay behind as unavailable until the user deletes them.
 
@@ -279,7 +315,11 @@ def _async_remove_retired_entities(hass: HomeAssistant, entry: ConfigEntry) -> N
         entry: Config entry whose unique ids scope the retired entities.
     """
     registry = er.async_get(hass)
-    for platform, keys in (("sensor", RETIRED_SENSOR_KEYS), ("number", RETIRED_NUMBER_KEYS)):
+    for platform, keys in (
+        ("sensor", RETIRED_SENSOR_KEYS),
+        ("number", RETIRED_NUMBER_KEYS),
+        ("switch", RETIRED_SWITCH_KEYS),
+    ):
         for key in keys:
             entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.entry_id}_{key}")
             if entity_id is not None:

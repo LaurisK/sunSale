@@ -23,6 +23,7 @@ from .contract.const import (
     BUY_ORDER_HOURS_MIN,
     BUY_ORDER_KWH_MAX,
     BUY_ORDER_KWH_MIN,
+    CONF_LOAD_RESERVE_DAYS_RESET_PENDING,
     DOMAIN,
     SCHEDULE_LOAD_RESERVE_DAYS_MAX,
     SCHEDULE_LOAD_RESERVE_DAYS_MIN,
@@ -181,7 +182,7 @@ class TerminalValueDiscountNumber(_SunSalePolicyNumber):
 
 
 class LoadReserveDaysNumber(_SunSalePolicyNumber):
-    """Days after the plan's end whose uncovered house load the load reserve holds."""
+    """Days after the plan's end whose uncovered house load the load reserve holds; 0 = no reserve."""
 
     _attr_name = "sunSale Load Reserve Days"
     _attr_icon = "mdi:calendar-range"
@@ -191,6 +192,26 @@ class LoadReserveDaysNumber(_SunSalePolicyNumber):
     _attr_native_step = 1
     _unique_suffix = "load_reserve_days"
     _knob = "load_reserve_days"
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the saved days, then apply the one-time upgrade reset to 0.
+
+        The config-entry migration to minor version 3 leaves a marker in the
+        options when the retired Load Reserve switch was off (or had no saved
+        state); while it is there the restored days are overridden with 0 and the
+        marker is removed, so a later setup keeps whatever the user chose.
+        """
+        await super().async_added_to_hass()
+        if CONF_LOAD_RESERVE_DAYS_RESET_PENDING in self._entry.options:
+            self.coordinator.knobs.load_reserve_days = 0
+            self.async_write_ha_state()
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                options={
+                    k: v for k, v in self._entry.options.items()
+                    if k != CONF_LOAD_RESERVE_DAYS_RESET_PENDING
+                },
+            )
 
 
 class BuyOrderEnergyNumber(CoordinatorEntity, NumberEntity):

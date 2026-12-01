@@ -209,6 +209,13 @@ CONF_PANEL_TITLE = "panel_title"
 # version 2 and consumed (removed) by the Use Standby switch, which applies the
 # reset to off it asks for. Never written by a flow, never present on a new entry.
 CONF_USE_STANDBY_RESET_PENDING = "use_standby_reset_pending"
+# Minor version of the config entry (``SunSaleConfigFlow.MINOR_VERSION``); an
+# entry stored below it is migrated by ``async_migrate_entry``.
+CONFIG_ENTRY_MINOR_VERSION = 3
+# One-shot marker left by the migration to minor version 3 for an entry whose
+# Load Reserve switch was off: the Load Reserve Days number applies 0 on its
+# next add and removes it.
+CONF_LOAD_RESERVE_DAYS_RESET_PENDING = "load_reserve_days_reset_pending"
 CONF_INVERTER_ENTITY_GRID_IMPORT_ENERGY = "inverter_entity_grid_import_energy"
 CONF_INVERTER_ENTITY_GRID_EXPORT_ENERGY = "inverter_entity_grid_export_energy"
 # Daily-resetting battery charge/discharge energy counters (kWh). Feed the
@@ -282,6 +289,14 @@ RETIRED_SENSOR_KEYS = ("forecast_pipeline", "calculation_pipeline")
 # Number unique-id suffixes of the same kind: "Load Reserve Extra" (kWh) was
 # replaced by the buy order's numbers.
 RETIRED_NUMBER_KEYS = ("load_reserve_extra_kwh",)
+
+# Switch unique-id suffixes of the same kind: the "Load Reserve" switch was
+# folded into the Load Reserve Days number (0 = off).
+RETIRED_SWITCH_KEYS = ("load_reserve",)
+
+# Unique-id suffix of the retired Load Reserve switch, read once by the config
+# entry migration to minor version 3 for its last saved state.
+LOAD_RESERVE_SWITCH_SUFFIX = "load_reserve"
 
 # Debounce window (seconds) for PersistentStore writes. A single coordinator
 # tick fans out ~10–14 logical saves (the rolling sample histories plus the
@@ -496,13 +511,12 @@ DEFAULT_SCHEDULE_ALLOW_GRID_CHARGING = True
 DEFAULT_SCHEDULE_ALLOW_FEED_IN = True
 DEFAULT_SCHEDULE_ALLOW_DISCHARGE_TO_GRID = True
 # Load reserve: value end-of-horizon charge the house will need over the next
-# days at buy price. Dispatch-affecting, hence off by default.
-DEFAULT_SCHEDULE_LOAD_RESERVE = False
-# Days after the horizon end the load reserve covers. Three matched the
-# 2026-09-28 backtest (a winter reserve of 3 days at buy price gained €10-27
-# per winter at ≤ €3 summer cost): long enough to span a dark winter spell,
-# short enough that the forecast's daily totals still mean something.
-DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS = 3
+# days at buy price. Dispatch-affecting, hence off by default: 0 days is no
+# reserve. Three days matched the 2026-09-28 backtest (a winter reserve of 3
+# days at buy price gained €10-27 per winter at ≤ €3 summer cost): long enough
+# to span a dark winter spell, short enough that the forecast's daily totals
+# still mean something.
+DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS = 0
 # Buy order (stage 4): hours from placing the order to its deadline.
 DEFAULT_BUY_ORDER_HOURS = 12
 # Discharge gate: sell stored energy only above the running sell-price average,
@@ -565,9 +579,9 @@ SCHEDULE_TERMINAL_VALUE_DISCOUNT_MIN = 0.0
 SCHEDULE_TERMINAL_VALUE_DISCOUNT_MAX = 1.0
 SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MIN = 0.5
 SCHEDULE_MAX_DISCHARGE_TO_GRID_KW_MAX = 30.0
-# Load reserve: 3 days matched the backtest; the forecast's daily totals end at
-# d6, and a day without one is skipped, so more days would add nothing.
-SCHEDULE_LOAD_RESERVE_DAYS_MIN = 3
+# Load reserve: 0 = no reserve. The forecast's daily totals end at d6, and a day
+# without one is skipped, so more days would add nothing.
+SCHEDULE_LOAD_RESERVE_DAYS_MIN = 0
 SCHEDULE_LOAD_RESERVE_DAYS_MAX = 6
 # Buy order: the energy is bounded by any sane pack, the deadline by the 48 h
 # the planner can see ahead.

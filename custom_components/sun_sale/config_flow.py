@@ -15,7 +15,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 
-from .contract.const import DOMAIN
+from .contract.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
 from .setup_flow import IMPLEMENTED_INVERTER_PLATFORMS, INVERTER_PLATFORMS, SetupHub
 
 __all__ = [
@@ -34,7 +34,7 @@ class SunSaleConfigFlow(SetupHub, config_entries.ConfigFlow, domain=DOMAIN):  # 
     """First-time setup: the root menu, opened on an empty installation."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = CONFIG_ENTRY_MINOR_VERSION
     _HUB_STEP_ID = "hub"
 
     def __init__(self) -> None:

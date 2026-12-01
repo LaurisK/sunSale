@@ -60,7 +60,7 @@ def _coordinator() -> MagicMock:
 
 def test_the_entity_lists_are_not_empty():
     """The discovery above finds the entities (a zero here would void the tests below)."""
-    assert len(_KNOB_SWITCHES) == 8
+    assert len(_KNOB_SWITCHES) == 7
     assert len(_KNOB_NUMBERS) == 9
 
 

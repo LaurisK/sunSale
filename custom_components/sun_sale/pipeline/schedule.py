@@ -46,7 +46,7 @@ Scope:
          target. When the plan so far (and the sun beyond it, less the forecast
          haircut) falls short of the target, the missing energy is valued at the
          horizon end, so the cheapest slots under the running buy average fill up.
-      3. House reserve (the Load Reserve switch). Target: the house load of the
+      3. House reserve (the Load Reserve Days number, above 0). Target: the house load of the
          next days does not run on expensive power. The load the next days' sun
          will not cover is held at the price it saves the house later: the grid
          kWh it spares, learned per install, times the median buy, less wear.
@@ -103,7 +103,6 @@ from statistics import median
 from typing import NamedTuple
 
 from ..contract.const import (
-    DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
     DEFAULT_SCHEDULE_MODE_CHANGE_PENALTY_EUR_PER_KWH,
     DEFAULT_SCHEDULE_OVERFILL_BOOST_PCT,
     DEFAULT_SCHEDULE_PROFITABILITY_TILT_ALPHA,
@@ -813,7 +812,7 @@ def optimize_schedule(
         def stage_3_house_reserve(state: _StageState) -> _StageState:
             """Stage 3, house reserve. Target: the house load of the next days does not run on expensive power.
 
-            Runs with Load Reserve on and a reserve to hold. From here on the
+            Runs with Load Reserve on (days above 0) and a reserve to hold. From here on the
             reserve is priced at what it saves the house, whether or not this
             stage buys. When the plan so far ends under the reserve and
             GridCharge is allowed, the cheapest slots priced under that value
@@ -1372,7 +1371,7 @@ def estimate_load_reserve_kwh(
     now: datetime,
     local_tz: tzinfo,
     eff: float,
-    days: int = DEFAULT_SCHEDULE_LOAD_RESERVE_DAYS,
+    days: int,
 ) -> LoadReserve:
     """Estimate what the house will need from the battery after the horizon.
 

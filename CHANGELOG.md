@@ -10,6 +10,9 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Changed
+- **The Load Reserve switch is gone; Load Reserve Days (0-6) alone turns the house reserve on and off.** 0 means no house reserve (the new default), 1 to 6 hold the house load of that many days after the end of the plan, as before. The range used to start at 3 and the switch had to be on. Existing installs are converted on the first start after the update: an install whose Load Reserve switch was off (or had no saved state) ends up at 0 days, and one whose switch was on keeps its saved days. The `switch.<device>_sunsale_load_reserve` entity is removed, so automations that used it must set the Load Reserve Days number instead. The debug view's `schedule_policy` no longer has `load_reserve_enabled`.
+
 ## [0.12.1] — 2026-11-30
 
 ### Changed
