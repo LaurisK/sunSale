@@ -10,6 +10,9 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+### Added
+- **sunSale has its own icon.** A sun in the midday dip of hourly price bars (dear hours red, cheap hours green) now shows in Settings → Devices & services on Home Assistant 2026.3 and later. Older versions keep the placeholder.
+
 ## [0.12.3] — 2026-12-01
 
 ### Fixed

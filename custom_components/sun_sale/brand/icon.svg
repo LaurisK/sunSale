@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- sunSale icon, round 2: A2 valley - the sun in the midday dip of the price bars; tall bars crimson, low bars green -->
+  <path d="M 380.5 123.5 L 414.4 89.6" fill="none" stroke="#FFB400" stroke-width="48" stroke-linecap="round"/>
+  <path d="M 256 72 L 256 24" fill="none" stroke="#FFB400" stroke-width="48" stroke-linecap="round"/>
+  <path d="M 131.5 123.5 L 97.6 89.6" fill="none" stroke="#FFB400" stroke-width="48" stroke-linecap="round"/>
+  <circle cx="256" cy="248" r="120" fill="#FFB400"/>
+  <path d="M 0 512 V 280 a 24 24 0 0 1 24 -24 H 80 a 24 24 0 0 1 24 24 V 512 Z" fill="#C81E4E"/>
+  <path d="M 136 512 V 424 a 24 24 0 0 1 24 -24 H 216 a 24 24 0 0 1 24 24 V 512 Z" fill="#52A62A"/>
+  <path d="M 272 512 V 424 a 24 24 0 0 1 24 -24 H 352 a 24 24 0 0 1 24 24 V 512 Z" fill="#52A62A"/>
+  <path d="M 408 512 V 216 a 24 24 0 0 1 24 -24 H 488 a 24 24 0 0 1 24 24 V 512 Z" fill="#C81E4E"/>
+</svg>
