@@ -10,6 +10,8 @@ Any behavior-affecting change bumps the `version` in
 
 ## [Unreleased]
 
+## [0.12.4] — 2026-12-02
+
 ### Added
 - **sunSale has its own icon.** A sun in the midday dip of hourly price bars (dear hours red, cheap hours green) now shows in Settings → Devices & services on Home Assistant 2026.3 and later. Older versions keep the placeholder.
 
@@ -1478,7 +1480,8 @@ against real hardware — see the status note in [`README.md`](README.md).
   in the chart, and left out of the series-level statistics and every EMA quality
   bucket.
 
-[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.12.3...HEAD
+[Unreleased]: https://github.com/LaurisK/sunSale/compare/v0.12.4...HEAD
+[0.12.4]: https://github.com/LaurisK/sunSale/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/LaurisK/sunSale/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/LaurisK/sunSale/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/LaurisK/sunSale/compare/v0.12.0...v0.12.1
